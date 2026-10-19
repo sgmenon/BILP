@@ -1,0 +1,108 @@
+import torch
+
+from experiments.moving_dot.deep import DeepMovingDotPredictor
+from experiments.video.physion_contact import task_frame_indices
+from experiments.video.task_readout import LayerTapReadout
+
+
+def _active_record() -> tuple[DeepMovingDotPredictor, object]:
+    model = DeepMovingDotPredictor(
+        grid_size=2,
+        channels=3,
+        hidden_size=8,
+        hidden_layer_count=2,
+        inhibitory_fraction=0.0,
+        local_connectivity_fraction=0.5,
+        bottleneck_fraction=None,
+    )
+    for layer in model.layers:
+        layer.bias.zero_()
+    previous = torch.zeros(2, 2, 3)
+    current = torch.zeros_like(previous)
+    current[0, 0] = torch.tensor([1.0, 0.5, 0.25])
+    model.prime_state(previous)
+    return model, model.forward(current)
+
+
+def test_task_readout_has_one_tap_per_hidden_layer() -> None:
+    model, record = _active_record()
+    readout = LayerTapReadout(2, 8, tap_size=3)
+
+    task_record = readout.forward(record.hidden)
+
+    assert [value.shape for value in task_record.tap_output] == [
+        torch.Size([3]),
+        torch.Size([3]),
+    ]
+    assert task_record.combined.shape == (6,)
+    assert task_record.output.shape == (2,)
+    assert readout.present_connection_count() == 2 * 8 * 3 + 6 * 2
+
+
+def test_frozen_task_boundary_does_not_update_trunk() -> None:
+    model, record = _active_record()
+    readout = LayerTapReadout(2, 8, tap_size=3)
+    for layer in readout.layers:
+        layer.bias.zero_()
+    old_trunk = [layer.weight.clone() for layer in model.layers]
+    old_task = [layer.weight.clone() for layer in readout.layers]
+
+    readout.correct_model(
+        model,
+        record,
+        contact=True,
+        update_trunk=False,
+    )
+
+    assert all(
+        torch.equal(layer.weight, old)
+        for layer, old in zip(model.layers, old_trunk)
+    )
+    assert any(
+        not torch.equal(layer.weight, old)
+        for layer, old in zip(readout.layers, old_task)
+    )
+
+
+def test_adapted_task_boundary_updates_predictive_hidden_path() -> None:
+    model, record = _active_record()
+    readout = LayerTapReadout(2, 8, tap_size=3)
+    for layer in readout.layers:
+        layer.bias.zero_()
+    old_trunk = [layer.weight.clone() for layer in model.layers]
+
+    readout.correct_model(
+        model,
+        record,
+        contact=True,
+        update_trunk=True,
+    )
+
+    assert any(
+        not torch.equal(model.layers[index].weight, old_trunk[index])
+        for index in model.hidden_layer_indices
+    )
+    assert torch.equal(
+        model.layers[model.output_layer_index].weight,
+        old_trunk[model.output_layer_index],
+    )
+
+
+def test_task_sampling_uses_evenly_spaced_clip_states() -> None:
+    assert task_frame_indices(16, samples=4) == {1, 5, 10, 14}
+
+
+def test_task_readout_learns_separable_hidden_states() -> None:
+    readout = LayerTapReadout(1, 8, tap_size=4, seed=3)
+    contact = torch.tensor([1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+    no_contact = torch.tensor([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0])
+
+    for step in range(2_000):
+        hidden, label = (
+            (contact, True) if step % 2 == 0 else (no_contact, False)
+        )
+        record = readout.forward((hidden,))
+        readout.correct(record, (hidden,), contact=label, correction_gain=0.1)
+
+    assert readout.forward((contact,)).output.argmax().item() == 0
+    assert readout.forward((no_contact,)).output.argmax().item() == 1

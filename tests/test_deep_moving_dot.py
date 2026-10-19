@@ -1,8 +1,12 @@
 import torch
 
-from experiments.deep_moving_dot import DeepMovingDotPredictor
-from experiments.moving_dot import DotState, frame_from_state, sample_transition
-from experiments.sparse_connections import SparseConnectionLayer
+from experiments.common.sparse_connections import SparseConnectionLayer
+from experiments.moving_dot.deep import DeepMovingDotPredictor
+from experiments.moving_dot.shallow import (
+    DotState,
+    frame_from_state,
+    sample_transition,
+)
 
 
 def test_hidden_depth_is_configurable_and_layers_share_initial_ranges() -> None:
@@ -177,6 +181,7 @@ def test_bottleneck_path_uses_regular_inverse_replay() -> None:
         hidden_size=20,
         hidden_layer_count=1,
         local_connectivity_fraction=0.5,
+        bottleneck_fraction=0.1,
     )
     generator = torch.Generator().manual_seed(37)
     previous, current, next_frame = sample_transition(generator, 6)
@@ -430,9 +435,10 @@ def test_bottleneck_model_shifts_learned_connections_to_pool_outputs() -> None:
     ]
 
 
-def test_enabling_bottlenecks_supplies_locality_defaults() -> None:
+def test_bottleneck_fraction_supplies_locality_defaults() -> None:
     model = DeepMovingDotPredictor(
         hidden_size=20,
+        bottleneck_fraction=0.1,
     )
 
     assert model.local_connectivity_fraction == 0.1

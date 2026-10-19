@@ -16,8 +16,8 @@ import torch
 from torch import Tensor
 from argparse import ArgumentParser
 
-from experiments.adaptive_correction import PICorrection
-from experiments.sparse_connections import SparseConnectionLayer
+from experiments.common.adaptive_correction import PICorrection
+from experiments.common.sparse_connections import SparseConnectionLayer
 
 
 DIRECTIONS = (

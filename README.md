@@ -322,8 +322,8 @@ Create the environment and run it:
 ```bash
 conda env create -f environment.yml
 conda activate backout-backprop
-python -m experiments.scalar_chain
-python -m experiments.two_head_fork
+python -m experiments.toy.scalar_chain
+python -m experiments.toy.two_head_fork
 python -m pytest -q
 ```
 
@@ -372,7 +372,7 @@ The frozen-hidden ablation tests whether backward correction actually teaches th
 Run the current Stage 0 implementation with:
 
 ```bash
-python -m experiments.moving_dot
+python -m experiments.moving_dot.shallow
 ```
 
 After 10,000 online observations on continuous ten-frame clips of 6×6 bouncing-dot video, the deterministic PI test run without pruning achieves:
@@ -530,96 +530,75 @@ with 14,540 connections in 6.82 seconds. The local positive-only model reaches
 fixed-sign inhibition therefore provide complementary gains; multi-seed
 verification is still required.
 
-### Learned sparse bottlenecks
+### Task-modulated predictive trunk
 
-The active depth experiment inserts one ordinary learned sparse layer after
-every hidden stage:
+The new direction combines a self-supervised predictive signal with a sparse
+labeled task signal.
+
+The **predictive trunk** is the wide, deep, structurally sparse network studied
+above. It receives continuous sensory frames and learns a next-frame residual
+from self-supervised error. Its hidden state is treated as a large distributed
+feature map: useful structure may be present without any individual neuron
+having an immediately interpretable task meaning.
+
+The **task readout** receives taps from selected predictive hidden layers, but
+is not inserted between those layers:
 
 $$
-H_i \rightarrow B_i \rightarrow H_{i+1}.
+x_t \rightarrow H_1 \rightarrow H_2 \rightarrow \cdots
+\rightarrow \widehat{x}_{t+1},
 $$
 
-For hidden width $H$ and bottleneck fraction $r$, each bottleneck has
-$\lceil rH\rceil$ neurons; $r$ defaults to 10%. This width is independent of
-the locality fraction $f$, which controls each source neuron's fanout into the
-next layer. Bottleneck connections use the same nonnegative ReLU contribution,
-per-edge weight and bias, PI correction, fixed output sign, Gaussian
-structural locality, physical pruning, and inverse replay as every other
-learned layer. There is no max operator, leakage coefficient, bridge feature,
-or special reverse equation. The default 10% bottleneck fraction enables the
-layers and defaults locality and sigma to 10%; setting the fraction to zero
-disables them, while explicit locality options override the topology defaults.
+$$
+[T_1(H_1),T_2(H_2),\ldots] \rightarrow R
+\rightarrow \widehat{z}.
+$$
 
-This is less biologically specific than the fixed microcolumn proposal, but
-it makes forward inference and reverse replay use exactly the same represented
-connection graph. The cost is more learned connections; structural sparsity
-and later removal of disconnected neurons are expected to control that cost.
+Each $T_i$ is a small fully connected Purkinje-like side bottleneck. The taps
+do not interrupt the predictive path, but their correction does continue into
+the hidden layers. Consequently, labeled learning is intentionally allowed to
+reduce pixel-prediction fidelity if it reallocates predictive capacity toward
+task-relevant objects and dynamics. A matched frozen-boundary condition trains
+the same taps and readout without changing the trunk; it is a control, not the
+intended final architecture.
 
-The first learned-bottleneck run uses hidden width 300, 20% locality, and two
-hidden/bottleneck pairs. After 10,000 observations it reaches `0.2%` one-step
-accuracy, `7.0%` rollout, and `0.048481` MSE while pruning from 12,780 to
-8,559 learned edges in `7.61 s`. Residual error improves steadily, but useful
-position convergence has not yet emerged.
+For the first experiment, $\widehat{z}$ has two nonnegative outputs:
+`contact` and `no contact` for Physion Drop. The official Boolean outcome is
+converted to `[1,0]` or `[0,1]`. This is supervised task correction rather
+than sequential reinforcement learning, even though it plays the proposed
+role of a sparse terminal teaching signal.
 
-#### Retired fixed max-pool prototypes
+This is cerebellum-inspired rather than a literal circuit claim. Granule cells
+and parallel fibers provide a very large basis to Purkinje cells; basket and
+stellate cells provide feed-forward inhibition that regulates Purkinje
+activity; climbing fibers provide a distinct teaching signal; and Purkinje
+cells influence extracerebellar targets through the deep cerebellar nuclei
+[[20](#references)].
+The proposed taps correspond computationally to access to the predictive
+basis. They should not be identified anatomically with basket cells, nor is
+next-frame prediction an established description of granule-cell learning.
 
-The first two-hidden-layer prototype, using the earlier independently
-configured 10% microcolumn width, did **not** meet that criterion. With
-$\sigma=0.1$, $\kappa=0.3$, 50% Gaussian learned connectivity, and no
-fixed-sign inhibitory neurons, each 96-value hidden state was compressed to
-19 bottleneck features. After 10,000 observations it reached
-`0.2%` one-step accuracy, `7.0%` rollout accuracy, and `0.052337` MSE with
-2,198 surviving learned edges. The matched model without bottlenecks reaches
-`67.6%`, `16.4%`, and `0.019925` with 7,661 edges. The prototype is also
-slower (`11.65 s` versus `4.43 s`) because its small fixed pools currently use
-Python loops.
+Alternating bottlenecks inside the predictive path tested a different idea:
+they compressed or added depth to the world model itself and consistently
+hurt convergence. Those measurements and the abandoned max/leak variants are
+now recorded only in
+[Unsuccessful and inconclusive experiments](UNSUCCESSFUL_EXPERIMENTS.md).
 
-This is evidence against this **degree of compression**, not yet against
-represented lateral competition in general. The transformation preserves
-local correction mathematically, but 19 pooled values discard most of the
-96-dimensional hidden representation before the next learned layer. Any
-follow-up should first vary bottleneck width or retain multiple winners per
-microcolumn; it should not tune correction gains until the information
-bottleneck itself is controlled.
+The CPU pilot uses ten task neurons per predictive hidden layer. It
+concatenates those tap states into the binary head. Every observed transition
+receives ordinary RGB next-frame correction; four evenly spaced states in the
+complete observed trajectory also receive the clip's contact correction.
+Task-head correction is inverted into every tap, combined with correction
+arriving from deeper taps, and applied once to each predictive hidden layer.
+The count of ten is a small-task starting point, not a general embedding-size
+claim.
 
-An intermediate shared-connectivity formulation removed that narrow-width
-confound but added a separate bridge output for every adjacent pair: 50%
-connectivity produced 48 primary plus 47 bridge features (`95` total). It
-still failed after 10,000 observations, reaching `0.0%` one-step accuracy,
-`7.0%` rollout, and `0.055415` MSE. Ordinary pruning reduced 8,844 learned
-edges to 2,264, and training took `68.49 s`. Width alone therefore was not
-the failure. That explicit-bridge design has now been replaced by direct
-overlap between the 48 bottleneck windows.
-
-The 50%-overlapping-window replacement improves substantially over explicit
-bridges but remains weak under the current approximate reverse replay. After
-10,000 observations it reaches `4.5%` one-step accuracy, `8.2%` rollout, and
-`0.041068` MSE with 4,372 surviving learned edges in `28.18 s`. MSE and
-accuracy are still improving at the endpoint, but this remains far below the
-matched no-bottleneck model. This result motivated a review of output inverse
-and overlap attribution before further topology tuning.
-
-An intermediate correction attempt inverted updated output connections but
-then treated overlapping fixed pools as one global linear inverse. Its
-minimum-norm pseudoinverse briefly reached `4.7%` accuracy while MSE spiked to
-`0.277586`, then collapsed to persistence. That rule was removed because it
-solved a different objective: overlap represents multiple outgoing paths
-whose contribution-based corrections should add, not constraints that should
-be jointly deduplicated.
-
-With additive contribution credit restored, the matched 10,000-observation
-run is stable but still not useful: MSE falls to `0.050301`, one-step accuracy
-remains `0.0%`, and rollout reaches `5.1%`. It retains 4,041 of 4,896 learned
-edges in `27.74 s`. This beats persistence in residual MSE but falls below it
-in rollout position, so the corrected rule has not yet solved deep credit
-assignment.
-
-Inverting the fixed leakage gain and widening to 300 hidden values with 20%
-local connectivity produces 60 bottleneck features. After 10,000 observations
-it reaches `0.049747` MSE, `0.0%` one-step accuracy, and `6.4%` rollout while
-retaining 5,040 of 5,580 learned edges. The residual improves steadily, but
-the representation still does not identify the next position. Correcting the
-fixed-gain units was necessary, but it is not sufficient.
+Averaging does not by itself represent temporal order, but each predictive
+state already depends on an ordered frame transition. If that is insufficient,
+temporal memory belongs in the readout and should be tested separately rather
+than silently added to the trunk. Excitatory taps are also not mathematically
+equivalent to basket-cell inhibition: that analogy requires a represented
+subtractive or competitive effect in the readout.
 
 Locality scope is configurable because shallow networks may need global
 input/output access for nonlocal tasks. In the current moving-dot seed,
@@ -656,11 +635,53 @@ Before real grayscale video, move beyond one-hot input in controlled steps:
 
 These tests preserve known dynamics while adding simultaneous active pixels, ambiguous overlaps, deeper credit assignment, and enough excess capacity for structural merging to become measurable.
 
-### Stage 1: controlled visual dynamics
+### Stage 1: predictive-trunk visual dynamics
 
-Start with short real-video clips of one consistent scene, such as a fixed-camera robotic arm or a ball repeatedly bouncing, downsampled to 32×32 grayscale and a low frame rate. Only after that should we add camera motion, changing backgrounds, occlusion, and multiple objects. This gives up the exact position and velocity labels available in generated video, so evaluation will use held-out next-frame error and long rollouts rather than privileged object-state labels.
+Start with Physion Drop clips at 128×128 RGB and ten sampled frames per
+second. The learner receives no segmentation, object position, collision
+metadata, or other simulator state. The standardized red agent and yellow
+patient remain part of the RGB input, so identifying task-relevant objects is
+learned rather than supplied.
 
 Test both the next frame and many frames into the future. A model can predict one frame well but quickly drift away from the correct motion when it must reuse its own predictions [[13](#references)].
+
+The bounded downloader streams the official Drop readout archive and stops
+after collecting an outcome-balanced subset:
+
+```bash
+python -m experiments.video.physion_download --clips-per-class=48
+python -m experiments.video.physion_data
+```
+
+It retains the reusable download script, complete RGB trajectories, an
+explicit train/validation manifest, and an animated preview under ignored
+`data/` and `artifacts/` paths. Keeping the complete trajectory is essential:
+the contact outcome often occurs well after frame 46 of the 151–302 frame
+source clips. The official benchmark test set is untouched.
+
+Run the CPU pilot with:
+
+```bash
+python -m experiments.video.physion_contact \
+  --size=128 \
+  --frame-stride=3 \
+  --hidden-size=96 \
+  --hidden-layers=1 \
+  --observations=500
+```
+
+Add `--update-trunk-from-task` for the task-adapted condition. Without it, the
+same Purkinje-like taps and binary head train against contact labels while the
+predictive trunk receives only frame correction. Evaluation reports balanced
+contact accuracy, held-out residual MSE, persistence-relative improvement,
+and rollout MSE against a frozen-frame rollout.
+
+The harness accepts `--device=auto`, `cpu`, `cuda`, or `mps`. Sparse topology,
+weights, biases, PI traces, pruning counters, and correction tensors move
+together. CUDA can therefore be used on a suitable GCP GPU VM; the current
+development machine exposes neither CUDA nor MPS, so only CPU is verified
+locally. TPU support is deferred because it requires `torch_xla` and separate
+validation of sparse scatter operations.
 
 ### Stage 2: latent prediction
 
@@ -672,11 +693,54 @@ Predicting every pixel forces the model to spend effort on texture and noise. It
 
 The third version is closest to JEPA, but it is also the hardest. If both sides are learned together, the network can cheat by giving every frame the same internal representation.
 
-### Stage 3: richer physics
+### Stage 3: Physion contact readout
 
-Physion contains simulated scenes with rolling, falling, sliding, and colliding objects. One task asks whether two objects will touch, which tests physical prediction more directly than pixel similarity [[14](#references)].
+Train the Drop predictive trunk on RGB next-frame residuals and intersperse
+the official contact/no-contact label through the Purkinje-like side taps.
+Compare a frozen-boundary control with the intended task-adapted trunk. The
+official benchmark test set remains untouched while model scale and correction
+behavior are established on a balanced readout-training pilot.
 
-Real action datasets such as HMDB51 should come later. Camera motion, video compression, editing, and many possible futures make it difficult to tell why a model failed. GoPro was mainly built for removing motion blur, while Human3.6M is more controlled but focuses on human movement.
+The first controlled CPU run used width 96, depth 2, 64 balanced training
+clips, all 32 balanced validation clips, and 5,000 frame observations. The
+untrained readout scored `56.25%` validation accuracy (contact recall `93.75%`,
+no-contact recall `18.75%`). Frozen-trunk readout training reached `65.63%`
+with substantially more balanced recalls (`68.75%` and `62.50%`) at about 63
+observations per second. This is a useful signal, but not convergence: training
+accuracy was only `42.19%`, it is one seed, and next-frame prediction remained
+at persistence (`-0.01%` relative gain). A small eight-clip screen could not
+distinguish frozen from task-adapted correction. Width/depth selection and
+cloud scaling therefore remain premature until longer multi-seed runs show
+stable predictive and task learning.
+
+### Stage 4: action readout
+
+Use
+[Something-Something V2](https://www.qualcomm.com/developer/software/something-something-v-2-dataset/downloads)
+as the first labeled readout benchmark. It contains 220,847 short videos and
+174 fine-grained action classes whose distinctions depend strongly on
+temporal motion. Decode a small subset into the ordered-frame format accepted
+by the current harness. Expand the category head and Purkinje-like embedding
+only after binary contact learning demonstrably works.
+
+The class label can produce a correct/incorrect reward for a
+contextual-bandit-style experiment, but Something-Something V2 is not an
+interactive RL environment and does not provide sequential control rewards.
+The first readout result must therefore be reported as action classification,
+not as full reinforcement learning.
+
+### Stage 5: richer physics
+
+After the initial Physion `Drop` experiment, add its rolling, sliding,
+colliding, support, containment, and deformable-object scenarios one at a
+time. Only then mix scenarios or evaluate object-contact prediction, which
+tests physical understanding more directly than pixel similarity
+[[14](#references)].
+
+Camera motion, video compression, editing, and many possible futures make it
+difficult to diagnose predictive-trunk failures on action video. Physion
+therefore remains the controlled physics benchmark even after
+Something-Something V2 is added for readout evaluation.
 
 ## What to compare against
 

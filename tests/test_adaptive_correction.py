@@ -1,6 +1,6 @@
 import torch
 
-from experiments.adaptive_correction import PICorrection
+from experiments.common.adaptive_correction import PICorrection
 
 
 def test_repeated_error_grows_correction_linearly() -> None:

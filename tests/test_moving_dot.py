@@ -1,4 +1,5 @@
-from experiments.moving_dot import (
+from experiments.common.sparse_connections import SparseConnectionLayer
+from experiments.moving_dot.shallow import (
     DotState,
     MovingDotPredictor,
     advance,
@@ -10,7 +11,6 @@ from experiments.moving_dot import (
     sample_transition,
     sample_trajectory,
 )
-from experiments.sparse_connections import SparseConnectionLayer
 import torch
 
 

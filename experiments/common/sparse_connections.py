@@ -87,6 +87,15 @@ class SparseConnectionLayer:
             self.target_count,
             self.source_count,
             dtype=torch.bool,
+            device=self.source_index.device,
         )
         mask[self.target_index, self.source_index] = True
         return mask
+
+    def to(self, device: torch.device | str) -> SparseConnectionLayer:
+        """Move edge topology and learned state to one compute device."""
+        self.source_index = self.source_index.to(device)
+        self.target_index = self.target_index.to(device)
+        self.weight = self.weight.to(device)
+        self.bias = self.bias.to(device)
+        return self

@@ -56,3 +56,7 @@ class PICorrection:
             self.integral = torch.cat(
                 [self.integral, self.integral.new_zeros(count)]
             )
+
+    def to(self, device: torch.device | str) -> PICorrection:
+        self.integral = self.integral.to(device)
+        return self

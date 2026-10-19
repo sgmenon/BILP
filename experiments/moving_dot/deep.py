@@ -23,15 +23,15 @@ from time import perf_counter
 import torch
 from torch import Tensor
 
-from experiments.adaptive_correction import PICorrection
-from experiments.moving_dot import (
+from experiments.common.adaptive_correction import PICorrection
+from experiments.common.sparse_connections import SparseConnectionLayer
+from experiments.moving_dot.shallow import (
     advance,
     frame_from_state,
     random_state,
     sample_trajectory,
     sample_transition,
 )
-from experiments.sparse_connections import SparseConnectionLayer
 
 
 @dataclass(frozen=True)
@@ -69,6 +69,7 @@ class DeepMovingDotPredictor:
         self,
         *,
         grid_size: int = 6,
+        channels: int = 1,
         hidden_size: int = 96,
         hidden_layer_count: int = 2,
         seed: int = 3,
@@ -88,6 +89,8 @@ class DeepMovingDotPredictor:
     ) -> None:
         if hidden_layer_count < 1:
             raise ValueError("At least one hidden layer is required")
+        if channels < 1:
+            raise ValueError("channels must be positive")
         if hidden_size < 1:
             raise ValueError("Hidden size must be positive")
         if hidden_size % 2:
@@ -121,7 +124,13 @@ class DeepMovingDotPredictor:
                 local_connectivity_fraction = 0.1
         generator = torch.Generator().manual_seed(seed)
         self.grid_size = grid_size
-        self.pixel_count = grid_size * grid_size
+        self.channels = channels
+        self.frame_shape = (
+            (grid_size, grid_size)
+            if channels == 1
+            else (grid_size, grid_size, channels)
+        )
+        self.pixel_count = grid_size * grid_size * channels
         self.input_size = self.pixel_count
         self.hidden_size = hidden_size
         self.first_raw_size = hidden_size // 2
@@ -144,7 +153,7 @@ class DeepMovingDotPredictor:
         self.bottleneck_fraction = bottleneck_fraction
         self.bottleneck_size = (
             max(1, ceil(bottleneck_fraction * hidden_size))
-            if bottleneck_fraction is not None
+            if bottleneck_fraction is not None and bottleneck_fraction > 0
             else None
         )
         self.minimum_weight = minimum_weight
@@ -224,6 +233,23 @@ class DeepMovingDotPredictor:
                     )
                 )
 
+        self.connection_update_scale = [
+            torch.ones(layer.edge_count) for layer in self.layers
+        ]
+        input_layer = self.layers[0]
+        input_fan_in = torch.bincount(
+            input_layer.target_index,
+            minlength=input_layer.target_count,
+        ).to(input_layer.weight.dtype)
+        input_scale = (
+            36.0 / input_fan_in.clamp_min(1.0)
+        ).clamp(max=1.0)
+        self.connection_update_scale[0] = input_scale[
+            input_layer.target_index
+        ]
+        input_layer.weight.mul_(self.connection_update_scale[0])
+        input_layer.bias.mul_(self.connection_update_scale[0])
+
         type_generator = torch.Generator().manual_seed(seed + 1_000_003)
         hidden_target_sizes = [
             self.first_raw_size,
@@ -299,6 +325,7 @@ class DeepMovingDotPredictor:
         ]
         self.activity_observations = 0
         self.total_pruned = 0
+        self.device = torch.device("cpu")
         self.previous_first_raw = torch.zeros(self.first_raw_size)
 
     @property
@@ -392,12 +419,40 @@ class DeepMovingDotPredictor:
         return pair_mask[layer.target_index, layer.source_index]
 
     def reset_state(self) -> None:
-        self.previous_first_raw = torch.zeros(self.first_raw_size)
+        self.previous_first_raw = torch.zeros(
+            self.first_raw_size,
+            device=self.device,
+        )
+
+    def to(
+        self,
+        device: torch.device | str,
+    ) -> DeepMovingDotPredictor:
+        """Move all forward and learning state to one compute device."""
+        self.device = torch.device(device)
+        for layer in self.layers:
+            layer.to(self.device)
+        for controller in self.bias_controllers:
+            controller.to(self.device)
+        self.activity_counts = [
+            counts.to(self.device) for counts in self.activity_counts
+        ]
+        self.hidden_inhibitory = tuple(
+            mask.to(self.device) for mask in self.hidden_inhibitory
+        )
+        self.hidden_output_sign = tuple(
+            sign.to(self.device) for sign in self.hidden_output_sign
+        )
+        self.previous_first_raw = self.previous_first_raw.to(self.device)
+        self.connection_update_scale = [
+            scale.to(self.device) for scale in self.connection_update_scale
+        ]
+        return self
 
     def _edge_sign(self, layer_index: int) -> Tensor:
         layer = self.layers[layer_index]
         if layer_index == 0:
-            return torch.ones(layer.edge_count)
+            return layer.weight.new_ones(layer.edge_count)
         return self.hidden_output_sign[layer_index - 1][
             layer.source_index
         ]
@@ -497,10 +552,7 @@ class DeepMovingDotPredictor:
             layer_source=tuple(layer_source),
             layer_target=tuple(layer_target),
             output=output,
-            predicted_delta=predicted_delta.reshape(
-                self.grid_size,
-                self.grid_size,
-            ),
+            predicted_delta=predicted_delta.reshape(self.frame_shape),
             edge_active=tuple(edge_active),
             edge_contribution=tuple(edge_contribution),
         )
@@ -648,7 +700,8 @@ class DeepMovingDotPredictor:
             edge_correction
         )
 
-        layer.bias.sub_(ordinary_bias_update)
+        update_scale = self.connection_update_scale[layer_index]
+        layer.bias.sub_(ordinary_bias_update * update_scale)
         layer.bias.clamp_(min=0.0)
 
         final_active = (
@@ -660,6 +713,7 @@ class DeepMovingDotPredictor:
             * target_correction[layer.target_index]
             * source[layer.source_index]
             * final_active
+            * update_scale
         )
 
     def correct(
@@ -687,14 +741,18 @@ class DeepMovingDotPredictor:
             * self._edge_sign(output_index)
             * record.edge_active[output_index]
         )
-        hidden_correction_sum = torch.zeros(output_layer.source_count)
+        hidden_correction_sum = last_source.new_zeros(
+            output_layer.source_count
+        )
         hidden_correction_sum.scatter_add_(
             0,
             output_layer.source_index,
             output_edge_correction
             * record.edge_contribution[output_index],
         )
-        outgoing_contribution = torch.zeros(output_layer.source_count)
+        outgoing_contribution = last_source.new_zeros(
+            output_layer.source_count
+        )
         outgoing_contribution.scatter_add_(
             0,
             output_layer.source_index,
@@ -778,6 +836,59 @@ class DeepMovingDotPredictor:
         self.activity_observations += 1
         return error.square().mean()
 
+    def correct_hidden_requests(
+        self,
+        record: DeepVideoRecord,
+        desired_hidden: tuple[Tensor, ...],
+    ) -> None:
+        """Apply side-readout requests through the predictive hidden stack."""
+        if self.bottleneck_layer_indices:
+            raise ValueError(
+                "Side-readout correction requires no predictive bottlenecks"
+            )
+        if len(desired_hidden) != self.hidden_layer_count:
+            raise ValueError(
+                "Need one desired state for every predictive hidden layer"
+            )
+        propagated: Tensor | None = None
+        for stage in reversed(range(self.hidden_layer_count)):
+            recorded_hidden = record.hidden[stage]
+            direct_correction = desired_hidden[stage] - recorded_hidden
+            if propagated is None:
+                combined_desired = recorded_hidden + direct_correction
+            else:
+                propagated_correction = propagated - recorded_hidden
+                combined_desired = recorded_hidden + 0.5 * (
+                    direct_correction + propagated_correction
+                )
+
+            layer_index = self.hidden_layer_indices[stage]
+            if stage == 0:
+                desired_for_update = self._first_raw_target(
+                    combined_desired,
+                    record.previous_first_raw,
+                )
+            else:
+                desired_for_update = combined_desired
+            target_correction = (
+                desired_for_update
+                - self._recorded_target(record, layer_index)
+            )
+            if self.update_hidden:
+                self._update_layer(
+                    layer_index,
+                    self._recorded_source(record, layer_index),
+                    target_correction,
+                    record.edge_active[layer_index],
+                )
+            if stage > 0:
+                propagated = self.backward(
+                    layer_index,
+                    combined_desired,
+                    record.edge_contribution[layer_index],
+                    self._recorded_source(record, layer_index),
+                )
+
     def prune_inactive(
         self,
         *,
@@ -801,9 +912,13 @@ class DeepMovingDotPredictor:
             pruned += int((~keep).sum().item())
             layer.filter_edges(keep)
             self.bias_controllers[index].filter_connections(keep)
+            self.connection_update_scale[index] = (
+                self.connection_update_scale[index][keep]
+            )
             self.activity_counts[index] = torch.zeros(
                 layer.edge_count,
                 dtype=torch.int64,
+                device=self.device,
             )
         self.activity_observations = 0
         self.total_pruned += pruned

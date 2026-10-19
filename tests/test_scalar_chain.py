@@ -1,6 +1,6 @@
 import torch
 
-from experiments.scalar_chain import ScalarChain, run_online_experiment
+from experiments.toy.scalar_chain import ScalarChain, run_online_experiment
 
 
 def test_local_rule_reduces_error_without_autograd() -> None:

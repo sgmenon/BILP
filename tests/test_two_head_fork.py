@@ -1,6 +1,6 @@
 import torch
 
-from experiments.two_head_fork import TwoHeadFork, run_online_experiment
+from experiments.toy.two_head_fork import TwoHeadFork, run_online_experiment
 
 
 def test_equal_opposite_corrections_cancel_at_backbone() -> None:

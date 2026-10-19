@@ -98,7 +98,9 @@ neurons remain compatible because their signed effects are represented in the
 same connection graph used by forward and reverse propagation. Subtractive
 inhibition, homeostatic activity targets, gradual sparsity schedules, or
 inhibition added only after a warm-up period are materially different
-hypotheses.
+hypotheses. Regulation confined to a separate task readout is also a
+different hypothesis: it does not change the predictive state that inverse
+replay must reconstruct.
 
 ## Reinforcing successful paths
 
@@ -154,25 +156,47 @@ Across five seeds with pruning every 1,000 observations:
 
 Signed-score pruning remains optional in the experiment code but is disabled by default.
 
-## Fixed max-and-leak microcolumn bottlenecks
+## Bottlenecks inside the predictive path
 
-A parameter-free bottleneck emitted each local pool's maximum activation plus
-0.3 times its normalized losing activity. Adjacent pools were first represented
-by explicit bridge outputs and later by overlapping candidate windows. Several
-reverse rules were tested: independent sensitivity requests, a joint
-minimum-norm pseudoinverse, additive contribution credit, and fixed-leakage
-gain inversion.
+Several experiments inserted a compressed microcolumn layer between every
+pair of ordinary predictive hidden layers. The original parameter-free
+version emitted each local pool's maximum activation plus 0.3 times its
+normalized losing activity. Adjacent pools were represented first by explicit
+bridge outputs and later by overlapping candidate windows. Reverse rules
+included independent sensitivity requests, a joint minimum-norm
+pseudoinverse, additive contribution credit, and fixed-leakage gain inversion.
 
-The strongest early approximate-replay run reached only `4.5%` one-step
-accuracy. The mathematically stricter pseudoinverse became unstable, briefly
-reaching `4.7%` while MSE spiked to `0.277586` before collapse. Additive
-fixed-gain correction with 300 hidden values and 20% locality remained at
-`0.0%` one-step accuracy and `0.049747` MSE after 10,000 observations.
+The variants all failed on the continuous moving-dot task after 10,000
+observations:
 
-The mechanism repeatedly made forward competition and reverse credit depend
-on different abstractions. It was removed in favor of ordinary learned sparse
-bottleneck layers, which use the same connection equation and inverse replay
-as the rest of the model.
+- the initial fixed 10% bottleneck reached `0.2%` one-step accuracy and
+  `0.052337` MSE;
+- explicit bridge outputs reached `0.0%` and `0.055415` in `68.49 s`;
+- overlapping windows improved only to `4.5%` and `0.041068`;
+- the pseudoinverse briefly reached `4.7%` while MSE spiked to `0.277586`,
+  then collapsed;
+- additive contribution replay reached `0.0%` and `0.050301`; and
+- fixed-gain replay at width 300 and 20% locality reached `0.0%` and
+  `0.049747`.
+
+The max/leak mechanism made forward competition and reverse credit depend on
+different abstractions. In particular, reverse replay did not reliably
+predict changes to the winning input, and attempts to solve overlapping pools
+jointly inverted a different objective from the additive paths used forward.
+
+Replacing the fixed operator with an ordinary learned sparse layer removed
+that mismatch but did not rescue the architecture. At width 300 and 20%
+locality, learned bottlenecks reached `0.2%` one-step accuracy, `7.0%` rollout,
+and `0.048481` MSE, retaining 8,559 of 12,780 learned edges in `7.61 s`.
+Although residual MSE improved, position convergence did not emerge.
+
+The learned version was not a pruning mechanism: it was simply extra
+predictive depth and compression, and its additional correction work was not
+justified by the result. The active direction therefore keeps the predictive
+trunk sparse without alternating bottlenecks. Basket/Purkinje-inspired
+regulation will instead be tested through side taps that do not interrupt the
+predictive path but can send sparse labeled correction into it. That is a new
+experiment, not a reinterpretation of these failed predictive-path results.
 
 ## Connection-pair merging
 
