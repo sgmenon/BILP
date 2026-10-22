@@ -260,8 +260,8 @@ class LayerTapReadout:
     def prune_inactive(
         self,
         *,
-        minimum_activity_rate: float = 0.001,
-        minimum_weight: float = 1e-4,
+        minimum_activity_rate: float = 0.0,
+        minimum_weight: float = 0.0,
     ) -> int:
         if self.activity_observations == 0:
             return 0
@@ -285,3 +285,9 @@ class LayerTapReadout:
 
     def present_connection_count(self) -> int:
         return sum(layer.edge_count for layer in self.layers)
+
+    def zero_weight_connection_count(self) -> int:
+        return sum(
+            int((layer.weight <= 0).sum().item())
+            for layer in self.layers
+        )

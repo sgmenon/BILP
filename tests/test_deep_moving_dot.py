@@ -11,6 +11,7 @@ from experiments.moving_dot.shallow import (
 
 def test_hidden_depth_is_configurable_and_layers_share_initial_ranges() -> None:
     model = DeepMovingDotPredictor(
+        hidden_size=96,
         hidden_layer_count=3,
         bottleneck_fraction=0.0,
     )
@@ -49,6 +50,75 @@ def test_only_first_hidden_layer_has_temporal_residual_state() -> None:
     assert torch.allclose(record.hidden[0], expected_first)
     assert torch.allclose(record.hidden[1], expected_second)
     assert torch.allclose(model.previous_first_raw, current_raw)
+
+
+def test_pixel_residual_input_interleaves_positive_and_negative_changes() -> None:
+    model = DeepMovingDotPredictor(
+        grid_size=1,
+        hidden_size=4,
+        hidden_layer_count=1,
+        inhibitory_fraction=0.0,
+        bottleneck_fraction=None,
+        pixel_residual_input=True,
+    )
+    model.prime_state(torch.tensor([[0.25]]))
+
+    positive = model.forward(torch.tensor([[0.75]]))
+    negative = model.forward(torch.tensor([[0.50]]))
+
+    assert model.input_size == 2
+    assert model.first_raw_size == 4
+    assert torch.equal(positive.current_input, torch.tensor([0.5, 0.0]))
+    assert torch.equal(negative.current_input, torch.tensor([0.0, 0.25]))
+    assert torch.equal(positive.hidden[0], positive.raw_hidden[0])
+
+
+def test_current_frame_input_keeps_only_output_residual_signed() -> None:
+    model = DeepMovingDotPredictor(
+        grid_size=1,
+        hidden_size=4,
+        hidden_layer_count=1,
+        inhibitory_fraction=0.0,
+        bottleneck_fraction=None,
+        current_frame_input=True,
+    )
+    model.prime_state(torch.tensor([[0.25]]))
+
+    record = model.forward(torch.tensor([[0.75]]))
+
+    assert model.input_size == 1
+    assert model.first_raw_size == 4
+    assert torch.equal(record.current_input, torch.tensor([0.75]))
+    assert torch.equal(record.hidden[0], record.raw_hidden[0])
+    assert record.output.shape == (2,)
+
+
+def test_bias_calibration_sets_thresholds_from_source_quantiles() -> None:
+    model = DeepMovingDotPredictor(
+        grid_size=1,
+        hidden_size=2,
+        hidden_layer_count=1,
+        inhibitory_fraction=0.0,
+        bottleneck_fraction=None,
+        pixel_residual_input=True,
+    )
+    pairs = [
+        (torch.tensor([[0.0]]), torch.tensor([[value]]))
+        for value in (0.1, 0.2, 0.3, 0.4)
+    ]
+
+    model.calibrate_biases(pairs, target_activity=0.5)
+
+    first = model.layers[0]
+    threshold = first.bias / first.weight
+    assert torch.allclose(
+        threshold[first.source_index == 0],
+        torch.tensor([0.25, 0.25]),
+    )
+    assert torch.equal(
+        threshold[first.source_index == 1],
+        torch.zeros(2),
+    )
 
 
 def test_backward_allocates_target_and_inverts_active_edges() -> None:
@@ -156,6 +226,58 @@ def test_correction_updates_every_layer_without_autograd() -> None:
         assert torch.any(layer.weight != old_weight)
         assert layer.weight.grad is None
         assert not layer.weight.requires_grad
+
+
+def test_scene_homeostasis_retries_only_uncorrected_dormant_edges() -> None:
+    model = DeepMovingDotPredictor(
+        grid_size=1,
+        hidden_size=2,
+        hidden_layer_count=1,
+        inhibitory_fraction=0.0,
+        bottleneck_fraction=None,
+        current_frame_input=True,
+    )
+    first = model.layers[0]
+    first.weight.fill_(1.0)
+    first.bias.zero_()
+    model._update_layer(
+        0,
+        torch.ones(1),
+        torch.tensor([1.0, 0.0]),
+        torch.ones(first.edge_count, dtype=torch.bool),
+    )
+    first.bias.fill_(2.0)
+    output_bias = model.layers[-1].bias.clone()
+
+    model.begin_scene()
+    for _ in range(2):
+        record = model.forward(torch.ones(1, 1))
+        model.observe_scene_homeostasis(
+            record,
+            warmup_observations=2,
+            bias_reduction=0.5,
+        )
+
+    assert torch.equal(first.bias, torch.tensor([2.0, 1.0]))
+    assert torch.equal(model.layers[-1].bias, output_bias)
+
+    record = model.forward(torch.ones(1, 1))
+    model.observe_scene_homeostasis(
+        record,
+        warmup_observations=2,
+        bias_reduction=0.5,
+    )
+    assert torch.equal(first.bias, torch.tensor([2.0, 1.0]))
+
+    model.begin_scene()
+    for _ in range(2):
+        record = model.forward(torch.ones(1, 1))
+        model.observe_scene_homeostasis(
+            record,
+            warmup_observations=2,
+            bias_reduction=0.5,
+        )
+    assert torch.equal(first.bias, torch.tensor([2.0, 0.5]))
 
 
 def test_one_hidden_layer_does_not_use_inverse_replay() -> None:
@@ -274,6 +396,46 @@ def test_pruning_removes_active_edges_with_negligible_weight() -> None:
     assert [layer.edge_count for layer in model.layers] == [0, 3]
 
 
+def test_cumulative_activity_pruning_keeps_survivor_history() -> None:
+    model = DeepMovingDotPredictor(
+        grid_size=1,
+        hidden_size=2,
+        hidden_layer_count=1,
+        bottleneck_fraction=0.0,
+    )
+    model.activity_observations = 10
+    for counts in model.activity_counts:
+        counts.copy_(torch.arange(1, counts.numel() + 1))
+
+    model.prune_inactive(
+        minimum_activity_rate=0.2,
+        minimum_weight=0.0,
+        reset_activity=False,
+    )
+
+    assert model.activity_observations == 10
+    assert all(torch.all(counts >= 2) for counts in model.activity_counts)
+
+
+def test_weight_diagnostics_compare_survivors_with_initial_values() -> None:
+    model = DeepMovingDotPredictor(
+        grid_size=1,
+        hidden_size=2,
+        hidden_layer_count=1,
+        bottleneck_fraction=0.0,
+    )
+    model.layers[1].weight[0] += 0.1
+    model.layers[1].weight[1] -= 0.01
+
+    diagnostics = model.layer_weight_diagnostics()[1]
+
+    assert diagnostics.connections == 4
+    assert diagnostics.increased_fraction == 0.25
+    assert diagnostics.decreased_fraction == 0.25
+    assert diagnostics.mean_absolute_change > 0
+    assert diagnostics.mean_absolute_bias_change == 0
+
+
 def test_inhibitory_neuron_sign_applies_to_every_outgoing_edge() -> None:
     model = DeepMovingDotPredictor(
         grid_size=1,
@@ -333,6 +495,7 @@ def test_inhibitory_edges_reverse_local_weight_and_bias_updates() -> None:
 
 def test_connectivity_summary_tracks_inhibitory_layers() -> None:
     model = DeepMovingDotPredictor(
+        hidden_size=96,
         hidden_layer_count=2,
         inhibitory_fraction=0.1,
         bottleneck_fraction=0.0,
@@ -351,8 +514,10 @@ def test_connectivity_summary_tracks_inhibitory_layers() -> None:
 
 def test_gaussian_local_topology_has_fixed_sparse_edge_budget() -> None:
     model = DeepMovingDotPredictor(
+        hidden_size=96,
         hidden_layer_count=2,
         local_connectivity_fraction=0.1,
+        local_connectivity_scope="all",
         bottleneck_fraction=0.0,
     )
 
@@ -399,6 +564,7 @@ def test_gaussian_local_topology_is_seeded_but_not_fixed() -> None:
 
 def test_hidden_only_locality_keeps_input_and_output_dense() -> None:
     model = DeepMovingDotPredictor(
+        hidden_size=96,
         hidden_layer_count=2,
         local_connectivity_fraction=0.5,
         local_connectivity_sigma=0.1,

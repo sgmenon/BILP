@@ -1,7 +1,12 @@
 import torch
 
 from experiments.moving_dot.deep import DeepMovingDotPredictor
-from experiments.video.physion_contact import task_frame_indices
+from experiments.video.physion_contact import (
+    balanced_subset,
+    calibration_frame_pairs,
+    evaluate_contact,
+    task_frame_indices,
+)
 from experiments.video.task_readout import LayerTapReadout
 
 
@@ -90,6 +95,42 @@ def test_adapted_task_boundary_updates_predictive_hidden_path() -> None:
 
 def test_task_sampling_uses_evenly_spaced_clip_states() -> None:
     assert task_frame_indices(16, samples=4) == {1, 5, 10, 14}
+
+
+def test_bias_calibration_pairs_cover_multiple_clips() -> None:
+    clips = [
+        (torch.arange(6).reshape(6, 1, 1).float(), contact)
+        for contact in (False, True)
+    ]
+
+    pairs = calibration_frame_pairs(clips, maximum_pairs=4)
+
+    assert len(pairs) == 4
+    assert [(int(a.item()), int(b.item())) for a, b in pairs] == [
+        (0, 1),
+        (4, 5),
+        (0, 1),
+        (4, 5),
+    ]
+
+
+def test_progress_evaluation_is_balanced_and_preserves_temporal_state() -> None:
+    model, _ = _active_record()
+    readout = LayerTapReadout(2, 8, tap_size=3)
+    clips = [
+        (torch.rand(4, 2, 2, 3), contact)
+        for contact in (True, True, False, False)
+    ]
+    selected = balanced_subset(clips, 2)
+    saved_state = model.previous_first_raw.clone()
+    saved_input_frame = model.previous_input_frame.clone()
+
+    metrics = evaluate_contact(model, readout, selected, task_samples=2)
+
+    assert metrics.examples == 2
+    assert {contact for _, contact in selected} == {False, True}
+    assert torch.equal(model.previous_first_raw, saved_state)
+    assert torch.equal(model.previous_input_frame, saved_input_frame)
 
 
 def test_task_readout_learns_separable_hidden_states() -> None:

@@ -62,6 +62,21 @@ class NeuronClassConnectivity:
     top_inhibitory_fan_in: int
     top_inhibitory_fan_out: int
 
+
+@dataclass(frozen=True)
+class LayerWeightDiagnostics:
+    connections: int
+    increased_fraction: float
+    decreased_fraction: float
+    mean_absolute_change: float
+    bias_increased_fraction: float
+    bias_decreased_fraction: float
+    mean_absolute_bias_change: float
+    weight_p10: float
+    weight_median: float
+    weight_p90: float
+
+
 class DeepMovingDotPredictor:
     """Symmetric hidden stack trained by tied reverse target generation."""
 
@@ -70,7 +85,7 @@ class DeepMovingDotPredictor:
         *,
         grid_size: int = 6,
         channels: int = 1,
-        hidden_size: int = 96,
+        hidden_size: int = 300,
         hidden_layer_count: int = 2,
         seed: int = 3,
         temporal_residual_gain: float = 1.0,
@@ -82,10 +97,12 @@ class DeepMovingDotPredictor:
         inhibitory_fraction: float = 0.06,
         local_connectivity_fraction: float | None = None,
         local_connectivity_sigma: float | None = None,
-        local_connectivity_scope: str = "all",
+        local_connectivity_scope: str = "hidden",
         bottleneck_fraction: float | None = None,
         minimum_weight: float = 1e-4,
         update_hidden: bool = True,
+        pixel_residual_input: bool = False,
+        current_frame_input: bool = False,
     ) -> None:
         if hidden_layer_count < 1:
             raise ValueError("At least one hidden layer is required")
@@ -96,6 +113,10 @@ class DeepMovingDotPredictor:
         if hidden_size % 2:
             raise ValueError(
                 "Hidden size must be even for paired temporal features"
+            )
+        if pixel_residual_input and current_frame_input:
+            raise ValueError(
+                "Choose either pixel residual or current-frame input"
             )
         if temporal_residual_gain <= 0:
             raise ValueError("Temporal residual gain must be positive")
@@ -131,9 +152,18 @@ class DeepMovingDotPredictor:
             else (grid_size, grid_size, channels)
         )
         self.pixel_count = grid_size * grid_size * channels
-        self.input_size = self.pixel_count
+        self.pixel_residual_input = pixel_residual_input
+        self.current_frame_input = current_frame_input
+        self.direct_first_hidden = (
+            pixel_residual_input or current_frame_input
+        )
+        self.input_size = self.pixel_count * (
+            2 if pixel_residual_input else 1
+        )
         self.hidden_size = hidden_size
-        self.first_raw_size = hidden_size // 2
+        self.first_raw_size = (
+            hidden_size if self.direct_first_hidden else hidden_size // 2
+        )
         self.hidden_layer_count = hidden_layer_count
         self.output_size = 2 * self.pixel_count
         self.temporal_residual_gain = temporal_residual_gain
@@ -249,6 +279,12 @@ class DeepMovingDotPredictor:
         ]
         input_layer.weight.mul_(self.connection_update_scale[0])
         input_layer.bias.mul_(self.connection_update_scale[0])
+        self.initial_weight = [
+            layer.weight.clone() for layer in self.layers
+        ]
+        self.initial_bias = [
+            layer.bias.clone() for layer in self.layers
+        ]
 
         type_generator = torch.Generator().manual_seed(seed + 1_000_003)
         hidden_target_sizes = [
@@ -274,15 +310,16 @@ class DeepMovingDotPredictor:
                 mask[selected] = True
             inhibitory_masks.append(mask)
         self.hidden_inhibitory = tuple(inhibitory_masks)
+        first_hidden_sign = torch.where(
+            self.hidden_inhibitory[0],
+            -torch.ones(self.first_raw_size),
+            torch.ones(self.first_raw_size),
+        )
+        if not self.direct_first_hidden:
+            first_hidden_sign = first_hidden_sign.repeat_interleave(2)
         if self.bottleneck_layer_indices:
             self.hidden_output_sign = tuple(
-                [
-                    torch.where(
-                        self.hidden_inhibitory[0],
-                        -torch.ones(self.first_raw_size),
-                        torch.ones(self.first_raw_size),
-                    ).repeat_interleave(2)
-                ]
+                [first_hidden_sign]
                 + [
                     torch.where(
                         mask,
@@ -294,11 +331,7 @@ class DeepMovingDotPredictor:
             )
         else:
             self.hidden_output_sign = (
-                torch.where(
-                    self.hidden_inhibitory[0],
-                    -torch.ones(self.first_raw_size),
-                    torch.ones(self.first_raw_size),
-                ).repeat_interleave(2),
+                first_hidden_sign,
                 *(
                     torch.where(
                         mask,
@@ -324,9 +357,20 @@ class DeepMovingDotPredictor:
             for layer in self.layers
         ]
         self.activity_observations = 0
+        self.corrected_edges = [
+            torch.zeros(layer.edge_count, dtype=torch.bool)
+            for layer in self.layers
+        ]
+        self.scene_active_edges = [
+            torch.zeros(layer.edge_count, dtype=torch.bool)
+            for layer in self.layers
+        ]
+        self.scene_homeostasis_observations = 0
+        self.total_homeostatic_adjustments = 0
         self.total_pruned = 0
         self.device = torch.device("cpu")
         self.previous_first_raw = torch.zeros(self.first_raw_size)
+        self.previous_input_frame = torch.zeros(self.pixel_count)
 
     @property
     def output_layer_index(self) -> int:
@@ -346,13 +390,18 @@ class DeepMovingDotPredictor:
             layer.source_count,
             dtype=torch.bool,
         )
-        if layer_index == 1:
+        paired_source = (
+            self.pixel_residual_input and layer_index == 0
+        ) or (
+            not self.direct_first_hidden and layer_index == 1
+        )
+        if paired_source:
             source_position = (
                 torch.arange(layer.source_count) // 2
             )
             source_position = (
                 source_position.to(torch.float32) + 0.5
-            ) / self.first_raw_size
+            ) / (layer.source_count // 2)
         else:
             source_position = (
                 torch.arange(layer.source_count, dtype=torch.float32) + 0.5
@@ -423,6 +472,10 @@ class DeepMovingDotPredictor:
             self.first_raw_size,
             device=self.device,
         )
+        self.previous_input_frame = torch.zeros(
+            self.pixel_count,
+            device=self.device,
+        )
 
     def to(
         self,
@@ -437,6 +490,12 @@ class DeepMovingDotPredictor:
         self.activity_counts = [
             counts.to(self.device) for counts in self.activity_counts
         ]
+        self.corrected_edges = [
+            corrected.to(self.device) for corrected in self.corrected_edges
+        ]
+        self.scene_active_edges = [
+            active.to(self.device) for active in self.scene_active_edges
+        ]
         self.hidden_inhibitory = tuple(
             mask.to(self.device) for mask in self.hidden_inhibitory
         )
@@ -444,8 +503,15 @@ class DeepMovingDotPredictor:
             sign.to(self.device) for sign in self.hidden_output_sign
         )
         self.previous_first_raw = self.previous_first_raw.to(self.device)
+        self.previous_input_frame = self.previous_input_frame.to(self.device)
         self.connection_update_scale = [
             scale.to(self.device) for scale in self.connection_update_scale
+        ]
+        self.initial_weight = [
+            weight.to(self.device) for weight in self.initial_weight
+        ]
+        self.initial_bias = [
+            bias.to(self.device) for bias in self.initial_bias
         ]
         return self
 
@@ -478,13 +544,30 @@ class DeepMovingDotPredictor:
 
     def prime_state(self, first_frame: Tensor) -> None:
         self.reset_state()
+        if self.pixel_residual_input:
+            self.previous_input_frame = first_frame.flatten().clone()
+            return
+        if self.current_frame_input:
+            return
         raw, _, _ = self._forward_layer(0, first_frame.flatten())
         self.previous_first_raw = raw.clone()
 
     def forward(self, current_frame: Tensor) -> DeepVideoRecord:
         current_input = current_frame.flatten()
+        if self.pixel_residual_input:
+            input_change = current_input - self.previous_input_frame
+            model_input = torch.stack(
+                [
+                    torch.relu(input_change),
+                    torch.relu(-input_change),
+                ],
+                dim=1,
+            ).flatten()
+            self.previous_input_frame = current_input.clone()
+        else:
+            model_input = current_input
         previous_first_raw = self.previous_first_raw.clone()
-        source = current_input
+        source = model_input
         raw_hidden: list[Tensor] = []
         hidden: list[Tensor] = []
         bottleneck: list[Tensor] = []
@@ -503,7 +586,7 @@ class DeepMovingDotPredictor:
             raw_hidden.append(raw)
             edge_active.append(active)
             edge_contribution.append(contribution)
-            if stage == 0:
+            if stage == 0 and not self.direct_first_hidden:
                 temporal_change = self.temporal_residual_gain * (
                     raw - previous_first_raw
                 )
@@ -517,6 +600,8 @@ class DeepMovingDotPredictor:
                 self.previous_first_raw = raw.clone()
             else:
                 state = raw
+                if stage == 0:
+                    self.previous_first_raw = raw.clone()
             hidden.append(state)
             if self.bottleneck_layer_indices:
                 bottleneck_index = self.bottleneck_layer_indices[stage]
@@ -544,7 +629,7 @@ class DeepMovingDotPredictor:
         output_pairs = output.reshape(self.pixel_count, 2)
         predicted_delta = output_pairs[:, 0] - output_pairs[:, 1]
         return DeepVideoRecord(
-            current_input=current_input,
+            current_input=model_input,
             previous_first_raw=previous_first_raw,
             raw_hidden=tuple(raw_hidden),
             hidden=tuple(hidden),
@@ -563,10 +648,52 @@ class DeepMovingDotPredictor:
         current_frame: Tensor,
     ) -> DeepVideoRecord:
         saved_state = self.previous_first_raw.clone()
+        saved_input_frame = self.previous_input_frame.clone()
         self.prime_state(previous_frame)
         record = self.forward(current_frame)
         self.previous_first_raw = saved_state
+        self.previous_input_frame = saved_input_frame
         return record
+
+    def calibrate_biases(
+        self,
+        frame_pairs: list[tuple[Tensor, Tensor]],
+        *,
+        target_activity: float = 0.05,
+    ) -> tuple[float, ...]:
+        """Set gate thresholds from unlabeled source-activation quantiles."""
+        if not frame_pairs:
+            raise ValueError("Bias calibration requires frame pairs")
+        if not 0 < target_activity < 1:
+            raise ValueError("target_activity must be between zero and one")
+        quantile = 1.0 - target_activity
+        median_thresholds: list[float] = []
+        for layer_index, layer in enumerate(self.layers):
+            source_samples = torch.stack(
+                [
+                    self._recorded_source(
+                        self.record_from_pair(
+                            previous.to(self.device),
+                            current.to(self.device),
+                        ),
+                        layer_index,
+                    )
+                    for previous, current in frame_pairs
+                ]
+            )
+            source_threshold = torch.quantile(
+                source_samples,
+                quantile,
+                dim=0,
+            )
+            layer.bias.copy_(
+                layer.weight * source_threshold[layer.source_index]
+            )
+            self.initial_bias[layer_index] = layer.bias.clone()
+            median_thresholds.append(
+                float(source_threshold.median().item())
+            )
+        return tuple(median_thresholds)
 
     def backward(
         self,
@@ -690,6 +817,14 @@ class DeepMovingDotPredictor:
         recorded_active: Tensor,
     ) -> None:
         layer = self.layers[layer_index]
+        if layer_index != self.output_layer_index:
+            self.corrected_edges[layer_index] |= (
+                recorded_active
+                & (
+                    target_correction[layer.target_index].abs()
+                    > 1e-8
+                )
+            )
         edge_sign = self._edge_sign(layer_index)
         edge_correction = (
             edge_sign
@@ -798,7 +933,7 @@ class DeepMovingDotPredictor:
                 record,
                 layer_index,
             )
-            if stage == 0:
+            if stage == 0 and not self.direct_first_hidden:
                 desired_for_update = self._first_raw_target(
                     desired_hidden,
                     record.previous_first_raw,
@@ -836,6 +971,45 @@ class DeepMovingDotPredictor:
         self.activity_observations += 1
         return error.square().mean()
 
+    def begin_scene(self) -> None:
+        """Start a new scene-local homeostatic activity window."""
+        for active in self.scene_active_edges:
+            active.zero_()
+        self.scene_homeostasis_observations = 0
+
+    def observe_scene_homeostasis(
+        self,
+        record: DeepVideoRecord,
+        *,
+        warmup_observations: int,
+        bias_reduction: float,
+    ) -> int:
+        """Give still-unclaimed hidden edges one threshold reduction per scene."""
+        if warmup_observations <= 0:
+            return 0
+        if not 0 < bias_reduction <= 1:
+            raise ValueError("bias_reduction must be in (0, 1]")
+        if self.scene_homeostasis_observations >= warmup_observations:
+            return 0
+
+        for layer_index in range(self.output_layer_index):
+            self.scene_active_edges[layer_index] |= record.edge_active[layer_index]
+        self.scene_homeostasis_observations += 1
+        if self.scene_homeostasis_observations < warmup_observations:
+            return 0
+
+        adjusted = 0
+        for layer_index in range(self.output_layer_index):
+            layer = self.layers[layer_index]
+            dormant = (
+                ~self.corrected_edges[layer_index]
+                & ~self.scene_active_edges[layer_index]
+            )
+            layer.bias[dormant] *= 1.0 - bias_reduction
+            adjusted += int(dormant.sum().item())
+        self.total_homeostatic_adjustments += adjusted
+        return adjusted
+
     def correct_hidden_requests(
         self,
         record: DeepVideoRecord,
@@ -863,7 +1037,7 @@ class DeepMovingDotPredictor:
                 )
 
             layer_index = self.hidden_layer_indices[stage]
-            if stage == 0:
+            if stage == 0 and not self.direct_first_hidden:
                 desired_for_update = self._first_raw_target(
                     combined_desired,
                     record.previous_first_raw,
@@ -894,6 +1068,7 @@ class DeepMovingDotPredictor:
         *,
         minimum_activity_rate: float = 0.001,
         minimum_weight: float | None = None,
+        reset_activity: bool = True,
     ) -> int:
         """Physically remove inactive edges and edges with negligible gain."""
         if self.activity_observations == 0:
@@ -915,17 +1090,88 @@ class DeepMovingDotPredictor:
             self.connection_update_scale[index] = (
                 self.connection_update_scale[index][keep]
             )
-            self.activity_counts[index] = torch.zeros(
-                layer.edge_count,
-                dtype=torch.int64,
-                device=self.device,
-            )
-        self.activity_observations = 0
+            self.initial_weight[index] = self.initial_weight[index][keep]
+            self.initial_bias[index] = self.initial_bias[index][keep]
+            self.corrected_edges[index] = self.corrected_edges[index][keep]
+            self.scene_active_edges[index] = self.scene_active_edges[index][keep]
+            if reset_activity:
+                self.activity_counts[index] = torch.zeros(
+                    layer.edge_count,
+                    dtype=torch.int64,
+                    device=self.device,
+                )
+            else:
+                self.activity_counts[index] = self.activity_counts[index][keep]
+        if reset_activity:
+            self.activity_observations = 0
         self.total_pruned += pruned
         return pruned
 
     def present_connection_count(self) -> int:
         return sum(layer.edge_count for layer in self.layers)
+
+    def zero_weight_connection_count(self) -> int:
+        return sum(
+            int((layer.weight <= 0).sum().item())
+            for layer in self.layers
+        )
+
+    def layer_weight_diagnostics(
+        self,
+    ) -> tuple[LayerWeightDiagnostics, ...]:
+        diagnostics: list[LayerWeightDiagnostics] = []
+        for layer, initial_weight, initial_bias in zip(
+            self.layers,
+            self.initial_weight,
+            self.initial_bias,
+        ):
+            if not layer.edge_count:
+                diagnostics.append(
+                    LayerWeightDiagnostics(
+                        connections=0,
+                        increased_fraction=0.0,
+                        decreased_fraction=0.0,
+                        mean_absolute_change=0.0,
+                        bias_increased_fraction=0.0,
+                        bias_decreased_fraction=0.0,
+                        mean_absolute_bias_change=0.0,
+                        weight_p10=0.0,
+                        weight_median=0.0,
+                        weight_p90=0.0,
+                    )
+                )
+                continue
+            change = layer.weight - initial_weight
+            bias_change = layer.bias - initial_bias
+            quantiles = torch.quantile(
+                layer.weight,
+                layer.weight.new_tensor([0.1, 0.5, 0.9]),
+            )
+            diagnostics.append(
+                LayerWeightDiagnostics(
+                    connections=layer.edge_count,
+                    increased_fraction=float(
+                        (change > 0).float().mean().item()
+                    ),
+                    decreased_fraction=float(
+                        (change < 0).float().mean().item()
+                    ),
+                    mean_absolute_change=float(change.abs().mean().item()),
+                    bias_increased_fraction=float(
+                        (bias_change > 0).float().mean().item()
+                    ),
+                    bias_decreased_fraction=float(
+                        (bias_change < 0).float().mean().item()
+                    ),
+                    mean_absolute_bias_change=float(
+                        bias_change.abs().mean().item()
+                    ),
+                    weight_p10=float(quantiles[0].item()),
+                    weight_median=float(quantiles[1].item()),
+                    weight_p90=float(quantiles[2].item()),
+                )
+            )
+        return tuple(diagnostics)
 
     def learned_parameter_count(self) -> int:
         return 2 * self.present_connection_count()
@@ -947,7 +1193,7 @@ class DeepMovingDotPredictor:
                 minlength=neuron_count,
             )
             outgoing_source = self.layers[layer_index + 1].source_index
-            if layer_index == 0:
+            if layer_index == 0 and not self.direct_first_hidden:
                 outgoing_source = outgoing_source // 2
             outgoing = torch.bincount(
                 outgoing_source,
@@ -1096,10 +1342,10 @@ def run_online_experiment(
     *,
     seed: int = 11,
     observations: int = 10_000,
-    hidden_size: int = 96,
+    hidden_size: int = 300,
     hidden_layer_count: int = 2,
     inhibitory_fraction: float = 0.0,
-    local_connectivity_fraction: float | None = None,
+    local_connectivity_fraction: float = 0.1,
     local_connectivity_sigma: float | None = None,
     local_connectivity_scope: str = "all",
     bottleneck_fraction: float = 0.1,
@@ -1179,13 +1425,13 @@ def run_online_experiment(
 def main() -> None:
     parser = ArgumentParser()
     parser.add_argument("--observations", type=int, default=10_000)
-    parser.add_argument("--hidden-size", type=int, default=96)
+    parser.add_argument("--hidden-size", type=int, default=200)
     parser.add_argument("--hidden-layers", type=int, default=2)
     parser.add_argument("--inhibitory-fraction", type=float, default=0.06)
     parser.add_argument(
         "--local-connectivity",
         type=float,
-        default=None,
+        default=0.05,
         help="fraction of learned edges retained per source neuron",
     )
     parser.add_argument(
@@ -1197,7 +1443,7 @@ def main() -> None:
     parser.add_argument(
         "--local-connectivity-scope",
         choices=["all", "hidden"],
-        default="all",
+        default="hidden",
     )
     parser.add_argument("--bottleneck-fraction", type=float, default=None)
     parser.add_argument("--pruning-interval", type=int, default=1000)
@@ -1234,7 +1480,7 @@ def main() -> None:
         "Initial topology:      "
         + (
             "dense"
-            if model.local_connectivity_fraction is None
+            if model.local_connectivity_fraction != 1
             else (
                 f"{model.local_connectivity_fraction:.1%} Gaussian "
                 f"(sigma={model.local_connectivity_sigma:.3f}, "

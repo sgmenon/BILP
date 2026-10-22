@@ -10,7 +10,7 @@ from time import perf_counter
 
 import numpy as np
 import torch
-from PIL import Image
+from PIL import Image, ImageDraw
 from torch import Tensor
 
 from experiments.moving_dot.deep import DeepMovingDotPredictor
@@ -22,10 +22,14 @@ class VideoMetrics:
     residual_mse: float
     persistence_mse: float
     persistence_improvement: float
+    motion_precision: float
+    motion_recall: float
+    motion_f1: float
     psnr: float
     rollout_mse: float
     rollout_persistence_mse: float
     frame_count: int
+    active_edge_fractions: tuple[float, ...]
 
 
 def resolve_device(requested: str) -> torch.device:
@@ -82,43 +86,73 @@ def evaluate_video(
     clips: list[Tensor],
     *,
     rollout_horizon: int = 8,
+    change_threshold: float = 2 / 255,
 ) -> VideoMetrics:
+    saved_state = model.previous_first_raw.clone()
+    saved_input_frame = model.previous_input_frame.clone()
     squared_error = 0.0
     persistence_error = 0.0
     pixel_count = 0
+    motion_true_positive = 0
+    motion_false_positive = 0
+    motion_false_negative = 0
     rollout_error = 0.0
     rollout_persistence_error = 0.0
     rollout_pixel_count = 0
     frame_count = 0
-    for cpu_clip in clips:
-        clip = cpu_clip.to(model.device)
-        for frame_index in range(1, clip.shape[0] - 1):
-            previous = clip[frame_index - 1]
-            current = clip[frame_index]
-            following = clip[frame_index + 1]
-            record = model.record_from_pair(previous, current)
-            target_delta = following - current
-            squared_error += (
-                target_delta - record.predicted_delta
-            ).square().sum().item()
-            persistence_error += target_delta.square().sum().item()
-            pixel_count += following.numel()
-            frame_count += 1
+    active_edge_counts = [0 for _ in model.layers]
+    possible_edge_counts = [0 for _ in model.layers]
+    try:
+        for cpu_clip in clips:
+            clip = cpu_clip.to(model.device)
+            for frame_index in range(1, clip.shape[0] - 1):
+                previous = clip[frame_index - 1]
+                current = clip[frame_index]
+                following = clip[frame_index + 1]
+                record = model.record_from_pair(previous, current)
+                for index, active in enumerate(record.edge_active):
+                    active_edge_counts[index] += int(active.sum().item())
+                    possible_edge_counts[index] += active.numel()
+                target_delta = following - current
+                error = target_delta - record.predicted_delta
+                squared_error += error.square().sum().item()
+                persistence_error += target_delta.square().sum().item()
+                pixel_count += following.numel()
+                target_changed = target_delta.abs() > change_threshold
+                predicted_changed = (
+                    record.predicted_delta.abs() > change_threshold
+                )
+                if model.channels > 1:
+                    target_changed = target_changed.any(dim=-1)
+                    predicted_changed = predicted_changed.any(dim=-1)
+                motion_true_positive += int(
+                    (target_changed & predicted_changed).sum().item()
+                )
+                motion_false_positive += int(
+                    ((~target_changed) & predicted_changed).sum().item()
+                )
+                motion_false_negative += int(
+                    (target_changed & (~predicted_changed)).sum().item()
+                )
+                frame_count += 1
 
-        horizon = min(rollout_horizon, clip.shape[0] - 2)
-        if horizon < 1:
-            continue
-        current = clip[1]
-        persistence = current
-        model.prime_state(clip[0])
-        for offset in range(horizon):
-            following = clip[offset + 2]
-            current = model.predict_next(current)
-            rollout_error += (following - current).square().sum().item()
-            rollout_persistence_error += (
-                following - persistence
-            ).square().sum().item()
-            rollout_pixel_count += following.numel()
+            horizon = min(rollout_horizon, clip.shape[0] - 2)
+            if horizon < 1:
+                continue
+            current = clip[1]
+            persistence = current
+            model.prime_state(clip[0])
+            for offset in range(horizon):
+                following = clip[offset + 2]
+                current = model.predict_next(current)
+                rollout_error += (following - current).square().sum().item()
+                rollout_persistence_error += (
+                    following - persistence
+                ).square().sum().item()
+                rollout_pixel_count += following.numel()
+    finally:
+        model.previous_first_raw = saved_state
+        model.previous_input_frame = saved_input_frame
 
     if not pixel_count or not rollout_pixel_count:
         raise ValueError("Evaluation needs clips with at least three frames")
@@ -133,12 +167,45 @@ def evaluate_video(
             if persistence_mse
             else 0.0
         ),
+        motion_precision=(
+            motion_true_positive
+            / (motion_true_positive + motion_false_positive)
+            if motion_true_positive or motion_false_positive
+            else 1.0
+        ),
+        motion_recall=(
+            motion_true_positive
+            / (motion_true_positive + motion_false_negative)
+            if motion_true_positive or motion_false_negative
+            else 1.0
+        ),
+        motion_f1=(
+            2 * motion_true_positive
+            / (
+                2 * motion_true_positive
+                + motion_false_positive
+                + motion_false_negative
+            )
+            if (
+                motion_true_positive
+                or motion_false_positive
+                or motion_false_negative
+            )
+            else 1.0
+        ),
         psnr=float("inf") if mse == 0 else 10 * log10(1.0 / mse),
         rollout_mse=rollout_mse,
         rollout_persistence_mse=(
             rollout_persistence_error / rollout_pixel_count
         ),
         frame_count=frame_count,
+        active_edge_fractions=tuple(
+            active / possible if possible else 0.0
+            for active, possible in zip(
+                active_edge_counts,
+                possible_edge_counts,
+            )
+        ),
     )
 
 
@@ -167,6 +234,109 @@ def save_prediction_example(
     )
     path.parent.mkdir(parents=True, exist_ok=True)
     image.save(path)
+
+
+def save_one_step_prediction_preview(
+    model: DeepMovingDotPredictor,
+    clip: Tensor,
+    path: Path,
+    *,
+    frame_stride: int = 1,
+    display_scale: int = 4,
+    residual_scale: float = 8.0,
+    duration_ms: int = 100,
+) -> None:
+    """Save an animated comparison of every one-step frame prediction."""
+    if frame_stride < 1:
+        raise ValueError("frame_stride must be positive")
+    if display_scale < 1:
+        raise ValueError("display_scale must be positive")
+    if residual_scale <= 0:
+        raise ValueError("residual_scale must be positive")
+
+    device_clip = clip.to(model.device)
+    labels = (
+        "current",
+        "true next",
+        "predicted next",
+        "true residual",
+        "predicted residual",
+        "absolute error",
+    )
+    frames: list[Image.Image] = []
+    for frame_index in range(1, clip.shape[0] - 1, frame_stride):
+        previous = device_clip[frame_index - 1]
+        current = device_clip[frame_index]
+        target = device_clip[frame_index + 1]
+        record = model.record_from_pair(previous, current)
+        predicted = (current + record.predicted_delta).clamp(0.0, 1.0)
+        target_delta = target - current
+        error = (predicted - target).abs()
+        tensors = (
+            current,
+            target,
+            predicted,
+            (0.5 + residual_scale * target_delta).clamp(0.0, 1.0),
+            (0.5 + residual_scale * record.predicted_delta).clamp(0.0, 1.0),
+            (residual_scale * error).clamp(0.0, 1.0),
+        )
+        panels: list[Image.Image] = []
+        for tensor in tensors:
+            array = (
+                tensor.detach().cpu().numpy() * 255
+            ).round().clip(0, 255).astype(np.uint8)
+            panel = Image.fromarray(
+                array,
+                mode="L" if tensor.ndim == 2 else "RGB",
+            ).convert("RGB")
+            panels.append(
+                panel.resize(
+                    (
+                        panel.width * display_scale,
+                        panel.height * display_scale,
+                    ),
+                    Image.Resampling.NEAREST,
+                )
+            )
+
+        header_height = 28
+        footer_height = 20
+        canvas = Image.new(
+            "RGB",
+            (
+                sum(panel.width for panel in panels),
+                header_height + panels[0].height + footer_height,
+            ),
+            "black",
+        )
+        draw = ImageDraw.Draw(canvas)
+        left = 0
+        for label, panel in zip(labels, panels):
+            draw.text((left + 4, 7), label, fill="white")
+            canvas.paste(panel, (left, header_height))
+            left += panel.width
+        mse = error.square().mean().item()
+        persistence_mse = target_delta.square().mean().item()
+        draw.text(
+            (4, header_height + panels[0].height + 3),
+            (
+                f"frame {frame_index + 1}  mse={mse:.7f}  "
+                f"persistence={persistence_mse:.7f}"
+            ),
+            fill="white",
+        )
+        frames.append(canvas)
+
+    if not frames:
+        raise ValueError("Prediction preview needs at least three frames")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    frames[0].save(
+        path,
+        save_all=True,
+        append_images=frames[1:],
+        duration=duration_ms,
+        loop=0,
+    )
 
 
 def main() -> None:
@@ -240,6 +410,7 @@ def main() -> None:
         local_connectivity_scope="all",
         bottleneck_fraction=args.bottleneck_fraction,
         minimum_weight=args.minimum_weight,
+        pixel_residual_input=True,
     ).to(device)
 
     started = perf_counter()

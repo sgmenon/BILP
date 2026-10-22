@@ -11,6 +11,7 @@ import torch
 
 from experiments.moving_dot.deep import DeepMovingDotPredictor
 from experiments.video.physion_contact import (
+    calibration_frame_pairs,
     evaluate_contact,
     evaluate_prediction,
     load_labeled_split,
@@ -32,16 +33,33 @@ def main() -> None:
         default=Path("data/physion-drop/clips"),
     )
     parser.add_argument("--size", type=int, default=128)
+    parser.add_argument("--adapter-pool", type=int, default=4)
+    parser.add_argument("--channels", type=int, choices=(1, 3), default=1)
+    parser.add_argument(
+        "--input-representation",
+        choices=("residual", "current"),
+        default="residual",
+    )
     parser.add_argument("--frame-stride", type=int, default=3)
     parser.add_argument("--widths", type=_integers, default=[96, 192, 384])
     parser.add_argument("--depths", type=_integers, default=[1, 2, 3])
     parser.add_argument("--seeds", type=_integers, default=[3])
     parser.add_argument("--observations", type=int, default=500)
+    parser.add_argument("--calibration-observations", type=int, default=256)
+    parser.add_argument("--initial-edge-activity", type=float, default=0.05)
+    parser.add_argument("--bias-proportional-gain", type=float, default=1.5e-3)
+    parser.add_argument("--bias-integral-gain", type=float, default=1.5e-4)
     parser.add_argument("--max-train-clips", type=int, default=16)
     parser.add_argument("--max-validation-clips", type=int, default=8)
     parser.add_argument("--tap-size", type=int, default=10)
     parser.add_argument("--task-correction-gain", type=float, default=0.1)
-    parser.add_argument("--output-fan-in", type=int, default=10)
+    parser.add_argument("--local-connectivity", type=float, default=0.02)
+    parser.add_argument("--local-connectivity-sigma", type=float, default=0.05)
+    parser.add_argument(
+        "--local-connectivity-scope",
+        choices=("all", "hidden"),
+        default="all",
+    )
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument(
         "--output",
@@ -57,6 +75,8 @@ def main() -> None:
         "train",
         size=args.size,
         frame_stride=args.frame_stride,
+        adapter_pool=args.adapter_pool,
+        channels=args.channels,
         max_clips=args.max_train_clips,
     )
     validation = load_labeled_split(
@@ -64,28 +84,37 @@ def main() -> None:
         "validation",
         size=args.size,
         frame_stride=args.frame_stride,
+        adapter_pool=args.adapter_pool,
+        channels=args.channels,
         max_clips=args.max_validation_clips,
     )
+    if args.size % args.adapter_pool:
+        raise ValueError("--size must be divisible by --adapter-pool")
+    adapted_size = args.size // args.adapter_pool
     rows: list[dict[str, object]] = []
     for depth in args.depths:
         for width in args.widths:
             for seed in args.seeds:
                 for adapted in (False, True):
-                    connectivity = min(
-                        1.0,
-                        args.output_fan_in / width,
-                    )
                     model = DeepMovingDotPredictor(
-                        grid_size=args.size,
-                        channels=3,
+                        grid_size=adapted_size,
+                        channels=args.channels,
                         hidden_size=width,
                         hidden_layer_count=depth,
                         seed=seed,
+                        bias_proportional_gain=args.bias_proportional_gain,
+                        bias_integral_gain=args.bias_integral_gain,
                         inhibitory_fraction=0.06,
-                        local_connectivity_fraction=connectivity,
-                        local_connectivity_sigma=connectivity,
-                        local_connectivity_scope="all",
+                        local_connectivity_fraction=args.local_connectivity,
+                        local_connectivity_sigma=args.local_connectivity_sigma,
+                        local_connectivity_scope=args.local_connectivity_scope,
                         bottleneck_fraction=None,
+                        pixel_residual_input=(
+                            args.input_representation == "residual"
+                        ),
+                        current_frame_input=(
+                            args.input_representation == "current"
+                        ),
                     )
                     readout = LayerTapReadout(
                         depth,
@@ -93,6 +122,15 @@ def main() -> None:
                         tap_size=args.tap_size,
                         seed=seed + 10_000,
                     )
+                    pairs = calibration_frame_pairs(
+                        train,
+                        args.calibration_observations,
+                    )
+                    if pairs:
+                        model.calibrate_biases(
+                            pairs,
+                            target_activity=args.initial_edge_activity,
+                        )
                     started = perf_counter()
                     train_interleaved(
                         model,

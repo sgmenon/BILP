@@ -593,6 +593,118 @@ arriving from deeper taps, and applied once to each predictive hidden layer.
 The count of ten is a small-task starting point, not a general embedding-size
 claim.
 
+For this video pilot, a fixed 4×4 average-pooling adapter first converts each
+128×128 frame into a spatially organized 32×32 frame. The first predictive
+layer then receives the frame difference directly. Every adapted scalar is
+represented by adjacent nonnegative channels
+
+$$
+\left[\max(x_t-x_{t-1},0),\ \max(x_{t-1}-x_t,0)\right].
+$$
+
+The grayscale baseline therefore produces 1,024 held values and 2,048
+first-layer residual inputs. Its matched RGB condition produces 3,072 and
+6,144 respectively. The adapter has no learned weights, biases, or correction
+state. Residual-only input removes unchanged scene content, so a later matched
+experiment may need to add a held-frame pathway if the stationary target cannot
+be recovered from motion alone.
+
+Before correction begins, 256 unlabeled frame pairs calibrate each layer's
+connection biases sequentially. For source activation quantile
+$q=1-\rho$, where the default target activity is $\rho=0.10$, each edge starts
+with $b_{ij}=w_{ij}q_i$. This leaves random weights unchanged while ensuring
+that the observed sensor stream can open a small fraction of gates. Configure
+this with `--calibration-observations` and `--initial-edge-activity`.
+
+Calibration controls aggregate edge activity but does not guarantee that every
+connection participates. During training, each new video clip therefore starts
+a 32-observation homeostatic window. A hidden connection that remains silent
+through that window and has never received a nonzero local correction gets one
+10% threshold reduction. The opportunity is repeated in later scenes, but the
+connection is permanently exempt as soon as it activates and receives
+meaningful correction. This keeps evaluation forward passes immutable and
+avoids reopening already learned sparse features. Configure the mechanism with
+`--homeostasis-window` and `--homeostasis-bias-reduction`; setting the window
+to zero disables it.
+
+A matched 3,000-observation one-clip trial lowered 5,760 previously dormant
+connection thresholds. Those connections subsequently activated and latched,
+so later scene windows made no further changes. Compared with homeostasis
+disabled, one-step F1 remained `17.5%`, residual MSE remained `0.000065`, and
+the cumulative activity pass pruned 115 rather than 0 edges. Rollout MSE
+improved slightly from `0.024110` to `0.023578`. Connection-level bootstrap is
+therefore operating as intended, but this short cross-scene trial shows no
+one-step generalization gain.
+
+On the repeated 219-frame training scene itself, 3,000 observations correspond
+to about 13.8 passes. Without/with homeostasis, final residual MSE was
+`0.000005846`/`0.000005858` against persistence at `0.000010272`, and motion
+F1 was `57.28%`/`57.06%`. Thus both learned the scene and beat persistence by
+about 43%, while the present fixed-window homeostasis setting was marginally
+worse rather than better.
+
+In the first matched grayscale run, calibration raised held-out active-edge
+fractions from roughly `0.1%/0.0%` to `2.6%/2.4%` and motion F1 from `2.1%`
+to `16.6%` after 10,000 observations. It solved gate starvation but not
+prediction: one-step MSE was `12.5%` worse than persistence and rollout MSE
+rose to `0.003322` versus the `0.000226` persistence baseline. Net weights
+decreased on 74.7% of input-layer and 65.6% of output-layer surviving edges,
+but mean absolute changes remained only `0.000071` and `0.000233`; no weights
+reached the `0.001` dead-zone. Reward asymmetry should therefore be evaluated
+against motion precision and recall before increasing positive correction,
+because indiscriminate opening could further worsen false motion.
+
+A 5,000-observation PI sweep confirmed that stronger correction closes gates
+and trades recall for precision. At 1×/3×/10× the moving-dot gains, motion
+precision was `13.6%`/`14.7%`/`16.1%`, recall was
+`21.5%`/`19.7%`/`16.6%`, and F1 was `16.7%`/`16.9%`/`16.3%`.
+Persistence-relative MSE improved from `-16.1%` to `-12.4%` to `-8.3%`, but
+never beat zero-motion persistence. At 10×, output-layer biases increased on
+79.7% of edges and activity fell to 2.0%. Stronger PI therefore suppresses
+false motion but trends toward shutting prediction off rather than learning
+the correct residual. The gains remain configurable through
+`--bias-proportional-gain` and `--bias-integral-gain`. The later overfitting
+ladder established that 3× beats persistence, so it is now the default.
+
+The subsequent trunk-only overfitting ladder established that the learning
+rule can fit real video motion:
+
+- On one 32×32 grayscale clip, residual input at width 2,000, 10% calibrated
+  activity, and 3× PI reached `60.8%` motion F1, improved one-step MSE by
+  `47.4%`, and improved eight-step rollout MSE by `37.0%` after 10,000
+  observations.
+- Current-frame input with residual-only output reached only `22.5%` F1 and
+  `14.8%` one-step gain. Residual input is therefore retained.
+- Four training clips at matched exposure reached `42.9%` F1, `38.4%`
+  one-step gain, and `14.9%` rollout gain.
+- Sixteen training clips at fixed 40,000-observation compute reached `34.9%`
+  F1, `29.4%` one-step gain, and `2.1%` rollout gain on those clips.
+- Transfer from the early `all_bowls` training clips to the separately
+  distributed `simple`/`sizes` validation clips remained at persistence:
+  `21.5%` F1 and `-0.27%` one-step gain.
+- A same-`all_bowls` four-clip holdout reached `16.4%` F1 and `5.5%`
+  one-step gain, showing modest within-scenario generalization but poor
+  scenario transfer.
+
+Controlled same-scenario variations did not reveal a simple scaling fix.
+Width 4,000 raised holdout F1 to `22.0%` but reduced MSE gain and destabilized
+rollout. Connectivity at 1%/2%/4% produced F1 of
+`7.3%`/`16.4%`/`18.1%`; 2% retained the best balance. Inhibition at
+0%/6%/12% produced F1 of `16.7%`/`16.4%`/`15.3%`, so inhibition was not the
+limiting factor. PI at 1×/3×/10× produced F1 of
+`18.4%`/`16.4%`/`11.7%`, while 3× had the best MSE gain. At 16×16, MSE gain
+improved to `11.1%`, but motion F1 fell to `10.2%`; 24×24 provided neither
+advantage. The reproducible harness is
+`python -m experiments.video.trunk_sweep`.
+
+These results motivate a V1-like front end, but not an unmeasured segmentation
+stack. The next controlled architecture should train or freeze a spatial
+encoder against an explicit objective—segmentation labels, temporal region
+consistency, or a pretrained visual representation—then expose its
+spatially aligned object/edge features to the residual-prediction trunk.
+Encoder correction and predictive correction must be measured separately so
+that a stronger front end cannot conceal failure of the local trunk rule.
+
 Averaging does not by itself represent temporal order, but each predictive
 state already depends on an ordered frame transition. If that is insufficient,
 temporal memory belongs in the readout and should be tested separately rather
@@ -637,8 +749,8 @@ These tests preserve known dynamics while adding simultaneous active pixels, amb
 
 ### Stage 1: predictive-trunk visual dynamics
 
-Start with Physion Drop clips at 128×128 RGB and ten sampled frames per
-second. The learner receives no segmentation, object position, collision
+Start with Physion Drop clips at 128×128 RGB and the native frame cadence.
+The learner receives no segmentation, object position, collision
 metadata, or other simulator state. The standardized red agent and yellow
 patient remain part of the RGB input, so identifying task-relevant objects is
 learned rather than supplied.
@@ -662,19 +774,52 @@ source clips. The official benchmark test set is untouched.
 Run the CPU pilot with:
 
 ```bash
-python -m experiments.video.physion_contact \
-  --size=128 \
-  --frame-stride=3 \
-  --hidden-size=96 \
-  --hidden-layers=1 \
-  --observations=500
+python -m experiments.video.physion_contact
 ```
 
-Add `--update-trunk-from-task` for the task-adapted condition. Without it, the
-same Purkinje-like taps and binary head train against contact labels while the
-predictive trunk receives only frame correction. Evaluation reports balanced
-contact accuracy, held-out residual MSE, persistence-relative improvement,
-and rollout MSE against a frozen-frame rollout.
+The default is currently a grayscale, trunk-only convergence baseline:
+width 2,000, one hidden layer, 10% calibrated initial activity, 2% Gaussian
+connectivity, 6% inhibitory neurons, 3× PI gains, and
+`--task-correction-gain=0`. The fixed, parameter-free adapter averages each
+non-overlapping 4×4 patch, producing a spatially organized 32×32 grayscale
+sequence before the positive/negative residual split. This reduces the
+one-layer topology to roughly 164,000 edges; `--channels=3` runs the matched
+491,760-edge RGB condition. Add a positive
+`--task-correction-gain` and `--update-trunk-from-task` only after frame
+prediction converges. Evaluation reports held-out residual MSE,
+persistence-relative improvement, motion F1, and rollout MSE against a
+frozen-frame rollout.
+
+Pass `--prediction-preview=artifacts/physion_one_step.gif` to save an animated
+per-frame diagnostic after training. Each frame shows the current input, true
+next frame, predicted next frame, amplified true and predicted residuals, and
+amplified absolute error, with one-step model and persistence MSE printed
+below. `--prediction-preview-stride` can reduce the animation length.
+
+The one-layer RGB baseline uses width 2,000 with 2% Gaussian connectivity
+everywhere. This is wider than the initial width-1,000 pilot while reducing
+retained trunk edges from roughly 12.3 million to about 0.5 million. The
+`hidden` locality scope leaves adapter-to-hidden and hidden-to-output
+connections global; with one hidden layer there is no hidden-to-hidden layer,
+so that scope is reserved for deeper follow-up runs.
+
+Training prints balanced contact accuracy, both class recalls, one-step frame
+MSE against persistence, motion F1 at a two-level 8-bit change threshold, and
+trunk connection counts every 1,000 observations on eight validation clips.
+It separately reports present, zero-gain, and cumulatively pruned trunk edges.
+Per-layer diagnostics report validation activity, fractions of surviving
+weights above and below their initialized values, mean absolute weight change,
+and weight quantiles.
+Change the reporting schedule with `--progress-interval` and
+`--progress-validation-clips`, or pass `--progress-interval=0` to disable
+checkpoints. Physical pruning runs every 1,000 observations. Activity pruning
+starts after 1,000 observations and removes edges whose cumulative lifetime
+activity remains below 0.1%; unlike the older interval counters, surviving
+edges retain their activity history across pruning cycles. The moving-dot
+dead-zone also snaps weights at or below `0.001` to zero during correction;
+physical pruning compacts both dead-zone and persistently inactive edges.
+Changing `--minimum-activity-rate` or `--minimum-weight` changes this lossy
+structural criterion.
 
 The harness accepts `--device=auto`, `cpu`, `cuda`, or `mps`. Sparse topology,
 weights, biases, PI traces, pruning counters, and correction tensors move

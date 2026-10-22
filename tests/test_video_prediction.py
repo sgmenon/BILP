@@ -13,8 +13,10 @@ from experiments.video.data import (
 from experiments.video.prediction import (
     evaluate_video,
     resolve_device,
+    save_one_step_prediction_preview,
     train_online,
 )
+from experiments.video.spatial_adapter import spatially_pool_clip
 
 
 def _write_clip(directory: Path, values: list[int]) -> None:
@@ -78,6 +80,53 @@ def test_frame_loader_preserves_rgb_channels(tmp_path: Path) -> None:
     assert torch.allclose(clip[0, 0, 0], torch.tensor([1.0, 0.0, 0.0]))
 
 
+def test_fixed_spatial_adapter_pools_rgb_without_mixing_channels() -> None:
+    clip = torch.zeros(2, 8, 8, 3)
+    clip[:, :4, :4] = torch.tensor([1.0, 0.5, 0.25])
+
+    adapted = spatially_pool_clip(clip, pool_size=4)
+
+    assert adapted.shape == (2, 2, 2, 3)
+    assert torch.equal(
+        adapted[:, 0, 0],
+        torch.tensor([[1.0, 0.5, 0.25], [1.0, 0.5, 0.25]]),
+    )
+    assert torch.equal(adapted[:, 1, 1], torch.zeros(2, 3))
+
+
+def test_fixed_spatial_adapter_preserves_grayscale_shape() -> None:
+    clip = torch.ones(2, 8, 8)
+
+    adapted = spatially_pool_clip(clip, pool_size=4)
+
+    assert adapted.shape == (2, 2, 2)
+    assert torch.equal(adapted, torch.ones_like(adapted))
+
+
+def test_one_step_prediction_preview_contains_each_transition(
+    tmp_path: Path,
+) -> None:
+    clip = torch.zeros(5, 4, 4)
+    clip[1, 1, 1] = 1
+    clip[2, 1, 2] = 1
+    model = DeepMovingDotPredictor(
+        grid_size=4,
+        hidden_size=8,
+        hidden_layer_count=1,
+        inhibitory_fraction=0.0,
+        bottleneck_fraction=None,
+        current_frame_input=True,
+    )
+    destination = tmp_path / "predictions.gif"
+
+    save_one_step_prediction_preview(model, clip, destination)
+
+    with Image.open(destination) as preview:
+        assert preview.n_frames == 3
+        assert preview.width == 4 * 4 * 6
+        assert preview.height > 4 * 4
+
+
 def test_video_harness_trains_and_reports_generic_metrics() -> None:
     frames = torch.zeros(8, 4, 4)
     for index in range(frames.shape[0]):
@@ -102,6 +151,8 @@ def test_video_harness_trains_and_reports_generic_metrics() -> None:
         minimum_activity_rate=0.0,
         minimum_weight=0.0,
     )
+    saved_state = model.previous_first_raw.clone()
+    saved_input_frame = model.previous_input_frame.clone()
     metrics = evaluate_video(model, [frames], rollout_horizon=3)
 
     assert any(
@@ -109,9 +160,14 @@ def test_video_harness_trains_and_reports_generic_metrics() -> None:
         for layer, old_weight in zip(model.layers, old_weights)
     )
     assert metrics.frame_count == 6
+    assert 0 <= metrics.motion_precision <= 1
+    assert 0 <= metrics.motion_recall <= 1
+    assert 0 <= metrics.motion_f1 <= 1
     assert metrics.residual_mse >= 0
     assert metrics.persistence_mse > 0
     assert metrics.rollout_mse >= 0
+    assert torch.equal(model.previous_first_raw, saved_state)
+    assert torch.equal(model.previous_input_frame, saved_input_frame)
 
 
 def test_model_state_moves_to_requested_device() -> None:
@@ -128,6 +184,7 @@ def test_model_state_moves_to_requested_device() -> None:
         for controller in model.bias_controllers
     )
     assert all(counts.device.type == "cpu" for counts in model.activity_counts)
+    assert model.previous_input_frame.device.type == "cpu"
 
 
 @pytest.mark.skipif(
