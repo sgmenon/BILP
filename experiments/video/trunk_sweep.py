@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from argparse import ArgumentParser
 import csv
+from argparse import ArgumentParser
 from pathlib import Path
 from time import perf_counter
 
@@ -75,10 +75,7 @@ def main() -> None:
 
     if args.size % args.adapter_pool:
         raise ValueError("--size must be divisible by --adapter-pool")
-    if any(
-        mode not in {"residual", "current"}
-        for mode in args.input_representations
-    ):
+    if any(mode not in {"residual", "current"} for mode in args.input_representations):
         raise ValueError("Input representations must be residual or current")
     torch.set_grad_enabled(False)
     torch.set_num_threads(args.threads)
@@ -171,11 +168,7 @@ def main() -> None:
                         "evaluation": (
                             "validation"
                             if args.evaluate_validation
-                            else (
-                                "holdout"
-                                if holdout_clips
-                                else "training"
-                            )
+                            else ("holdout" if holdout_clips else "training")
                         ),
                         "width": width,
                         "activity": activity,
@@ -188,9 +181,7 @@ def main() -> None:
                         "residual_mse": metrics.residual_mse,
                         "persistence_gain": metrics.persistence_improvement,
                         "rollout_mse": metrics.rollout_mse,
-                        "rollout_persistence_mse": (
-                            metrics.rollout_persistence_mse
-                        ),
+                        "rollout_persistence_mse": (metrics.rollout_persistence_mse),
                         "connections": model.present_connection_count(),
                         "pruned": model.total_pruned,
                         "active_input": metrics.active_edge_fractions[0],

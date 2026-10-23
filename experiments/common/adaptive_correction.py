@@ -33,16 +33,13 @@ class PICorrection:
 
     def update(self, correction: Tensor) -> Tensor:
         active = correction != 0
-        accumulated = (
-            self.integral_decay * self.integral + correction
-        ).clamp(
+        accumulated = (self.integral_decay * self.integral + correction).clamp(
             min=-self.integral_limit,
             max=self.integral_limit,
         )
         self.integral = torch.where(active, accumulated, self.integral)
         pi_correction = (
-            self.proportional_gain * correction
-            + self.integral_gain * self.integral
+            self.proportional_gain * correction + self.integral_gain * self.integral
         )
         return torch.where(active, pi_correction, 0.0)
 
@@ -53,9 +50,7 @@ class PICorrection:
     def append_connections(self, count: int) -> None:
         """Add zero-history state for newly created edges."""
         if count:
-            self.integral = torch.cat(
-                [self.integral, self.integral.new_zeros(count)]
-            )
+            self.integral = torch.cat([self.integral, self.integral.new_zeros(count)])
 
     def to(self, device: torch.device | str) -> PICorrection:
         self.integral = self.integral.to(device)

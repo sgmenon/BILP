@@ -82,8 +82,7 @@ class LayerTapReadout:
             for layer in self.layers
         ]
         self.activity_counts = [
-            torch.zeros(layer.edge_count, dtype=torch.int64)
-            for layer in self.layers
+            torch.zeros(layer.edge_count, dtype=torch.int64) for layer in self.layers
         ]
         self.activity_observations = 0
         self.total_pruned = 0
@@ -131,14 +130,10 @@ class LayerTapReadout:
         recorded_active: Tensor,
     ) -> None:
         layer = self.layers[layer_index]
-        edge_correction = (
-            target_correction[layer.target_index] * recorded_active
-        )
+        edge_correction = target_correction[layer.target_index] * recorded_active
         layer.bias.sub_(self.controllers[layer_index].update(edge_correction))
         layer.bias.clamp_(min=0.0)
-        final_active = (
-            layer.edge_contribution(source) > 0
-        ) & recorded_active
+        final_active = (layer.edge_contribution(source) > 0) & recorded_active
         layer.weight.add_(
             self.weight_learning_rate
             * target_correction[layer.target_index]
@@ -168,9 +163,7 @@ class LayerTapReadout:
             layer.source_index,
             contribution,
         )
-        source_correction = (
-            correction_sum / contribution_sum.clamp_min(1e-12)
-        )
+        source_correction = correction_sum / contribution_sum.clamp_min(1e-12)
         source_correction *= source > 0
         return (source + source_correction).clamp_min(0.0)
 
@@ -185,12 +178,8 @@ class LayerTapReadout:
         """Correct the binary head and return desired trunk hidden states."""
         if correction_gain < 0:
             raise ValueError("correction_gain must be nonnegative")
-        desired_output = record.output.new_tensor(
-            [1.0, 0.0] if contact else [0.0, 1.0]
-        )
-        output_correction = correction_gain * (
-            desired_output - record.output
-        )
+        desired_output = record.output.new_tensor([1.0, 0.0] if contact else [0.0, 1.0])
+        output_correction = correction_gain * (desired_output - record.output)
         output_index = self.hidden_layer_count
         self._update_layer(
             output_index,
@@ -207,9 +196,7 @@ class LayerTapReadout:
         )
 
         desired_hidden: list[Tensor] = []
-        for index, (layer, source) in enumerate(
-            zip(self.tap_layers, hidden)
-        ):
+        for index, (layer, source) in enumerate(zip(self.tap_layers, hidden)):
             start = index * self.tap_size
             desired_tap = desired_combined[start : start + self.tap_size]
             tap_correction = desired_tap - record.tap_output[index]
@@ -229,9 +216,7 @@ class LayerTapReadout:
                 )
             )
 
-        for index, active in enumerate(
-            [*record.tap_active, record.output_active]
-        ):
+        for index, active in enumerate([*record.tap_active, record.output_active]):
             self.activity_counts[index] += active.to(torch.int64)
         self.activity_observations += 1
         return tuple(desired_hidden)
@@ -268,9 +253,7 @@ class LayerTapReadout:
         pruned = 0
         for index, layer in enumerate(self.layers):
             rate = self.activity_counts[index] / self.activity_observations
-            keep = (rate >= minimum_activity_rate) & (
-                layer.weight > minimum_weight
-            )
+            keep = (rate >= minimum_activity_rate) & (layer.weight > minimum_weight)
             pruned += int((~keep).sum().item())
             layer.filter_edges(keep)
             self.controllers[index].filter_connections(keep)
@@ -287,7 +270,4 @@ class LayerTapReadout:
         return sum(layer.edge_count for layer in self.layers)
 
     def zero_weight_connection_count(self) -> int:
-        return sum(
-            int((layer.weight <= 0).sum().item())
-            for layer in self.layers
-        )
+        return sum(int((layer.weight <= 0).sum().item()) for layer in self.layers)

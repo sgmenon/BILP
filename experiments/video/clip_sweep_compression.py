@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from argparse import ArgumentParser
 import csv
+from argparse import ArgumentParser
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -162,12 +162,8 @@ def _aggregate_layer(
     )
     layer.weight = weight
     layer.bias = weighted_bias / denominator
-    model.connection_update_scale[layer_index] = (
-        weighted_scale / denominator
-    )
-    model.bias_controllers[layer_index].integral = (
-        weighted_integral / denominator
-    )
+    model.connection_update_scale[layer_index] = weighted_scale / denominator
+    model.bias_controllers[layer_index].integral = weighted_integral / denominator
     model.corrected_edges[layer_index] = corrected > 0
     model.scene_active_edges[layer_index] = scene_active > 0
     model.activity_counts[layer_index] = torch.zeros(
@@ -190,9 +186,7 @@ def compress_last_sweep(
         or model.bottleneck_layer_indices
         or len(model.layers) != 2
     ):
-        raise ValueError(
-            "The compression probe supports one direct hidden layer only"
-        )
+        raise ValueError("The compression probe supports one direct hidden layer only")
     if activity.ndim != 2 or activity.shape[1] != model.hidden_size:
         raise ValueError("Activity must be frames by current hidden neurons")
 
@@ -267,9 +261,7 @@ def compress_last_sweep(
     )
     model.hidden_size = neurons_after
     model.first_raw_size = neurons_after
-    model.previous_first_raw = model.previous_first_raw.new_zeros(
-        neurons_after
-    )
+    model.previous_first_raw = model.previous_first_raw.new_zeros(neurons_after)
     model.activity_observations = 0
     model.scene_homeostasis_observations = 0
 
@@ -292,16 +284,14 @@ def _filter_model_edges(
     """Filter every piece of per-edge state in lockstep."""
     model.layers[layer_index].filter_edges(keep)
     model.bias_controllers[layer_index].filter_connections(keep)
-    model.connection_update_scale[layer_index] = (
-        model.connection_update_scale[layer_index][keep]
-    )
+    model.connection_update_scale[layer_index] = model.connection_update_scale[
+        layer_index
+    ][keep]
     model.initial_weight[layer_index] = model.initial_weight[layer_index][keep]
     model.initial_bias[layer_index] = model.initial_bias[layer_index][keep]
     model.activity_counts[layer_index] = model.activity_counts[layer_index][keep]
     model.corrected_edges[layer_index] = model.corrected_edges[layer_index][keep]
-    model.scene_active_edges[layer_index] = (
-        model.scene_active_edges[layer_index][keep]
-    )
+    model.scene_active_edges[layer_index] = model.scene_active_edges[layer_index][keep]
 
 
 def _active_connections_per_frame(
@@ -309,8 +299,7 @@ def _active_connections_per_frame(
     fractions: tuple[float, ...],
 ) -> float:
     return sum(
-        layer.edge_count * fraction
-        for layer, fraction in zip(model.layers, fractions)
+        layer.edge_count * fraction for layer, fraction in zip(model.layers, fractions)
     )
 
 
@@ -428,26 +417,20 @@ def main() -> None:
                 compressed,
                 [labeled_clip],
             )
-            before.update(
-                _metric_columns("validation", compressed, validation)
-            )
+            before.update(_metric_columns("validation", compressed, validation))
             result = compress_last_sweep(compressed, compressed_activity)
             after = _metric_columns(
                 "train",
                 compressed,
                 [labeled_clip],
             )
-            after.update(
-                _metric_columns("validation", compressed, validation)
-            )
+            after.update(_metric_columns("validation", compressed, validation))
             control_metrics = _metric_columns(
                 "train",
                 control,
                 [labeled_clip],
             )
-            control_metrics.update(
-                _metric_columns("validation", control, validation)
-            )
+            control_metrics.update(_metric_columns("validation", control, validation))
 
             common = {
                 "clip": clip_index,
@@ -456,9 +439,7 @@ def main() -> None:
                 "mean_active_neurons": float(
                     compressed_activity.sum(dim=1).float().mean().item()
                 ),
-                "control_active_neurons": int(
-                    control_activity.any(dim=0).sum().item()
-                ),
+                "control_active_neurons": int(control_activity.any(dim=0).sum().item()),
                 "neurons_before": result.neurons_before,
                 "active_neurons": result.active_neurons,
                 "neurons_after": result.neurons_after,

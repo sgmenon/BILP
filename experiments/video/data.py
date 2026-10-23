@@ -20,9 +20,7 @@ def discover_clip_directories(
     """Find directories containing ordered image frames."""
     split_root = root / split
     if not split_root.is_dir():
-        raise FileNotFoundError(
-            f"Expected video split directory: {split_root}"
-        )
+        raise FileNotFoundError(f"Expected video split directory: {split_root}")
     clips: list[Path] = []
     for directory in [split_root, *sorted(split_root.rglob("*"))]:
         if not directory.is_dir():
@@ -44,9 +42,7 @@ def _load_thumbnail(path: Path, size: int, channels: int) -> Tensor:
         side = min(width, height)
         left = (width - side) // 2
         top = (height - side) // 2
-        thumbnail = converted.crop(
-            (left, top, left + side, top + side)
-        ).resize(
+        thumbnail = converted.crop((left, top, left + side, top + side)).resize(
             (size, size),
             Image.Resampling.LANCZOS,
         )
@@ -77,12 +73,8 @@ def load_clip(
     if max_frames is not None:
         frame_paths = frame_paths[:max_frames]
     if len(frame_paths) < 3:
-        raise ValueError(
-            f"Clip needs at least three sampled frames: {directory}"
-        )
-    return torch.stack(
-        [_load_thumbnail(path, size, channels) for path in frame_paths]
-    )
+        raise ValueError(f"Clip needs at least three sampled frames: {directory}")
+    return torch.stack([_load_thumbnail(path, size, channels) for path in frame_paths])
 
 
 def iter_clips(

@@ -152,7 +152,7 @@ Requests reaching the same source neuron from several downstream neurons are
 combined by an allocation-weighted average rather than a sum. A connection
 whose updated weight is at or below the configured minimum cannot be inverted.
 When every sign is positive, the implementation retains the original
-$q_{ij}^*=\alpha_{ij}h_j^*$ calculation exactly, avoiding an otherwise
+$q_{ij}^_=\alpha\_{ij}h_j^_$ calculation exactly, avoiding an otherwise
 equivalent floating-point rearrangement that changes this discontinuous
 training trajectory.
 The backward run sets its weight to zero immediately, reallocates its target
@@ -869,23 +869,23 @@ The first version does not need to match backpropagation. Showing that local fee
 
 ## References
 
-1. LeCun, Y. (2022). [*A Path Towards Autonomous Machine Intelligence*](https://openreview.net/forum?id=BZ5a1r-kVsf).
-2. Assran, M. et al. (2023). [*Self-Supervised Learning from Images with a Joint-Embedding Predictive Architecture*](https://arxiv.org/abs/2301.08243).
-3. Bardes, A. et al. (2024). [*V-JEPA: Latent Video Prediction for Visual Representation Learning*](https://openreview.net/forum?id=WFYbBOEOtv).
-4. Lillicrap, T. P. et al. (2016). [*Random Synaptic Feedback Weights Support Error Backpropagation for Deep Learning*](https://www.nature.com/articles/ncomms13276).
-5. Nøkland, A. (2016). [*Direct Feedback Alignment Provides Learning in Deep Neural Networks*](https://proceedings.neurips.cc/paper/2016/hash/d490d7b4576290fa60eb31b5fc917ad1-Abstract.html).
-6. Scellier, B. & Bengio, Y. (2017). [*Equilibrium Propagation: Bridging the Gap Between Energy-Based Models and Backpropagation*](https://doi.org/10.3389/fncom.2017.00024).
-7. Bellec, G. et al. (2020). [*A Solution to the Learning Dilemma for Recurrent Networks of Spiking Neurons*](https://www.nature.com/articles/s41467-020-17236-y).
-8. Frémaux, N. & Gerstner, W. (2016). [*Neuromodulated Spike-Timing-Dependent Plasticity, and Theory of Three-Factor Learning Rules*](https://doi.org/10.3389/fncir.2015.00085).
-9. Hinton, G. (2022). [*The Forward-Forward Algorithm: Some Preliminary Investigations*](https://arxiv.org/abs/2212.13345).
-10. Evci, U. et al. (2020). [*Rigging the Lottery: Making All Tickets Winners*](https://proceedings.mlr.press/v119/evci20a.html).
-11. Tadros, T. et al. (2022). [*Sleep-Like Unsupervised Replay Reduces Catastrophic Forgetting in Artificial Neural Networks*](https://www.nature.com/articles/s41467-022-34938-7).
-12. Hsieh, J.-T. et al. (2018). [*Learning to Decompose and Disentangle Representations for Video Prediction*](https://arxiv.org/abs/1806.04166).
-13. Karl, M. et al. (2019). [*On the Difficulty of Learning and Predicting the Long-Term Dynamics of Bouncing Objects*](https://arxiv.org/abs/1907.13494).
-14. Bear, D. M. et al. (2021). [*Physion: Evaluating Physical Prediction from Vision in Humans and Machines*](https://datasets-benchmarks-proceedings.neurips.cc/paper/2021/hash/d09bf41544a3365a46c9077ebb5e35c3-Abstract-round1.html).
-15. Neftci, E. O., Mostafa, H. & Zenke, F. (2019). [*Surrogate Gradient Learning in Spiking Neural Networks*](https://arxiv.org/abs/1901.09948).
-16. Ba, J. L. et al. (2016). [*Using Fast Weights to Attend to the Recent Past*](https://papers.nips.cc/paper/2016/hash/9f44e956e3a2b7b5598c625fcc802c36-Abstract.html).
-17. Miconi, T., Stanley, K. & Clune, J. (2018). [*Differentiable Plasticity: Training Plastic Neural Networks with Backpropagation*](https://proceedings.mlr.press/v80/miconi18a.html).
-18. Foster, D. J. & Wilson, M. A. (2006). [*Reverse Replay of Behavioural Sequences in Hippocampal Place Cells During the Awake State*](https://doi.org/10.1038/nature04587).
-19. Gerstner, W. et al. (2018). [*Eligibility Traces and Plasticity on Behavioral Time Scales: Experimental Support of NeoHebbian Three-Factor Learning Rules*](https://doi.org/10.3389/fncir.2018.00053).
-20. Apps, R. & Garwicz, M. (2005). [*Anatomical and Physiological Foundations of Cerebellar Information Processing*](https://doi.org/10.1038/nrn1646).
+1. LeCun, Y. (2022). [_A Path Towards Autonomous Machine Intelligence_](https://openreview.net/forum?id=BZ5a1r-kVsf).
+2. Assran, M. et al. (2023). [_Self-Supervised Learning from Images with a Joint-Embedding Predictive Architecture_](https://arxiv.org/abs/2301.08243).
+3. Bardes, A. et al. (2024). [_V-JEPA: Latent Video Prediction for Visual Representation Learning_](https://openreview.net/forum?id=WFYbBOEOtv).
+4. Lillicrap, T. P. et al. (2016). [_Random Synaptic Feedback Weights Support Error Backpropagation for Deep Learning_](https://www.nature.com/articles/ncomms13276).
+5. Nøkland, A. (2016). [_Direct Feedback Alignment Provides Learning in Deep Neural Networks_](https://proceedings.neurips.cc/paper/2016/hash/d490d7b4576290fa60eb31b5fc917ad1-Abstract.html).
+6. Scellier, B. & Bengio, Y. (2017). [_Equilibrium Propagation: Bridging the Gap Between Energy-Based Models and Backpropagation_](https://doi.org/10.3389/fncom.2017.00024).
+7. Bellec, G. et al. (2020). [_A Solution to the Learning Dilemma for Recurrent Networks of Spiking Neurons_](https://www.nature.com/articles/s41467-020-17236-y).
+8. Frémaux, N. & Gerstner, W. (2016). [_Neuromodulated Spike-Timing-Dependent Plasticity, and Theory of Three-Factor Learning Rules_](https://doi.org/10.3389/fncir.2015.00085).
+9. Hinton, G. (2022). [_The Forward-Forward Algorithm: Some Preliminary Investigations_](https://arxiv.org/abs/2212.13345).
+10. Evci, U. et al. (2020). [_Rigging the Lottery: Making All Tickets Winners_](https://proceedings.mlr.press/v119/evci20a.html).
+11. Tadros, T. et al. (2022). [_Sleep-Like Unsupervised Replay Reduces Catastrophic Forgetting in Artificial Neural Networks_](https://www.nature.com/articles/s41467-022-34938-7).
+12. Hsieh, J.-T. et al. (2018). [_Learning to Decompose and Disentangle Representations for Video Prediction_](https://arxiv.org/abs/1806.04166).
+13. Karl, M. et al. (2019). [_On the Difficulty of Learning and Predicting the Long-Term Dynamics of Bouncing Objects_](https://arxiv.org/abs/1907.13494).
+14. Bear, D. M. et al. (2021). [_Physion: Evaluating Physical Prediction from Vision in Humans and Machines_](https://datasets-benchmarks-proceedings.neurips.cc/paper/2021/hash/d09bf41544a3365a46c9077ebb5e35c3-Abstract-round1.html).
+15. Neftci, E. O., Mostafa, H. & Zenke, F. (2019). [_Surrogate Gradient Learning in Spiking Neural Networks_](https://arxiv.org/abs/1901.09948).
+16. Ba, J. L. et al. (2016). [_Using Fast Weights to Attend to the Recent Past_](https://papers.nips.cc/paper/2016/hash/9f44e956e3a2b7b5598c625fcc802c36-Abstract.html).
+17. Miconi, T., Stanley, K. & Clune, J. (2018). [_Differentiable Plasticity: Training Plastic Neural Networks with Backpropagation_](https://proceedings.mlr.press/v80/miconi18a.html).
+18. Foster, D. J. & Wilson, M. A. (2006). [_Reverse Replay of Behavioural Sequences in Hippocampal Place Cells During the Awake State_](https://doi.org/10.1038/nature04587).
+19. Gerstner, W. et al. (2018). [_Eligibility Traces and Plasticity on Behavioral Time Scales: Experimental Support of NeoHebbian Three-Factor Learning Rules_](https://doi.org/10.3389/fncir.2018.00053).
+20. Apps, R. & Garwicz, M. (2005). [_Anatomical and Physiological Foundations of Cerebellar Information Processing_](https://doi.org/10.1038/nrn1646).

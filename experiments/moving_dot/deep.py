@@ -111,13 +111,9 @@ class DeepMovingDotPredictor:
         if hidden_size < 1:
             raise ValueError("Hidden size must be positive")
         if hidden_size % 2:
-            raise ValueError(
-                "Hidden size must be even for paired temporal features"
-            )
+            raise ValueError("Hidden size must be even for paired temporal features")
         if pixel_residual_input and current_frame_input:
-            raise ValueError(
-                "Choose either pixel residual or current-frame input"
-            )
+            raise ValueError("Choose either pixel residual or current-frame input")
         if temporal_residual_gain <= 0:
             raise ValueError("Temporal residual gain must be positive")
         if not 0 <= inhibitory_fraction < 1:
@@ -126,18 +122,11 @@ class DeepMovingDotPredictor:
             local_connectivity_fraction is not None
             and not 0 < local_connectivity_fraction <= 1
         ):
-            raise ValueError(
-                "Local connectivity fraction must be in (0, 1]"
-            )
-        if (
-            local_connectivity_sigma is not None
-            and local_connectivity_sigma <= 0
-        ):
+            raise ValueError("Local connectivity fraction must be in (0, 1]")
+        if local_connectivity_sigma is not None and local_connectivity_sigma <= 0:
             raise ValueError("Local connectivity sigma must be positive")
         if local_connectivity_scope not in {"all", "hidden"}:
-            raise ValueError(
-                "Local connectivity scope must be 'all' or 'hidden'"
-            )
+            raise ValueError("Local connectivity scope must be 'all' or 'hidden'")
         if bottleneck_fraction is not None:
             if not 0 <= bottleneck_fraction <= 1:
                 raise ValueError("Bottleneck fraction must be in [0, 1]")
@@ -154,12 +143,8 @@ class DeepMovingDotPredictor:
         self.pixel_count = grid_size * grid_size * channels
         self.pixel_residual_input = pixel_residual_input
         self.current_frame_input = current_frame_input
-        self.direct_first_hidden = (
-            pixel_residual_input or current_frame_input
-        )
-        self.input_size = self.pixel_count * (
-            2 if pixel_residual_input else 1
-        )
+        self.direct_first_hidden = pixel_residual_input or current_frame_input
+        self.input_size = self.pixel_count * (2 if pixel_residual_input else 1)
         self.hidden_size = hidden_size
         self.first_raw_size = (
             hidden_size if self.direct_first_hidden else hidden_size // 2
@@ -243,16 +228,10 @@ class DeepMovingDotPredictor:
             )
         )
         if local_connectivity_fraction is not None:
-            topology_generator = torch.Generator().manual_seed(
-                seed + 2_000_003
-            )
+            topology_generator = torch.Generator().manual_seed(seed + 2_000_003)
             for layer_index, layer in enumerate(self.layers):
-                if (
-                    local_connectivity_scope == "hidden"
-                    and (
-                        layer_index == 0
-                        or layer_index == self.output_layer_index
-                    )
+                if local_connectivity_scope == "hidden" and (
+                    layer_index == 0 or layer_index == self.output_layer_index
                 ):
                     continue
                 layer.filter_edges(
@@ -269,25 +248,22 @@ class DeepMovingDotPredictor:
         self.connection_update_scale = [
             torch.ones(layer.edge_count) for layer in self.layers
         ]
-        self.initial_weight = [
-            layer.weight.clone() for layer in self.layers
-        ]
-        self.initial_bias = [
-            layer.bias.clone() for layer in self.layers
-        ]
+        self.initial_weight = [layer.weight.clone() for layer in self.layers]
+        self.initial_bias = [layer.bias.clone() for layer in self.layers]
 
         type_generator = torch.Generator().manual_seed(seed + 1_000_003)
-        hidden_target_sizes = [
-            self.first_raw_size,
-            *(
-                [self.bottleneck_size, hidden_size]
-                * (hidden_layer_count - 1)
-            ),
-            *([self.bottleneck_size] if self.bottleneck_size is not None else []),
-        ] if self.bottleneck_size is not None else [
-            self.first_raw_size,
-            *([hidden_size] * (hidden_layer_count - 1)),
-        ]
+        hidden_target_sizes = (
+            [
+                self.first_raw_size,
+                *([self.bottleneck_size, hidden_size] * (hidden_layer_count - 1)),
+                *([self.bottleneck_size] if self.bottleneck_size is not None else []),
+            ]
+            if self.bottleneck_size is not None
+            else [
+                self.first_raw_size,
+                *([hidden_size] * (hidden_layer_count - 1)),
+            ]
+        )
         inhibitory_masks: list[Tensor] = []
         for neuron_count in hidden_target_sizes:
             inhibitory_count = round(inhibitory_fraction * neuron_count)
@@ -343,17 +319,14 @@ class DeepMovingDotPredictor:
             for layer in self.layers
         ]
         self.activity_counts = [
-            torch.zeros(layer.edge_count, dtype=torch.int64)
-            for layer in self.layers
+            torch.zeros(layer.edge_count, dtype=torch.int64) for layer in self.layers
         ]
         self.activity_observations = 0
         self.corrected_edges = [
-            torch.zeros(layer.edge_count, dtype=torch.bool)
-            for layer in self.layers
+            torch.zeros(layer.edge_count, dtype=torch.bool) for layer in self.layers
         ]
         self.scene_active_edges = [
-            torch.zeros(layer.edge_count, dtype=torch.bool)
-            for layer in self.layers
+            torch.zeros(layer.edge_count, dtype=torch.bool) for layer in self.layers
         ]
         self.scene_homeostasis_observations = 0
         self.total_homeostatic_adjustments = 0
@@ -380,18 +353,14 @@ class DeepMovingDotPredictor:
             layer.source_count,
             dtype=torch.bool,
         )
-        paired_source = (
-            self.pixel_residual_input and layer_index == 0
-        ) or (
+        paired_source = (self.pixel_residual_input and layer_index == 0) or (
             not self.direct_first_hidden and layer_index == 1
         )
         if paired_source:
-            source_position = (
-                torch.arange(layer.source_count) // 2
+            source_position = torch.arange(layer.source_count) // 2
+            source_position = (source_position.to(torch.float32) + 0.5) / (
+                layer.source_count // 2
             )
-            source_position = (
-                source_position.to(torch.float32) + 0.5
-            ) / (layer.source_count // 2)
         else:
             source_position = (
                 torch.arange(layer.source_count, dtype=torch.float32) + 0.5
@@ -413,12 +382,8 @@ class DeepMovingDotPredictor:
             ) / self.pixel_count
             for source in range(layer.source_count):
                 distance = (target_position - source_position[source]).abs()
-                probability = torch.exp(
-                    -(distance.square()) / (2 * sigma**2)
-                )
-                for group, neighbor_count in enumerate(
-                    neighbors_per_group
-                ):
+                probability = torch.exp(-(distance.square()) / (2 * sigma**2))
+                for group, neighbor_count in enumerate(neighbors_per_group):
                     if neighbor_count == 0:
                         continue
                     selected = torch.multinomial(
@@ -445,9 +410,7 @@ class DeepMovingDotPredictor:
             ) / layer.target_count
             for source in range(layer.source_count):
                 distance = (target_position - source_position[source]).abs()
-                probability = torch.exp(
-                    -(distance.square()) / (2 * sigma**2)
-                )
+                probability = torch.exp(-(distance.square()) / (2 * sigma**2))
                 selected = torch.multinomial(
                     probability,
                     min(neighbor_count, layer.target_count),
@@ -497,21 +460,15 @@ class DeepMovingDotPredictor:
         self.connection_update_scale = [
             scale.to(self.device) for scale in self.connection_update_scale
         ]
-        self.initial_weight = [
-            weight.to(self.device) for weight in self.initial_weight
-        ]
-        self.initial_bias = [
-            bias.to(self.device) for bias in self.initial_bias
-        ]
+        self.initial_weight = [weight.to(self.device) for weight in self.initial_weight]
+        self.initial_bias = [bias.to(self.device) for bias in self.initial_bias]
         return self
 
     def _edge_sign(self, layer_index: int) -> Tensor:
         layer = self.layers[layer_index]
         if layer_index == 0:
             return layer.weight.new_ones(layer.edge_count)
-        return self.hidden_output_sign[layer_index - 1][
-            layer.source_index
-        ]
+        return self.hidden_output_sign[layer_index - 1][layer.source_index]
 
     def _forward_layer(
         self,
@@ -676,13 +633,9 @@ class DeepMovingDotPredictor:
                 quantile,
                 dim=0,
             )
-            layer.bias.copy_(
-                layer.weight * source_threshold[layer.source_index]
-            )
+            layer.bias.copy_(layer.weight * source_threshold[layer.source_index])
             self.initial_bias[layer_index] = layer.bias.clone()
-            median_thresholds.append(
-                float(source_threshold.median().item())
-            )
+            median_thresholds.append(float(source_threshold.median().item()))
         return tuple(median_thresholds)
 
     def normalize_initial_active_fan_in(
@@ -716,13 +669,12 @@ class DeepMovingDotPredictor:
                 quantile,
                 dim=0,
             )
-            layer.bias.copy_(
-                layer.weight * source_threshold[layer.source_index]
-            )
+            layer.bias.copy_(layer.weight * source_threshold[layer.source_index])
             active_probability = (
-                source_samples[:, layer.source_index] * layer.weight
-                > layer.bias
-            ).to(layer.weight.dtype).mean(dim=0)
+                (source_samples[:, layer.source_index] * layer.weight > layer.bias)
+                .to(layer.weight.dtype)
+                .mean(dim=0)
+            )
             target_active_fan_in = torch.zeros(
                 layer.target_count,
                 dtype=layer.weight.dtype,
@@ -736,17 +688,13 @@ class DeepMovingDotPredictor:
             if layer_index in {0, self.output_layer_index}:
                 target_scale = torch.ones_like(target_active_fan_in)
             else:
-                target_scale = (
-                    target_active_fan_in.clamp_min(1.0).reciprocal()
-                )
+                target_scale = target_active_fan_in.clamp_min(1.0).reciprocal()
             edge_scale = target_scale[layer.target_index]
             layer.weight.mul_(edge_scale)
             layer.bias.mul_(edge_scale)
             self.initial_weight[layer_index] = layer.weight.clone()
             self.initial_bias[layer_index] = layer.bias.clone()
-            mean_active_fan_in.append(
-                float(target_active_fan_in.mean().item())
-            )
+            mean_active_fan_in.append(float(target_active_fan_in.mean().item()))
         self.initial_active_fan_in = tuple(mean_active_fan_in)
         return self.initial_active_fan_in
 
@@ -762,9 +710,7 @@ class DeepMovingDotPredictor:
         low_gain = layer.weight <= self.minimum_weight
         layer.weight[low_gain] = 0.0
         invertible = (recorded_contribution > 0) & (~low_gain)
-        invertible_contribution = (
-            recorded_contribution * invertible
-        )
+        invertible_contribution = recorded_contribution * invertible
         target_contribution = torch.zeros(
             layer.target_count,
             dtype=desired_target.dtype,
@@ -775,10 +721,9 @@ class DeepMovingDotPredictor:
             layer.target_index,
             invertible_contribution,
         )
-        allocation = (
-            invertible_contribution
-            / target_contribution[layer.target_index].clamp_min(1e-12)
-        )
+        allocation = invertible_contribution / target_contribution[
+            layer.target_index
+        ].clamp_min(1e-12)
         edge_sign = self._edge_sign(layer_index)
         current_target = torch.zeros_like(desired_target)
         current_target.scatter_add_(
@@ -790,15 +735,11 @@ class DeepMovingDotPredictor:
         target_delta = desired_target - current_target
         if torch.all(edge_sign > 0):
             # Preserve the original positive-only calculation exactly.
-            desired_edge_contribution = (
-                allocation * desired_target[layer.target_index]
-            )
+            desired_edge_contribution = allocation * desired_target[layer.target_index]
         else:
             desired_edge_contribution = (
                 invertible_contribution
-                + edge_sign
-                * allocation
-                * target_delta[layer.target_index]
+                + edge_sign * allocation * target_delta[layer.target_index]
             )
             desired_edge_contribution.clamp_(min=0.0)
         source_request = torch.zeros_like(recorded_contribution)
@@ -822,10 +763,7 @@ class DeepMovingDotPredictor:
             layer.source_index,
             allocation,
         )
-        desired_source = (
-            desired_source_sum
-            / desired_source_weight.clamp_min(1e-12)
-        )
+        desired_source = desired_source_sum / desired_source_weight.clamp_min(1e-12)
         if recorded_source is not None:
             desired_source = torch.where(
                 desired_source_weight > 0,
@@ -860,9 +798,7 @@ class DeepMovingDotPredictor:
         )
         positive = desired_pairs[:, 0]
         negative = desired_pairs[:, 1]
-        return (
-            previous_first_raw + (positive - negative) / gain
-        ).clamp_min(0.0)
+        return (previous_first_raw + (positive - negative) / gain).clamp_min(0.0)
 
     def _update_layer(
         self,
@@ -873,18 +809,12 @@ class DeepMovingDotPredictor:
     ) -> None:
         layer = self.layers[layer_index]
         if layer_index != self.output_layer_index:
-            self.corrected_edges[layer_index] |= (
-                recorded_active
-                & (
-                    target_correction[layer.target_index].abs()
-                    > 1e-8
-                )
+            self.corrected_edges[layer_index] |= recorded_active & (
+                target_correction[layer.target_index].abs() > 1e-8
             )
         edge_sign = self._edge_sign(layer_index)
         edge_correction = (
-            edge_sign
-            * target_correction[layer.target_index]
-            * recorded_active
+            edge_sign * target_correction[layer.target_index] * recorded_active
         )
         ordinary_bias_update = self.bias_controllers[layer_index].update(
             edge_correction
@@ -893,9 +823,7 @@ class DeepMovingDotPredictor:
         layer.bias.sub_(ordinary_bias_update)
         layer.bias.clamp_(min=0.0)
 
-        final_active = (
-            layer.edge_contribution(source) > 0
-        ) & recorded_active
+        final_active = (layer.edge_contribution(source) > 0) & recorded_active
         layer.weight.add_(
             self.weight_learning_rate
             * edge_sign
@@ -929,26 +857,20 @@ class DeepMovingDotPredictor:
             * self._edge_sign(output_index)
             * record.edge_active[output_index]
         )
-        hidden_correction_sum = last_source.new_zeros(
-            output_layer.source_count
-        )
+        hidden_correction_sum = last_source.new_zeros(output_layer.source_count)
         hidden_correction_sum.scatter_add_(
             0,
             output_layer.source_index,
-            output_edge_correction
-            * record.edge_contribution[output_index],
+            output_edge_correction * record.edge_contribution[output_index],
         )
-        outgoing_contribution = last_source.new_zeros(
-            output_layer.source_count
-        )
+        outgoing_contribution = last_source.new_zeros(output_layer.source_count)
         outgoing_contribution.scatter_add_(
             0,
             output_layer.source_index,
             record.edge_contribution[output_index],
         )
-        hidden_correction = (
-            hidden_correction_sum
-            / outgoing_contribution.clamp_min(1e-12)
+        hidden_correction = hidden_correction_sum / outgoing_contribution.clamp_min(
+            1e-12
         )
         hidden_correction *= last_source > 0
         desired_target = last_source + hidden_correction
@@ -956,9 +878,8 @@ class DeepMovingDotPredictor:
         for stage in reversed(range(self.hidden_layer_count)):
             if self.bottleneck_layer_indices:
                 bottleneck_index = self.bottleneck_layer_indices[stage]
-                bottleneck_correction = (
-                    desired_target
-                    - self._recorded_target(record, bottleneck_index)
+                bottleneck_correction = desired_target - self._recorded_target(
+                    record, bottleneck_index
                 )
                 if self.update_hidden:
                     self._update_layer(
@@ -1074,9 +995,7 @@ class DeepMovingDotPredictor:
                 "Side-readout correction requires no predictive bottlenecks"
             )
         if len(desired_hidden) != self.hidden_layer_count:
-            raise ValueError(
-                "Need one desired state for every predictive hidden layer"
-            )
+            raise ValueError("Need one desired state for every predictive hidden layer")
         propagated: Tensor | None = None
         for stage in reversed(range(self.hidden_layer_count)):
             recorded_hidden = record.hidden[stage]
@@ -1097,9 +1016,8 @@ class DeepMovingDotPredictor:
                 )
             else:
                 desired_for_update = combined_desired
-            target_correction = (
-                desired_for_update
-                - self._recorded_target(record, layer_index)
+            target_correction = desired_for_update - self._recorded_target(
+                record, layer_index
             )
             if self.update_hidden:
                 self._update_layer(
@@ -1130,19 +1048,16 @@ class DeepMovingDotPredictor:
             minimum_weight = self.minimum_weight
         pruned = 0
         for index, layer in enumerate(self.layers):
-            activity_rate = (
-                self.activity_counts[index] / self.activity_observations
-            )
-            keep = (
-                (activity_rate >= minimum_activity_rate)
-                & (layer.weight > minimum_weight)
+            activity_rate = self.activity_counts[index] / self.activity_observations
+            keep = (activity_rate >= minimum_activity_rate) & (
+                layer.weight > minimum_weight
             )
             pruned += int((~keep).sum().item())
             layer.filter_edges(keep)
             self.bias_controllers[index].filter_connections(keep)
-            self.connection_update_scale[index] = (
-                self.connection_update_scale[index][keep]
-            )
+            self.connection_update_scale[index] = self.connection_update_scale[index][
+                keep
+            ]
             self.initial_weight[index] = self.initial_weight[index][keep]
             self.initial_bias[index] = self.initial_bias[index][keep]
             self.corrected_edges[index] = self.corrected_edges[index][keep]
@@ -1164,10 +1079,7 @@ class DeepMovingDotPredictor:
         return sum(layer.edge_count for layer in self.layers)
 
     def zero_weight_connection_count(self) -> int:
-        return sum(
-            int((layer.weight <= 0).sum().item())
-            for layer in self.layers
-        )
+        return sum(int((layer.weight <= 0).sum().item()) for layer in self.layers)
 
     def layer_weight_diagnostics(
         self,
@@ -1203,12 +1115,8 @@ class DeepMovingDotPredictor:
             diagnostics.append(
                 LayerWeightDiagnostics(
                     connections=layer.edge_count,
-                    increased_fraction=float(
-                        (change > 0).float().mean().item()
-                    ),
-                    decreased_fraction=float(
-                        (change < 0).float().mean().item()
-                    ),
+                    increased_fraction=float((change > 0).float().mean().item()),
+                    decreased_fraction=float((change < 0).float().mean().item()),
                     mean_absolute_change=float(change.abs().mean().item()),
                     bias_increased_fraction=float(
                         (bias_change > 0).float().mean().item()
@@ -1216,9 +1124,7 @@ class DeepMovingDotPredictor:
                     bias_decreased_fraction=float(
                         (bias_change < 0).float().mean().item()
                     ),
-                    mean_absolute_bias_change=float(
-                        bias_change.abs().mean().item()
-                    ),
+                    mean_absolute_bias_change=float(bias_change.abs().mean().item()),
                     weight_p10=float(quantiles[0].item()),
                     weight_median=float(quantiles[1].item()),
                     weight_p90=float(quantiles[2].item()),
@@ -1265,9 +1171,7 @@ class DeepMovingDotPredictor:
             ).flatten()
             if inhibitory_indices.numel():
                 total_connectivity = incoming + outgoing
-                top_offset = torch.argmax(
-                    total_connectivity[inhibitory_indices]
-                )
+                top_offset = torch.argmax(total_connectivity[inhibitory_indices])
                 top = int(inhibitory_indices[top_offset].item())
                 top_fan_in = int(incoming[top].item())
                 top_fan_out = int(outgoing[top].item())
@@ -1326,9 +1230,7 @@ def evaluation_metrics(
         )
         record = model.record_from_pair(previous, current)
         target_delta = next_frame - current
-        squared_error += (
-            target_delta - record.predicted_delta
-        ).square().mean().item()
+        squared_error += (target_delta - record.predicted_delta).square().mean().item()
         persistence_error += target_delta.square().mean().item()
         prediction = current + record.predicted_delta
         correct_positions += int(
@@ -1360,8 +1262,7 @@ def evaluation_active_edge_fractions(
             active[index] += int(edge_active.sum().item())
             possible[index] += edge_active.numel()
     return tuple(
-        count / total if total else 0.0
-        for count, total in zip(active, possible)
+        count / total if total else 0.0 for count, total in zip(active, possible)
     )
 
 
@@ -1384,9 +1285,7 @@ def rollout_position_accuracy(
             current_state = advance(current_state, model.grid_size)
             actual = frame_from_state(current_state, model.grid_size)
             predicted = model.predict_next(current)
-            correct += int(
-                predicted.flatten().argmax() == actual.flatten().argmax()
-            )
+            correct += int(predicted.flatten().argmax() == actual.flatten().argmax())
             current = predicted
     return correct / (rollouts * horizon)
 
@@ -1470,10 +1369,7 @@ def run_online_experiment(
         trajectory_offset += 1
         record = model.forward(current)
         model.correct(record, next_frame - current)
-        if (
-            pruning_interval is not None
-            and observation % pruning_interval == 0
-        ):
+        if pruning_interval is not None and observation % pruning_interval == 0:
             model.prune_inactive(
                 minimum_activity_rate=minimum_activity_rate,
                 minimum_weight=minimum_weight,
@@ -1539,14 +1435,10 @@ def main() -> None:
         local_connectivity_scope=args.local_connectivity_scope,
         bottleneck_fraction=args.bottleneck_fraction,
         update_hidden=not args.freeze_hidden,
-        pruning_interval=(
-            None if args.no_pruning else args.pruning_interval
-        ),
+        pruning_interval=(None if args.no_pruning else args.pruning_interval),
         minimum_activity_rate=args.minimum_activity_rate,
         minimum_weight=args.minimum_weight,
-        normalize_hidden_active_fan_in=(
-            not args.no_normalize_hidden_active_fan_in
-        ),
+        normalize_hidden_active_fan_in=(not args.no_normalize_hidden_active_fan_in),
     )
     elapsed = perf_counter() - started
     mse, persistence_mse, accuracy = evaluation_metrics(model)
@@ -1570,9 +1462,7 @@ def main() -> None:
     if model.initial_active_fan_in:
         print(
             "Initial active fan-in: "
-            + ", ".join(
-                f"{value:.2f}" for value in model.initial_active_fan_in
-            )
+            + ", ".join(f"{value:.2f}" for value in model.initial_active_fan_in)
         )
     print(
         "Learned bottlenecks:  "
@@ -1613,7 +1503,13 @@ def main() -> None:
             f"out={summary.top_inhibitory_fan_out})"
         )
     print("Progress every 2,000 observations:")
-    for observation, checkpoint_mse, checkpoint_accuracy, connections, pruned in history:
+    for (
+        observation,
+        checkpoint_mse,
+        checkpoint_accuracy,
+        connections,
+        pruned,
+    ) in history:
         print(
             f"  {observation:>6}: MSE={checkpoint_mse:.6f}, "
             f"accuracy={checkpoint_accuracy:.1%}, "

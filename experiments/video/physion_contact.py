@@ -57,10 +57,7 @@ def calibration_frame_pairs(
         available = clip.shape[0] - 1
         count = min(pairs_per_clip, available)
         indices = torch.linspace(0, available - 1, count).round().long()
-        pairs.extend(
-            (clip[index], clip[index + 1])
-            for index in indices.tolist()
-        )
+        pairs.extend((clip[index], clip[index + 1]) for index in indices.tolist())
     return pairs[:maximum_pairs]
 
 
@@ -86,9 +83,7 @@ def balanced_subset(
         selected.extend(contact[contact_count : contact_count + needed])
     if len(selected) < max_clips:
         needed = max_clips - len(selected)
-        selected.extend(
-            no_contact[no_contact_count : no_contact_count + needed]
-        )
+        selected.extend(no_contact[no_contact_count : no_contact_count + needed])
     return selected
 
 
@@ -122,9 +117,7 @@ def load_labeled_split(
             clips.extend(contact[contact_count : contact_count + needed])
         if len(clips) < max_clips:
             needed = max_clips - len(clips)
-            clips.extend(
-                no_contact[no_contact_count : no_contact_count + needed]
-            )
+            clips.extend(no_contact[no_contact_count : no_contact_count + needed])
     return [
         (
             spatially_pool_clip(

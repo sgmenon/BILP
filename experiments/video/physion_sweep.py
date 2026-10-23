@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from argparse import ArgumentParser
 import csv
+from argparse import ArgumentParser
 from pathlib import Path
 from time import perf_counter
 
@@ -109,12 +109,8 @@ def main() -> None:
                         local_connectivity_sigma=args.local_connectivity_sigma,
                         local_connectivity_scope=args.local_connectivity_scope,
                         bottleneck_fraction=None,
-                        pixel_residual_input=(
-                            args.input_representation == "residual"
-                        ),
-                        current_frame_input=(
-                            args.input_representation == "current"
-                        ),
+                        pixel_residual_input=(args.input_representation == "residual"),
+                        current_frame_input=(args.input_representation == "current"),
                     )
                     readout = LayerTapReadout(
                         depth,
@@ -155,26 +151,16 @@ def main() -> None:
                         "adapted": adapted,
                         "observations": args.observations,
                         "seconds": elapsed,
-                        "observations_per_second": (
-                            args.observations / elapsed
-                        ),
+                        "observations_per_second": (args.observations / elapsed),
                         "contact_accuracy": contact.accuracy,
                         "contact_recall": contact.contact_accuracy,
                         "no_contact_recall": contact.no_contact_accuracy,
                         "residual_mse": prediction.residual_mse,
-                        "persistence_gain": (
-                            prediction.persistence_improvement
-                        ),
+                        "persistence_gain": (prediction.persistence_improvement),
                         "rollout_mse": prediction.rollout_mse,
-                        "rollout_persistence_mse": (
-                            prediction.rollout_persistence_mse
-                        ),
-                        "trunk_connections": (
-                            model.present_connection_count()
-                        ),
-                        "task_connections": (
-                            readout.present_connection_count()
-                        ),
+                        "rollout_persistence_mse": (prediction.rollout_persistence_mse),
+                        "trunk_connections": (model.present_connection_count()),
+                        "task_connections": (readout.present_connection_count()),
                     }
                     rows.append(row)
                     print(

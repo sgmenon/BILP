@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from argparse import ArgumentParser
 import csv
+from argparse import ArgumentParser
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
@@ -83,9 +83,7 @@ def _balanced_selection(
 ) -> list[tuple[Path, str, bool]]:
     selected: list[tuple[Path, str, bool]] = []
     by_outcome = {
-        outcome: [
-            path for path in raw_clips if labels.get(path.stem) is outcome
-        ]
+        outcome: [path for path in raw_clips if labels.get(path.stem) is outcome]
         for outcome in (False, True)
     }
     required = train_per_class + validation_per_class
@@ -94,13 +92,9 @@ def _balanced_selection(
             raise ValueError(
                 f"Need {required} clips for contact={outcome}, found {len(clips)}"
             )
+        selected.extend((path, "train", outcome) for path in clips[:train_per_class])
         selected.extend(
-            (path, "train", outcome)
-            for path in clips[:train_per_class]
-        )
-        selected.extend(
-            (path, "validation", outcome)
-            for path in clips[train_per_class:required]
+            (path, "validation", outcome) for path in clips[train_per_class:required]
         )
     return sorted(selected, key=lambda item: (item[1], item[0].name))
 
@@ -136,9 +130,7 @@ def extract_dataset(
             f"Extracted {index}/{len(selection)}: {source.stem} "
             f"({split}, contact={contact}, frames={frame_count})"
         )
-        clips.append(
-            LabeledClip(source.stem, split, contact, destination)
-        )
+        clips.append(LabeledClip(source.stem, split, contact, destination))
 
     manifest = output_root / "manifest.csv"
     manifest.parent.mkdir(parents=True, exist_ok=True)

@@ -67,20 +67,12 @@ class ScalarChain:
         # The output neuron receives the correction directly.
         output_correction = correction * record.output_active
         self.b2 -= self.bias_learning_rate * output_correction
-        self.w2 += (
-            self.weight_learning_rate
-            * output_correction
-            * record.hidden_value
-        )
+        self.w2 += self.weight_learning_rate * output_correction * record.hidden_value
 
         # With one downstream connection, aggregation is just identity.
         hidden_correction = output_correction * record.hidden_active
         self.b1 -= self.bias_learning_rate * hidden_correction
-        self.w1 += (
-            self.weight_learning_rate
-            * hidden_correction
-            * record.input_value
-        )
+        self.w1 += self.weight_learning_rate * hidden_correction * record.input_value
 
         # Bias is a suppressive threshold in this first experiment.
         self.b1.clamp_(min=0.0)

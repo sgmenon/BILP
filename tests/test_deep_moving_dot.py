@@ -27,7 +27,9 @@ def test_hidden_depth_is_configurable_and_layers_share_initial_ranges() -> None:
         assert torch.all((layer.bias >= 0.005) & (layer.bias <= 0.02))
 
 
-def test_optional_fan_in_scaling_preserves_gates_and_scales_deep_contributions() -> None:
+def test_optional_fan_in_scaling_preserves_gates_and_scales_deep_contributions() -> (
+    None
+):
     arguments = {
         "hidden_size": 200,
         "hidden_layer_count": 2,
@@ -59,17 +61,17 @@ def test_optional_fan_in_scaling_preserves_gates_and_scales_deep_contributions()
         ]
     )
     active_probability = (
-        source_samples[:, hidden.source_index] * hidden.weight > hidden.bias
-    ).to(hidden.weight.dtype).mean(dim=0)
+        (source_samples[:, hidden.source_index] * hidden.weight > hidden.bias)
+        .to(hidden.weight.dtype)
+        .mean(dim=0)
+    )
     active_fan_in = torch.zeros(hidden.target_count)
     active_fan_in.scatter_add_(
         0,
         hidden.target_index,
         active_probability,
     )
-    edge_scale = active_fan_in.clamp_min(1.0).reciprocal()[
-        hidden.target_index
-    ]
+    edge_scale = active_fan_in.clamp_min(1.0).reciprocal()[hidden.target_index]
 
     measured = scaled.normalize_initial_active_fan_in(
         pairs,
@@ -114,8 +116,7 @@ def test_fan_in_scaling_does_not_scale_inverse_replay_updates() -> None:
         layer.bias - bias_before,
         torch.full_like(
             layer.bias,
-            0.01
-            * (model.bias_proportional_gain + model.bias_integral_gain),
+            0.01 * (model.bias_proportional_gain + model.bias_integral_gain),
         ),
     )
 
@@ -546,10 +547,7 @@ def test_inhibitory_neuron_sign_applies_to_every_outgoing_edge() -> None:
     source_sign = model.hidden_output_sign[0]
 
     assert torch.count_nonzero(source_sign == -1) == 2
-    assert torch.all(
-        model._edge_sign(1)
-        == source_sign[layer.source_index]
-    )
+    assert torch.all(model._edge_sign(1) == source_sign[layer.source_index])
     assert torch.all(active)
     assert torch.all(contribution == 1)
     assert torch.all(target == 0)
@@ -732,16 +730,12 @@ def test_bottleneck_features_can_have_fixed_inhibitory_outputs() -> None:
         bottleneck_fraction=0.2,
     )
 
-    assert [
-        int(mask.sum().item()) for mask in model.hidden_inhibitory
-    ] == [2, 1, 4, 1]
+    assert [int(mask.sum().item()) for mask in model.hidden_inhibitory] == [2, 1, 4, 1]
     for layer_index in range(1, model.output_layer_index + 1):
         layer = model.layers[layer_index]
         assert torch.equal(
             model._edge_sign(layer_index),
-            model.hidden_output_sign[layer_index - 1][
-                layer.source_index
-            ],
+            model.hidden_output_sign[layer_index - 1][layer.source_index],
         )
         assert torch.any(model._edge_sign(layer_index) < 0)
 

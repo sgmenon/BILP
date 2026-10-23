@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from argparse import ArgumentParser
 import csv
+from argparse import ArgumentParser
 from pathlib import Path
 from time import perf_counter
 
@@ -44,9 +44,7 @@ def _metric_columns(
         f"{prefix}_recall": metrics.motion_recall,
         f"{prefix}_f1": metrics.motion_f1,
         f"{prefix}_rollout_mse": metrics.rollout_mse,
-        f"{prefix}_rollout_persistence_mse": (
-            metrics.rollout_persistence_mse
-        ),
+        f"{prefix}_rollout_persistence_mse": (metrics.rollout_persistence_mse),
         f"{prefix}_active_connections": active_connections,
     }
 
@@ -149,12 +147,9 @@ def main() -> None:
     required = maximum_clips + args.same_scenario_holdout
     if len(scenario_clips) < required:
         raise ValueError(
-            f"Need {required} {args.scenario!r} clips, found "
-            f"{len(scenario_clips)}"
+            f"Need {required} {args.scenario!r} clips, found " f"{len(scenario_clips)}"
         )
-    holdout = scenario_clips[
-        maximum_clips : maximum_clips + args.same_scenario_holdout
-    ]
+    holdout = scenario_clips[maximum_clips : maximum_clips + args.same_scenario_holdout]
     validation = load_labeled_split(
         args.data_root,
         "validation",
@@ -174,9 +169,7 @@ def main() -> None:
 
     for clip_count in args.clip_counts:
         training = scenario_clips[:clip_count]
-        full_sweep_observations = sum(
-            clip.shape[0] - 2 for clip, _ in training
-        )
+        full_sweep_observations = sum(clip.shape[0] - 2 for clip, _ in training)
         for depth in args.depths:
             for hidden_size in args.hidden_sizes:
                 budgets = (
@@ -240,9 +233,7 @@ def main() -> None:
                             tap_size=1,
                             seed=args.seed + 10_000,
                         )
-                        initial_connections = (
-                            model.present_connection_count()
-                        )
+                        initial_connections = model.present_connection_count()
                         started = perf_counter()
                         train_interleaved(
                             model,
@@ -272,12 +263,8 @@ def main() -> None:
                                 model.total_homeostatic_adjustments
                             ),
                         }
-                        base.update(
-                            _metric_columns("train", model, training)
-                        )
-                        base.update(
-                            _metric_columns("holdout", model, holdout)
-                        )
+                        base.update(_metric_columns("train", model, training))
+                        base.update(_metric_columns("holdout", model, holdout))
                         base.update(
                             _metric_columns(
                                 "validation",
@@ -292,9 +279,7 @@ def main() -> None:
                         "clips": clip_count,
                         "depth": depth,
                         "hidden_size": hidden_size,
-                        "fan_in_scaled": (
-                            not args.no_normalize_hidden_active_fan_in
-                        ),
+                        "fan_in_scaled": (not args.no_normalize_hidden_active_fan_in),
                         "scenario": args.scenario,
                         **base,
                     }

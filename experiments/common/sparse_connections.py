@@ -23,9 +23,7 @@ class SparseConnectionLayer:
         self.source_count = source_count
         self.target_count = target_count
         self.source_index = torch.arange(source_count).repeat(target_count)
-        self.target_index = torch.arange(target_count).repeat_interleave(
-            source_count
-        )
+        self.target_index = torch.arange(target_count).repeat_interleave(source_count)
         edge_count = source_count * target_count
         self.weight = weight_low + (weight_high - weight_low) * torch.rand(
             edge_count,
@@ -48,9 +46,7 @@ class SparseConnectionLayer:
 
     def edge_contribution(self, source: Tensor) -> Tensor:
         """Return each edge's recorded nonnegative forward contribution."""
-        pre_activation = (
-            source[self.source_index] * self.weight - self.bias
-        )
+        pre_activation = source[self.source_index] * self.weight - self.bias
         return torch.relu(pre_activation)
 
     def forward(self, source: Tensor) -> tuple[Tensor, Tensor]:

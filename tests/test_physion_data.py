@@ -5,13 +5,13 @@ import h5py
 import numpy as np
 from PIL import Image
 
+from experiments.video.physion_contact import load_labeled_split
 from experiments.video.physion_data import (
     extract_clip,
     extract_dataset,
     load_manifest,
 )
 from experiments.video.physion_download import read_contact_labels
-from experiments.video.physion_contact import load_labeled_split
 
 
 def _encoded_frame(value: int) -> np.ndarray:

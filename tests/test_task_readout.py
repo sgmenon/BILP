@@ -60,8 +60,7 @@ def test_frozen_task_boundary_does_not_update_trunk() -> None:
     )
 
     assert all(
-        torch.equal(layer.weight, old)
-        for layer, old in zip(model.layers, old_trunk)
+        torch.equal(layer.weight, old) for layer, old in zip(model.layers, old_trunk)
     )
     assert any(
         not torch.equal(layer.weight, old)
@@ -99,8 +98,7 @@ def test_task_sampling_uses_evenly_spaced_clip_states() -> None:
 
 def test_bias_calibration_pairs_cover_multiple_clips() -> None:
     clips = [
-        (torch.arange(6).reshape(6, 1, 1).float(), contact)
-        for contact in (False, True)
+        (torch.arange(6).reshape(6, 1, 1).float(), contact) for contact in (False, True)
     ]
 
     pairs = calibration_frame_pairs(clips, maximum_pairs=4)
@@ -118,8 +116,7 @@ def test_progress_evaluation_is_balanced_and_preserves_temporal_state() -> None:
     model, _ = _active_record()
     readout = LayerTapReadout(2, 8, tap_size=3)
     clips = [
-        (torch.rand(4, 2, 2, 3), contact)
-        for contact in (True, True, False, False)
+        (torch.rand(4, 2, 2, 3), contact) for contact in (True, True, False, False)
     ]
     selected = balanced_subset(clips, 2)
     saved_state = model.previous_first_raw.clone()
@@ -135,8 +132,7 @@ def test_progress_evaluation_is_balanced_and_preserves_temporal_state() -> None:
 
 def test_balanced_subset_fills_an_odd_requested_count() -> None:
     clips = [
-        (torch.rand(4, 2, 2, 3), contact)
-        for contact in (True, True, False, False)
+        (torch.rand(4, 2, 2, 3), contact) for contact in (True, True, False, False)
     ]
 
     selected = balanced_subset(clips, 3)
@@ -151,9 +147,7 @@ def test_task_readout_learns_separable_hidden_states() -> None:
     no_contact = torch.tensor([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0])
 
     for step in range(2_000):
-        hidden, label = (
-            (contact, True) if step % 2 == 0 else (no_contact, False)
-        )
+        hidden, label = (contact, True) if step % 2 == 0 else (no_contact, False)
         record = readout.forward((hidden,))
         readout.correct(record, (hidden,), contact=label, correction_gain=0.1)
 

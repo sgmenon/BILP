@@ -50,17 +50,11 @@ class TwoHeadFork:
         self.bias_learning_rate = bias_learning_rate
 
     def forward(self, x: Tensor) -> ForkRecord:
-        hidden_pre_activation = (
-            x * self.backbone_weight - self.backbone_bias
-        )
+        hidden_pre_activation = x * self.backbone_weight - self.backbone_bias
         hidden = torch.relu(hidden_pre_activation)
 
-        head_1_pre_activation = (
-            hidden * self.head_1_weight - self.head_1_bias
-        )
-        head_2_pre_activation = (
-            hidden * self.head_2_weight - self.head_2_bias
-        )
+        head_1_pre_activation = hidden * self.head_1_weight - self.head_1_bias
+        head_2_pre_activation = hidden * self.head_2_weight - self.head_2_bias
 
         return ForkRecord(
             input_value=x,
@@ -79,37 +73,25 @@ class TwoHeadFork:
         target_2: Tensor,
     ) -> tuple[Tensor, Tensor, Tensor]:
         """Update both heads, then update the backbone from their consensus."""
-        correction_1 = (
-            target_1 - record.head_1_prediction
-        ) * record.head_1_active
-        correction_2 = (
-            target_2 - record.head_2_prediction
-        ) * record.head_2_active
+        correction_1 = (target_1 - record.head_1_prediction) * record.head_1_active
+        correction_2 = (target_2 - record.head_2_prediction) * record.head_2_active
 
         # Each head adapts independently.
         self.head_1_bias -= self.bias_learning_rate * correction_1
         self.head_1_weight += (
-            self.weight_learning_rate
-            * correction_1
-            * record.hidden_value
+            self.weight_learning_rate * correction_1 * record.hidden_value
         )
         self.head_2_bias -= self.bias_learning_rate * correction_2
         self.head_2_weight += (
-            self.weight_learning_rate
-            * correction_2
-            * record.hidden_value
+            self.weight_learning_rate * correction_2 * record.hidden_value
         )
 
         # Equal and opposite corrections cancel at the shared backbone.
         aggregate_correction = (correction_1 + correction_2) / 2
         aggregate_correction *= record.hidden_active
-        self.backbone_bias -= (
-            self.bias_learning_rate * aggregate_correction
-        )
+        self.backbone_bias -= self.bias_learning_rate * aggregate_correction
         self.backbone_weight += (
-            self.weight_learning_rate
-            * aggregate_correction
-            * record.input_value
+            self.weight_learning_rate * aggregate_correction * record.input_value
         )
 
         # Bias remains a nonnegative suppressive threshold.
@@ -123,12 +105,8 @@ class TwoHeadFork:
 def evaluation_loss(model: TwoHeadFork) -> tuple[float, float, float]:
     inputs = torch.linspace(0.5, 1.5, 101)
     predictions = [model.forward(x) for x in inputs]
-    prediction_1 = torch.stack(
-        [record.head_1_prediction for record in predictions]
-    )
-    prediction_2 = torch.stack(
-        [record.head_2_prediction for record in predictions]
-    )
+    prediction_1 = torch.stack([record.head_1_prediction for record in predictions])
+    prediction_2 = torch.stack([record.head_2_prediction for record in predictions])
 
     loss_1 = ((0.8 * inputs - prediction_1) ** 2).mean()
     loss_2 = ((0.2 * inputs - prediction_2) ** 2).mean()

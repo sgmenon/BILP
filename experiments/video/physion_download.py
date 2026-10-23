@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-from argparse import ArgumentParser
 import csv
+import tarfile
+from argparse import ArgumentParser
 from pathlib import Path
 from shutil import copyfileobj
-import tarfile
 from urllib.request import Request, urlopen
 
 DROP_READOUT_URL = (
@@ -102,9 +102,7 @@ def download_drop_subset(
                     f"Downloaded contact={counts[True]}/{clips_per_class}, "
                     f"no-contact={counts[False]}/{clips_per_class}: {name}"
                 )
-                if all(
-                    count >= clips_per_class for count in counts.values()
-                ):
+                if all(count >= clips_per_class for count in counts.values()):
                     break
     return sorted(destination.glob("*.hdf5"))
 

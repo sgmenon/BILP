@@ -69,10 +69,7 @@ def train_online(
                 record = model.forward(current)
                 model.correct(record, following - current)
                 observation += 1
-                if (
-                    pruning_interval is not None
-                    and observation % pruning_interval == 0
-                ):
+                if pruning_interval is not None and observation % pruning_interval == 0:
                     model.prune_inactive(
                         minimum_activity_rate=minimum_activity_rate,
                         minimum_weight=minimum_weight,
@@ -119,9 +116,7 @@ def evaluate_video(
                 persistence_error += target_delta.square().sum().item()
                 pixel_count += following.numel()
                 target_changed = target_delta.abs() > change_threshold
-                predicted_changed = (
-                    record.predicted_delta.abs() > change_threshold
-                )
+                predicted_changed = record.predicted_delta.abs() > change_threshold
                 if model.channels > 1:
                     target_changed = target_changed.any(dim=-1)
                     predicted_changed = predicted_changed.any(dim=-1)
@@ -147,8 +142,8 @@ def evaluate_video(
                 current = model.predict_next(current)
                 rollout_error += (following - current).square().sum().item()
                 rollout_persistence_error += (
-                    following - persistence
-                ).square().sum().item()
+                    (following - persistence).square().sum().item()
+                )
                 rollout_pixel_count += following.numel()
     finally:
         model.previous_first_raw = saved_state
@@ -163,41 +158,28 @@ def evaluate_video(
         residual_mse=mse,
         persistence_mse=persistence_mse,
         persistence_improvement=(
-            (persistence_mse - mse) / persistence_mse
-            if persistence_mse
-            else 0.0
+            (persistence_mse - mse) / persistence_mse if persistence_mse else 0.0
         ),
         motion_precision=(
-            motion_true_positive
-            / (motion_true_positive + motion_false_positive)
+            motion_true_positive / (motion_true_positive + motion_false_positive)
             if motion_true_positive or motion_false_positive
             else 1.0
         ),
         motion_recall=(
-            motion_true_positive
-            / (motion_true_positive + motion_false_negative)
+            motion_true_positive / (motion_true_positive + motion_false_negative)
             if motion_true_positive or motion_false_negative
             else 1.0
         ),
         motion_f1=(
-            2 * motion_true_positive
-            / (
-                2 * motion_true_positive
-                + motion_false_positive
-                + motion_false_negative
-            )
-            if (
-                motion_true_positive
-                or motion_false_positive
-                or motion_false_negative
-            )
+            2
+            * motion_true_positive
+            / (2 * motion_true_positive + motion_false_positive + motion_false_negative)
+            if (motion_true_positive or motion_false_positive or motion_false_negative)
             else 1.0
         ),
         psnr=float("inf") if mse == 0 else 10 * log10(1.0 / mse),
         rollout_mse=rollout_mse,
-        rollout_persistence_mse=(
-            rollout_persistence_error / rollout_pixel_count
-        ),
+        rollout_persistence_mse=(rollout_persistence_error / rollout_pixel_count),
         frame_count=frame_count,
         active_edge_fractions=tuple(
             active / possible if possible else 0.0
@@ -216,9 +198,7 @@ def save_prediction_example(
 ) -> None:
     device_clip = clip.to(model.device)
     record = model.record_from_pair(device_clip[0], device_clip[1])
-    prediction = (
-        device_clip[1] + record.predicted_delta
-    ).clamp(0.0, 1.0)
+    prediction = (device_clip[1] + record.predicted_delta).clamp(0.0, 1.0)
     target = device_clip[2]
     error = (prediction - target).abs()
     panels = torch.cat(
@@ -226,10 +206,7 @@ def save_prediction_example(
         dim=1,
     )
     image = Image.fromarray(
-        (panels.detach().cpu().numpy() * 255)
-        .round()
-        .clip(0, 255)
-        .astype(np.uint8),
+        (panels.detach().cpu().numpy() * 255).round().clip(0, 255).astype(np.uint8),
         mode="L" if panels.ndim == 2 else "RGB",
     )
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -283,8 +260,11 @@ def save_one_step_prediction_preview(
         panels: list[Image.Image] = []
         for tensor in tensors:
             array = (
-                tensor.detach().cpu().numpy() * 255
-            ).round().clip(0, 255).astype(np.uint8)
+                (tensor.detach().cpu().numpy() * 255)
+                .round()
+                .clip(0, 255)
+                .astype(np.uint8)
+            )
             panel = Image.fromarray(
                 array,
                 mode="L" if tensor.ndim == 2 else "RGB",
@@ -436,16 +416,10 @@ def main() -> None:
     print(f"Evaluated frames:      {metrics.frame_count}")
     print(f"Residual MSE:          {metrics.residual_mse:.6f}")
     print(f"Persistence MSE:       {metrics.persistence_mse:.6f}")
-    print(
-        "Persistence gain:      "
-        f"{metrics.persistence_improvement:.1%}"
-    )
+    print("Persistence gain:      " f"{metrics.persistence_improvement:.1%}")
     print(f"PSNR:                  {metrics.psnr:.2f} dB")
     print(f"Rollout MSE:           {metrics.rollout_mse:.6f}")
-    print(
-        "Rollout persistence:   "
-        f"{metrics.rollout_persistence_mse:.6f}"
-    )
+    print("Rollout persistence:   " f"{metrics.rollout_persistence_mse:.6f}")
     print(f"Connections present:   {model.present_connection_count()}")
     print(f"Connections pruned:    {model.total_pruned}")
     print(f"Training seconds:      {elapsed:.2f}")

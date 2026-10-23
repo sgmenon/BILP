@@ -10,15 +10,14 @@ not used.
 
 from __future__ import annotations
 
+from argparse import ArgumentParser
 from dataclasses import dataclass
 
 import torch
 from torch import Tensor
-from argparse import ArgumentParser
 
 from experiments.common.adaptive_correction import PICorrection
 from experiments.common.sparse_connections import SparseConnectionLayer
-
 
 DIRECTIONS = (
     (-1, -1),
@@ -74,9 +73,7 @@ def random_state(generator: torch.Generator, grid_size: int) -> DotState:
     row_velocity, column_velocity = DIRECTIONS[direction_index]
     return DotState(
         row=int(torch.randint(grid_size, (), generator=generator).item()),
-        column=int(
-            torch.randint(grid_size, (), generator=generator).item()
-        ),
+        column=int(torch.randint(grid_size, (), generator=generator).item()),
         row_velocity=row_velocity,
         column_velocity=column_velocity,
     )
@@ -199,9 +196,7 @@ class MovingDotPredictor:
     def forward(self, current_frame: Tensor) -> VideoRecord:
         current_input = current_frame.flatten()
         model_input = torch.cat([current_input, self.previous_frame])
-        hidden, hidden_edge_active = self.hidden_layer.forward(
-            model_input
-        )
+        hidden, hidden_edge_active = self.hidden_layer.forward(model_input)
         self.previous_frame = current_input.clone()
         output, output_edge_active = self.output_layer.forward(hidden)
         output_edge_contribution = self.output_layer.edge_contribution(hidden)
@@ -241,12 +236,10 @@ class MovingDotPredictor:
         flat_target_delta = target_delta.flatten()
         error = flat_target_delta - record.predicted_delta.flatten()
 
-        meaningful_change = (
-            flat_target_delta.abs() > self.meaningful_change_threshold
+        meaningful_change = flat_target_delta.abs() > self.meaningful_change_threshold
+        low_error_reward = (1.0 - error.abs() / self.reward_error_tolerance).clamp(
+            min=0.0
         )
-        low_error_reward = (
-            1.0 - error.abs() / self.reward_error_tolerance
-        ).clamp(min=0.0)
         pixel_reward = meaningful_change * low_error_reward
 
         output_correction = torch.cat([error, -error])
@@ -259,21 +252,16 @@ class MovingDotPredictor:
         output_edge_correction = (
             output_correction[output_targets] * record.output_edge_active
         )
-        output_edge_reward = (
-            output_reward[output_targets] * record.output_edge_active
-        )
+        output_edge_reward = output_reward[output_targets] * record.output_edge_active
         self.output_pruning_score += torch.sign(output_edge_correction)
         immediate_reinforcement_rate = (
             self.reinforcement_learning_rate
             if self.reinforcement_interval is None
             else 0.0
         )
-        output_bias_update = self.output_bias_controller.update(
-            output_edge_correction
-        )
+        output_bias_update = self.output_bias_controller.update(output_edge_correction)
         self.output_layer.bias.sub_(
-            output_bias_update
-            + immediate_reinforcement_rate * output_edge_reward
+            output_bias_update + immediate_reinforcement_rate * output_edge_reward
         )
         self.output_layer.weight.add_(
             self.weight_learning_rate
@@ -311,17 +299,14 @@ class MovingDotPredictor:
         hidden_edge_correction = (
             hidden_correction[hidden_targets] * record.hidden_edge_active
         )
-        hidden_edge_reward = (
-            hidden_reward[hidden_targets] * record.hidden_edge_active
-        )
+        hidden_edge_reward = hidden_reward[hidden_targets] * record.hidden_edge_active
         self.hidden_pruning_score += torch.sign(hidden_edge_correction)
         if self.update_hidden:
             hidden_bias_update = self.hidden_bias_controller.update(
                 hidden_edge_correction
             )
             self.hidden_layer.bias.sub_(
-                hidden_bias_update
-                + immediate_reinforcement_rate * hidden_edge_reward
+                hidden_bias_update + immediate_reinforcement_rate * hidden_edge_reward
             )
             self.hidden_layer.weight.add_(
                 self.weight_learning_rate
@@ -334,10 +319,7 @@ class MovingDotPredictor:
                 meaningful_change,
                 low_error_reward,
             )
-            if (
-                self.reinforcement_observations
-                >= self.reinforcement_interval
-            ):
+            if self.reinforcement_observations >= self.reinforcement_interval:
                 self._apply_advantage_reinforcement()
 
         self.hidden_bias.clamp_(min=0.0)
@@ -347,18 +329,10 @@ class MovingDotPredictor:
 
     def _reset_reinforcement_history(self) -> None:
         self.reinforcement_observations = 0
-        self.hidden_reinforcement_sum = torch.zeros(
-            self.hidden_layer.edge_count
-        )
-        self.hidden_reinforcement_count = torch.zeros(
-            self.hidden_layer.edge_count
-        )
-        self.output_reinforcement_sum = torch.zeros(
-            self.output_layer.edge_count
-        )
-        self.output_reinforcement_count = torch.zeros(
-            self.output_layer.edge_count
-        )
+        self.hidden_reinforcement_sum = torch.zeros(self.hidden_layer.edge_count)
+        self.hidden_reinforcement_count = torch.zeros(self.hidden_layer.edge_count)
+        self.output_reinforcement_sum = torch.zeros(self.output_layer.edge_count)
+        self.output_reinforcement_count = torch.zeros(self.output_layer.edge_count)
         self.hidden_success_sum = torch.zeros(self.hidden_size)
         self.hidden_success_count = torch.zeros(self.hidden_size)
         self.output_success_sum = torch.zeros(self.output_size)
@@ -371,12 +345,8 @@ class MovingDotPredictor:
         low_error_reward: Tensor,
     ) -> None:
         self.reinforcement_observations += 1
-        output_meaningful = torch.cat(
-            [meaningful_change, meaningful_change]
-        )
-        output_success = torch.cat(
-            [low_error_reward, low_error_reward]
-        )
+        output_meaningful = torch.cat([meaningful_change, meaningful_change])
+        output_success = torch.cat([low_error_reward, low_error_reward])
         output_eligible = output_meaningful & record.output_active
         self.output_success_sum += output_success * output_eligible
         self.output_success_count += output_eligible
@@ -403,12 +373,8 @@ class MovingDotPredictor:
             output_sources,
             output_success[output_targets] * output_edge_eligible,
         )
-        hidden_eligible = (
-            (hidden_evidence_count > 0) & record.hidden_active
-        )
-        hidden_success = (
-            hidden_success_sum / hidden_evidence_count.clamp_min(1.0)
-        )
+        hidden_eligible = (hidden_evidence_count > 0) & record.hidden_active
+        hidden_success = hidden_success_sum / hidden_evidence_count.clamp_min(1.0)
         self.hidden_success_sum += hidden_success * hidden_eligible
         self.hidden_success_count += hidden_eligible
 
@@ -449,20 +415,14 @@ class MovingDotPredictor:
         target_success_sum: Tensor,
         target_success_count: Tensor,
     ) -> None:
-        target_baseline = (
-            target_success_sum / target_success_count.clamp_min(1.0)
-        )
-        valid = (
-            (edge_success_count > 0)
-            & (target_success_count[layer.target_index] > 0)
+        target_baseline = target_success_sum / target_success_count.clamp_min(1.0)
+        valid = (edge_success_count > 0) & (
+            target_success_count[layer.target_index] > 0
         )
         centered_success = (
-            edge_success_sum
-            - edge_success_count * target_baseline[layer.target_index]
+            edge_success_sum - edge_success_count * target_baseline[layer.target_index]
         )
-        layer.bias[valid] -= (
-            self.reinforcement_learning_rate * centered_success[valid]
-        )
+        layer.bias[valid] -= self.reinforcement_learning_rate * centered_success[valid]
         layer.bias.clamp_(min=0.0)
 
     def _reset_pruning_history(self) -> None:
@@ -523,27 +483,21 @@ class MovingDotPredictor:
         ):
             self._apply_advantage_reinforcement()
 
-        minimum_activations = int(
-            self.history_observations * minimum_activity_rate
-        )
+        minimum_activations = int(self.history_observations * minimum_activity_rate)
         hidden_keep = self.hidden_edge_activity > minimum_activations
         output_keep = self.output_edge_activity > minimum_activations
         hidden_score_pruned = torch.zeros_like(hidden_keep)
         output_score_pruned = torch.zeros_like(output_keep)
         if minimum_pruning_score is not None:
-            hidden_score_pruned = (
-                hidden_keep
-                & (self.hidden_pruning_score < minimum_pruning_score)
+            hidden_score_pruned = hidden_keep & (
+                self.hidden_pruning_score < minimum_pruning_score
             )
-            output_score_pruned = (
-                output_keep
-                & (self.output_pruning_score < minimum_pruning_score)
+            output_score_pruned = output_keep & (
+                self.output_pruning_score < minimum_pruning_score
             )
             hidden_keep &= ~hidden_score_pruned
             output_keep &= ~output_score_pruned
-        score_pruned = int(
-            hidden_score_pruned.sum() + output_score_pruned.sum()
-        )
+        score_pruned = int(hidden_score_pruned.sum() + output_score_pruned.sum())
         pruned = int((~hidden_keep).sum() + (~output_keep).sum())
         self.hidden_layer.filter_edges(hidden_keep)
         self.output_layer.filter_edges(output_keep)
@@ -568,12 +522,8 @@ class MovingDotPredictor:
             & (self.output_source_activity.unsqueeze(0) > 0)
         )
         requested_reactivations = round(pruned * reactivation_fraction)
-        hidden_candidate_count = int(
-            hidden_reactivation_candidates.sum().item()
-        )
-        output_candidate_count = int(
-            output_reactivation_candidates.sum().item()
-        )
+        hidden_candidate_count = int(hidden_reactivation_candidates.sum().item())
+        output_candidate_count = int(output_reactivation_candidates.sum().item())
         total_candidates = hidden_candidate_count + output_candidate_count
         requested_reactivations = min(
             requested_reactivations,
@@ -583,20 +533,18 @@ class MovingDotPredictor:
         hidden_requested = 0
         if total_candidates:
             hidden_requested = round(
-                requested_reactivations
-                * hidden_candidate_count
-                / total_candidates
+                requested_reactivations * hidden_candidate_count / total_candidates
             )
         hidden_requested = min(hidden_requested, hidden_candidate_count)
         output_requested = min(
             requested_reactivations - hidden_requested,
-            round(
-                requested_reactivations
-                * output_candidate_count
-                / total_candidates
-            )
-            if total_candidates
-            else 0,
+            (
+                round(
+                    requested_reactivations * output_candidate_count / total_candidates
+                )
+                if total_candidates
+                else 0
+            ),
             output_candidate_count,
         )
         hidden_reactivated = self._reactivate_edges(
@@ -619,12 +567,8 @@ class MovingDotPredictor:
             # integral traces no longer have a one-to-one interpretation.
             self._reset_bias_controllers()
         else:
-            self.hidden_bias_controller.append_connections(
-                hidden_reactivated
-            )
-            self.output_bias_controller.append_connections(
-                output_reactivated
-            )
+            self.hidden_bias_controller.append_connections(hidden_reactivated)
+            self.output_bias_controller.append_connections(output_reactivated)
 
         self.total_pruned += pruned
         self.total_score_pruned += score_pruned
@@ -666,16 +610,12 @@ class MovingDotPredictor:
             active_indices = active_edges.nonzero().flatten()
             incoming_signatures[
                 hidden_targets[active_indices],
-                observation * self.input_size
-                + hidden_sources[active_indices],
+                observation * self.input_size + hidden_sources[active_indices],
             ] = True
-            active_output_indices = (
-                record.output_edge_active.nonzero().flatten()
-            )
+            active_output_indices = record.output_edge_active.nonzero().flatten()
             outgoing_signatures[
                 output_sources[active_output_indices],
-                observation * self.output_size
-                + output_targets[active_output_indices],
+                observation * self.output_size + output_targets[active_output_indices],
             ] = True
 
         hidden_history = torch.stack([record.hidden for record in records])
@@ -689,17 +629,11 @@ class MovingDotPredictor:
                 if removed_incoming < 10 or removed_outgoing < 10:
                     continue
                 incoming_containment = float(
-                    (
-                        incoming_signatures[removed]
-                        & incoming_signatures[keeper]
-                    ).sum()
+                    (incoming_signatures[removed] & incoming_signatures[keeper]).sum()
                     / removed_incoming
                 )
                 outgoing_containment = float(
-                    (
-                        outgoing_signatures[removed]
-                        & outgoing_signatures[keeper]
-                    ).sum()
+                    (outgoing_signatures[removed] & outgoing_signatures[keeper]).sum()
                     / removed_outgoing
                 )
                 if (
@@ -799,15 +733,9 @@ class MovingDotPredictor:
         *,
         error_tolerance: float,
     ) -> bool:
-        model_inputs = torch.stack(
-            [record.model_input for record in records]
-        )
-        keeper_inputs = (
-            self.hidden_layer.target_index == keeper
-        ).nonzero().flatten()
-        removed_inputs = (
-            self.hidden_layer.target_index == removed
-        ).nonzero().flatten()
+        model_inputs = torch.stack([record.model_input for record in records])
+        keeper_inputs = (self.hidden_layer.target_index == keeper).nonzero().flatten()
+        removed_inputs = (self.hidden_layer.target_index == removed).nonzero().flatten()
         keeper_by_source = {
             int(self.hidden_layer.source_index[edge]): int(edge)
             for edge in keeper_inputs
@@ -817,9 +745,7 @@ class MovingDotPredictor:
             for edge in removed_inputs
         }
 
-        input_proposals: list[
-            tuple[int | None, int, Tensor, Tensor]
-        ] = []
+        input_proposals: list[tuple[int | None, int, Tensor, Tensor]] = []
         reconstructed_keeper_values = torch.zeros(model_inputs.shape[0])
         for source in keeper_by_source.keys() | removed_by_source.keys():
             keeper_edge = keeper_by_source.get(source)
@@ -838,24 +764,18 @@ class MovingDotPredictor:
                 )
             fitted = self._fit_relu_edge(source_values, before)
             new_weight, new_bias, after = fitted
-            if self._relative_reconstruction_error(before, after) > (
-                error_tolerance
-            ):
+            if self._relative_reconstruction_error(before, after) > (error_tolerance):
                 return False
             reconstructed_keeper_values += after
-            input_proposals.append(
-                (keeper_edge, source, new_weight, new_bias)
-            )
+            input_proposals.append((keeper_edge, source, new_weight, new_bias))
 
         keeper_values = hidden_history[:, keeper]
         removed_values = hidden_history[:, removed]
         reconstructed_keeper_values = keeper_values + removed_values
-        keeper_outputs = (
-            self.output_layer.source_index == keeper
-        ).nonzero().flatten()
+        keeper_outputs = (self.output_layer.source_index == keeper).nonzero().flatten()
         removed_outputs = (
-            self.output_layer.source_index == removed
-        ).nonzero().flatten()
+            (self.output_layer.source_index == removed).nonzero().flatten()
+        )
         keeper_by_target = {
             int(self.output_layer.target_index[edge]): int(edge)
             for edge in keeper_outputs
@@ -865,9 +785,7 @@ class MovingDotPredictor:
             for edge in removed_outputs
         }
 
-        output_proposals: list[
-            tuple[int | None, int, Tensor, Tensor]
-        ] = []
+        output_proposals: list[tuple[int | None, int, Tensor, Tensor]] = []
         for target in keeper_by_target.keys() | removed_by_target.keys():
             keeper_edge = keeper_by_target.get(target)
             removed_edge = removed_by_target.get(target)
@@ -887,13 +805,9 @@ class MovingDotPredictor:
                 before,
             )
             new_weight, new_bias, after = fitted
-            if self._relative_reconstruction_error(before, after) > (
-                error_tolerance
-            ):
+            if self._relative_reconstruction_error(before, after) > (error_tolerance):
                 return False
-            output_proposals.append(
-                (keeper_edge, target, new_weight, new_bias)
-            )
+            output_proposals.append((keeper_edge, target, new_weight, new_bias))
 
         for edge, source, weight, bias in input_proposals:
             if edge is None:
@@ -956,23 +870,17 @@ class MovingDotPredictor:
         denominator = before.square().mean().sqrt()
         if denominator <= 1e-12:
             return (after - before).square().mean().sqrt()
-        return (
-            (after - before).square().mean().sqrt() / denominator
-        )
+        return (after - before).square().mean().sqrt() / denominator
 
     def _remove_hidden_neuron(self, removed: int) -> None:
         hidden_keep = self.hidden_layer.target_index != removed
         self.hidden_layer.filter_edges(hidden_keep)
-        self.hidden_layer.target_index[
-            self.hidden_layer.target_index > removed
-        ] -= 1
+        self.hidden_layer.target_index[self.hidden_layer.target_index > removed] -= 1
         self.hidden_layer.target_count -= 1
 
         output_keep = self.output_layer.source_index != removed
         self.output_layer.filter_edges(output_keep)
-        self.output_layer.source_index[
-            self.output_layer.source_index > removed
-        ] -= 1
+        self.output_layer.source_index[self.output_layer.source_index > removed] -= 1
         self.output_layer.source_count -= 1
 
         self.hidden_target_activity = torch.cat(
@@ -1040,9 +948,7 @@ class MovingDotPredictor:
         return present / possible
 
     def present_connection_count(self) -> int:
-        present = (
-            self.hidden_layer.edge_count + self.output_layer.edge_count
-        )
+        present = self.hidden_layer.edge_count + self.output_layer.edge_count
         return present
 
     def learned_parameter_count(self) -> int:
@@ -1106,14 +1012,10 @@ def evaluation_metrics(
         )
         record = model.record_from_pair(previous_frame, current_frame)
         target_delta = next_frame - current_frame
-        squared_error += (
-            target_delta - record.predicted_delta
-        ).square().mean().item()
+        squared_error += (target_delta - record.predicted_delta).square().mean().item()
         persistence_error += target_delta.square().mean().item()
 
-        predicted_next = (
-            current_frame + record.predicted_delta
-        ).flatten().argmax()
+        predicted_next = (current_frame + record.predicted_delta).flatten().argmax()
         actual_next = next_frame.flatten().argmax()
         correct_positions += int(predicted_next == actual_next)
 
@@ -1173,8 +1075,7 @@ def rollout_position_accuracy(
             predicted_next = model.predict_next(current_frame)
 
             correct_positions += int(
-                predicted_next.flatten().argmax()
-                == actual_next.flatten().argmax()
+                predicted_next.flatten().argmax() == actual_next.flatten().argmax()
             )
             previous_frame, current_frame = current_frame, predicted_next
 
@@ -1420,8 +1321,7 @@ def persistence_rollout_position_accuracy(
             current_state = advance(current_state, grid_size)
             actual_next = frame_from_state(current_state, grid_size)
             correct_positions += int(
-                predicted_frame.flatten().argmax()
-                == actual_next.flatten().argmax()
+                predicted_frame.flatten().argmax() == actual_next.flatten().argmax()
             )
 
     return correct_positions / total_positions
@@ -1503,10 +1403,7 @@ def run_online_experiment(
         record = model.forward(current_frame)
         model.correct(record, next_frame - current_frame)
 
-        if (
-            pruning_interval is not None
-            and observation % pruning_interval == 0
-        ):
+        if pruning_interval is not None and observation % pruning_interval == 0:
             model.prune_inactive(
                 minimum_activity_rate=minimum_activity_rate,
                 minimum_pruning_score=minimum_pruning_score,
@@ -1582,9 +1479,7 @@ def main() -> None:
         trajectory_frame_count=args.frame_count,
     )
 
-    baseline_mse, persistence_mse, baseline_accuracy = evaluation_metrics(
-        baseline
-    )
+    baseline_mse, persistence_mse, baseline_accuracy = evaluation_metrics(baseline)
     baseline_rollout = rollout_position_accuracy(baseline)
     baseline_active_edges = evaluation_active_edge_fraction(baseline)
 

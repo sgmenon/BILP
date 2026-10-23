@@ -1,3 +1,5 @@
+import torch
+
 from experiments.common.sparse_connections import SparseConnectionLayer
 from experiments.moving_dot.shallow import (
     DotState,
@@ -8,10 +10,8 @@ from experiments.moving_dot.shallow import (
     persistence_rollout_position_accuracy,
     rollout_position_accuracy,
     run_online_experiment,
-    sample_transition,
     sample_trajectory,
 )
-import torch
 
 
 def test_dot_bounces_at_frame_boundaries() -> None:
@@ -58,9 +58,7 @@ def test_sparse_layer_matches_dense_connection_equation() -> None:
     source = torch.tensor([0.0, 0.4, 0.8, 1.0])
     dense_weight = layer.weight.reshape(3, 4)
     dense_bias = layer.bias.reshape(3, 4)
-    expected = torch.relu(
-        dense_weight * source.unsqueeze(0) - dense_bias
-    ).sum(dim=1)
+    expected = torch.relu(dense_weight * source.unsqueeze(0) - dense_bias).sum(dim=1)
 
     actual, _ = layer.forward(source)
 
@@ -256,18 +254,13 @@ def test_periodic_pruning_removes_and_reactivates_connections() -> None:
     assert model.total_pruned > 0
     assert model.total_reactivated > 0
     assert model.connection_presence_fraction() < 1.0
-    present_edges = (
-        model.hidden_layer.edge_count + model.output_layer.edge_count
-    )
+    present_edges = model.hidden_layer.edge_count + model.output_layer.edge_count
     possible_edges = (
-        model.hidden_layer.possible_edge_count
-        + model.output_layer.possible_edge_count
+        model.hidden_layer.possible_edge_count + model.output_layer.possible_edge_count
     )
     assert present_edges < possible_edges
     for layer in (model.hidden_layer, model.output_layer):
-        pair_keys = (
-            layer.target_index * layer.source_count + layer.source_index
-        )
+        pair_keys = layer.target_index * layer.source_count + layer.source_index
         assert pair_keys.unique().numel() == layer.edge_count
 
 
@@ -278,22 +271,12 @@ def test_identical_hidden_neurons_can_merge() -> None:
     )
     first_hidden = model.hidden_layer.target_index == 0
     second_hidden = model.hidden_layer.target_index == 1
-    model.hidden_layer.weight[second_hidden] = (
-        model.hidden_layer.weight[first_hidden]
-    )
-    model.hidden_layer.bias[second_hidden] = (
-        model.hidden_layer.bias[first_hidden]
-    )
+    model.hidden_layer.weight[second_hidden] = model.hidden_layer.weight[first_hidden]
+    model.hidden_layer.bias[second_hidden] = model.hidden_layer.bias[first_hidden]
     for target in range(model.output_size):
-        edges = (
-            model.output_layer.target_index == target
-        ).nonzero().flatten()
-        model.output_layer.weight[edges[1]] = (
-            model.output_layer.weight[edges[0]]
-        )
-        model.output_layer.bias[edges[1]] = (
-            model.output_layer.bias[edges[0]]
-        )
+        edges = (model.output_layer.target_index == target).nonzero().flatten()
+        model.output_layer.weight[edges[1]] = model.output_layer.weight[edges[0]]
+        model.output_layer.bias[edges[1]] = model.output_layer.bias[edges[0]]
 
     probe_before = model._current_structure_probe()
     for record in probe_before:
@@ -308,10 +291,7 @@ def test_identical_hidden_neurons_can_merge() -> None:
         merge_error_tolerance=1e-5,
     )
     predictions_after = torch.stack(
-        [
-            record.predicted_delta
-            for record in model._current_structure_probe()
-        ]
+        [record.predicted_delta for record in model._current_structure_probe()]
     )
 
     assert model.hidden_size == 1
