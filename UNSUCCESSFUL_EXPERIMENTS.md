@@ -206,6 +206,32 @@ It found only `7.2` merge opportunities on average across five seeds and 10,000 
 
 An initial whole-neuron rule used symmetric Jaccard similarity. That was also the wrong geometry: a removable neuron's behavior may be a subset of a more general survivor. The current experiment uses directional incoming and outgoing containment, conditional output proportionality, and exhaustive reconstruction through the survivor.
 
+## Exact co-firing neuron collapse
+
+An intentionally aggressive Physion probe trained a fresh width-2,000 model
+on each short clip, recorded each hidden neuron's binary firing mask over a
+complete sweep, removed sweep-silent neurons, and collapsed same-sign neurons
+with exactly equal masks. Matching connection weights were added and their
+biases were averaged in proportion to their original weights. The experiment
+is reproducible with
+`python -m experiments.video.clip_sweep_compression`.
+
+The premise failed in two distinct ways. Across three clips, every hidden
+neuron fired at least once; mean simultaneous activity was 1,816–1,892 of
+2,000 neurons per frame. Sparse edge gates therefore did not imply sparse
+neuron outputs, and activity pruning removed no neurons. Exact binary masks
+still identified 126–246 collapses, mostly among neurons active on nearly
+every frame, but those masks concealed large activation-magnitude differences.
+
+The additive fold was immediately destructive. On the three source clips,
+one-step MSE changed from `0.00000880` to `0.006263`,
+`0.00001047` to `0.002995`, and `0.00000417` to `0.000497`.
+Adding incoming weights already increases the survivor's activation; adding
+outgoing weights again compounds that gain. Exact co-firing is therefore a
+Hebbian association signal, not evidence that two ReLU neurons are
+interchangeable. Any future folding rule must model activation magnitude and
+outgoing behavior or enforce reconstruction tolerance.
+
 ## Input-to-output shortcuts
 
 An optional direct input-to-output ReLU path was tested as a possible source of additional nonlinearity. It improved eight-step rollout but substantially damaged clean one-step position accuracy. Across five seeds at 192 hidden neurons, rollout increased from `21.3%` to `26.6%`, while one-step accuracy fell from `98.2%` to `75.3%`. Similar behavior appeared at widths 48 and 96.

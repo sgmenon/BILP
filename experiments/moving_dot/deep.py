@@ -188,6 +188,7 @@ class DeepMovingDotPredictor:
         )
         self.minimum_weight = minimum_weight
         self.update_hidden = update_hidden
+        self.initial_active_fan_in: tuple[float, ...] = ()
 
         hidden_arguments = {
             "weight_low": 0.08,
@@ -263,22 +264,11 @@ class DeepMovingDotPredictor:
                     )
                 )
 
+        # Retained as all-ones compatibility state for compression experiments.
+        # Initialization normalization must not scale later learning updates.
         self.connection_update_scale = [
             torch.ones(layer.edge_count) for layer in self.layers
         ]
-        input_layer = self.layers[0]
-        input_fan_in = torch.bincount(
-            input_layer.target_index,
-            minlength=input_layer.target_count,
-        ).to(input_layer.weight.dtype)
-        input_scale = (
-            36.0 / input_fan_in.clamp_min(1.0)
-        ).clamp(max=1.0)
-        self.connection_update_scale[0] = input_scale[
-            input_layer.target_index
-        ]
-        input_layer.weight.mul_(self.connection_update_scale[0])
-        input_layer.bias.mul_(self.connection_update_scale[0])
         self.initial_weight = [
             layer.weight.clone() for layer in self.layers
         ]
@@ -695,6 +685,71 @@ class DeepMovingDotPredictor:
             )
         return tuple(median_thresholds)
 
+    def normalize_initial_active_fan_in(
+        self,
+        frame_pairs: list[tuple[Tensor, Tensor]],
+        *,
+        target_activity: float = 0.05,
+    ) -> tuple[float, ...]:
+        """Normalize expected active fan-in while walking layers in order."""
+        if not frame_pairs:
+            raise ValueError("Fan-in normalization requires frame pairs")
+        if not 0 < target_activity < 1:
+            raise ValueError("target_activity must be between zero and one")
+        quantile = 1.0 - target_activity
+        mean_active_fan_in: list[float] = []
+        for layer_index, layer in enumerate(self.layers):
+            source_samples = torch.stack(
+                [
+                    self._recorded_source(
+                        self.record_from_pair(
+                            previous.to(self.device),
+                            current.to(self.device),
+                        ),
+                        layer_index,
+                    )
+                    for previous, current in frame_pairs
+                ]
+            )
+            source_threshold = torch.quantile(
+                source_samples,
+                quantile,
+                dim=0,
+            )
+            layer.bias.copy_(
+                layer.weight * source_threshold[layer.source_index]
+            )
+            active_probability = (
+                source_samples[:, layer.source_index] * layer.weight
+                > layer.bias
+            ).to(layer.weight.dtype).mean(dim=0)
+            target_active_fan_in = torch.zeros(
+                layer.target_count,
+                dtype=layer.weight.dtype,
+                device=self.device,
+            )
+            target_active_fan_in.scatter_add_(
+                0,
+                layer.target_index,
+                active_probability,
+            )
+            if layer_index in {0, self.output_layer_index}:
+                target_scale = torch.ones_like(target_active_fan_in)
+            else:
+                target_scale = (
+                    target_active_fan_in.clamp_min(1.0).reciprocal()
+                )
+            edge_scale = target_scale[layer.target_index]
+            layer.weight.mul_(edge_scale)
+            layer.bias.mul_(edge_scale)
+            self.initial_weight[layer_index] = layer.weight.clone()
+            self.initial_bias[layer_index] = layer.bias.clone()
+            mean_active_fan_in.append(
+                float(target_active_fan_in.mean().item())
+            )
+        self.initial_active_fan_in = tuple(mean_active_fan_in)
+        return self.initial_active_fan_in
+
     def backward(
         self,
         layer_index: int,
@@ -835,8 +890,7 @@ class DeepMovingDotPredictor:
             edge_correction
         )
 
-        update_scale = self.connection_update_scale[layer_index]
-        layer.bias.sub_(ordinary_bias_update * update_scale)
+        layer.bias.sub_(ordinary_bias_update)
         layer.bias.clamp_(min=0.0)
 
         final_active = (
@@ -848,7 +902,6 @@ class DeepMovingDotPredictor:
             * target_correction[layer.target_index]
             * source[layer.source_index]
             * final_active
-            * update_scale
         )
 
     def correct(
@@ -1354,6 +1407,7 @@ def run_online_experiment(
     minimum_activity_rate: float = 0.001,
     minimum_weight: float = 1e-4,
     trajectory_frame_count: int = 10,
+    normalize_hidden_active_fan_in: bool = True,
 ) -> tuple[
     DeepMovingDotPredictor,
     list[tuple[int, float, float, int]],
@@ -1374,6 +1428,22 @@ def run_online_experiment(
         update_hidden=update_hidden,
     )
     generator = torch.Generator().manual_seed(seed + 1)
+    if normalize_hidden_active_fan_in:
+        calibration_generator = torch.Generator().manual_seed(seed + 2)
+        calibration_pairs: list[tuple[Tensor, Tensor]] = []
+        for _ in range(256):
+            previous_state = random_state(
+                calibration_generator,
+                model.grid_size,
+            )
+            current_state = advance(previous_state, model.grid_size)
+            calibration_pairs.append(
+                (
+                    frame_from_state(previous_state, model.grid_size),
+                    frame_from_state(current_state, model.grid_size),
+                )
+            )
+        model.normalize_initial_active_fan_in(calibration_pairs)
     initial_mse, _, initial_accuracy = evaluation_metrics(model)
     history = [
         (
@@ -1451,6 +1521,11 @@ def main() -> None:
     parser.add_argument("--minimum-activity-rate", type=float, default=0.001)
     parser.add_argument("--minimum-weight", type=float, default=1e-3)
     parser.add_argument("--freeze-hidden", action="store_true")
+    parser.add_argument(
+        "--no-normalize-hidden-active-fan-in",
+        action="store_true",
+        help="disable sampled hidden active-fan-in initialization",
+    )
     args = parser.parse_args()
 
     started = perf_counter()
@@ -1469,6 +1544,9 @@ def main() -> None:
         ),
         minimum_activity_rate=args.minimum_activity_rate,
         minimum_weight=args.minimum_weight,
+        normalize_hidden_active_fan_in=(
+            not args.no_normalize_hidden_active_fan_in
+        ),
     )
     elapsed = perf_counter() - started
     mse, persistence_mse, accuracy = evaluation_metrics(model)
@@ -1489,6 +1567,13 @@ def main() -> None:
         )
     )
     print(f"Hidden updates:        {model.update_hidden}")
+    if model.initial_active_fan_in:
+        print(
+            "Initial active fan-in: "
+            + ", ".join(
+                f"{value:.2f}" for value in model.initial_active_fan_in
+            )
+        )
     print(
         "Learned bottlenecks:  "
         + (

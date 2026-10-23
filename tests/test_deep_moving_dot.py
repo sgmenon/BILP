@@ -27,6 +27,99 @@ def test_hidden_depth_is_configurable_and_layers_share_initial_ranges() -> None:
         assert torch.all((layer.bias >= 0.005) & (layer.bias <= 0.02))
 
 
+def test_optional_fan_in_scaling_preserves_gates_and_scales_deep_contributions() -> None:
+    arguments = {
+        "hidden_size": 200,
+        "hidden_layer_count": 2,
+        "local_connectivity_fraction": 0.5,
+        "local_connectivity_scope": "all",
+        "bottleneck_fraction": None,
+        "current_frame_input": True,
+    }
+    control = DeepMovingDotPredictor(**arguments)
+    scaled = DeepMovingDotPredictor(**arguments)
+    generator = torch.Generator().manual_seed(17)
+    pairs = [
+        (
+            torch.rand(6, 6, generator=generator),
+            torch.rand(6, 6, generator=generator),
+        )
+        for _ in range(128)
+    ]
+    control.calibrate_biases(pairs, target_activity=0.5)
+    hidden_layer_index = 1
+    hidden = control.layers[hidden_layer_index]
+    source_samples = torch.stack(
+        [
+            control._recorded_source(
+                control.record_from_pair(previous, current),
+                hidden_layer_index,
+            )
+            for previous, current in pairs
+        ]
+    )
+    active_probability = (
+        source_samples[:, hidden.source_index] * hidden.weight > hidden.bias
+    ).to(hidden.weight.dtype).mean(dim=0)
+    active_fan_in = torch.zeros(hidden.target_count)
+    active_fan_in.scatter_add_(
+        0,
+        hidden.target_index,
+        active_probability,
+    )
+    edge_scale = active_fan_in.clamp_min(1.0).reciprocal()[
+        hidden.target_index
+    ]
+
+    measured = scaled.normalize_initial_active_fan_in(
+        pairs,
+        target_activity=0.5,
+    )
+
+    assert measured[hidden_layer_index] == active_fan_in.mean().item()
+    assert torch.allclose(scaled.layers[0].weight, control.layers[0].weight)
+    assert torch.allclose(
+        scaled.layers[hidden_layer_index].weight,
+        hidden.weight * edge_scale,
+    )
+    assert torch.allclose(
+        scaled.layers[hidden_layer_index].bias,
+        hidden.bias * edge_scale,
+    )
+
+
+def test_fan_in_scaling_does_not_scale_inverse_replay_updates() -> None:
+    model = DeepMovingDotPredictor(
+        hidden_size=200,
+        hidden_layer_count=2,
+        inhibitory_fraction=0.0,
+        bottleneck_fraction=None,
+    )
+    layer_index = 1
+    layer = model.layers[layer_index]
+    source = torch.ones(layer.source_count)
+    correction = torch.full((layer.target_count,), -0.01)
+    active = torch.ones(layer.edge_count, dtype=torch.bool)
+    weight_before = layer.weight.clone()
+    bias_before = layer.bias.clone()
+
+    model._update_layer(layer_index, source, correction, active)
+
+    expected_weight_change = torch.full_like(
+        layer.weight,
+        -model.weight_learning_rate * 0.01,
+    )
+    assert torch.allclose(layer.weight - weight_before, expected_weight_change)
+    assert torch.allclose(
+        layer.bias - bias_before,
+        torch.full_like(
+            layer.bias,
+            0.01
+            * (model.bias_proportional_gain + model.bias_integral_gain),
+        ),
+    )
+
+
 def test_only_first_hidden_layer_has_temporal_residual_state() -> None:
     model = DeepMovingDotPredictor(
         hidden_layer_count=2,

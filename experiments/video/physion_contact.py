@@ -75,19 +75,19 @@ def balanced_subset(
     no_contact = [clip for clip in clips if not clip[1]]
     contact_count = min(len(contact), (max_clips + 1) // 2)
     no_contact_count = min(len(no_contact), max_clips // 2)
-    selected = [
-        item
-        for pair in zip(
-            contact[:contact_count],
-            no_contact[:no_contact_count],
-        )
-        for item in pair
-    ]
+    selected: list[LabeledTensor] = []
+    for index in range(max(contact_count, no_contact_count)):
+        if index < contact_count:
+            selected.append(contact[index])
+        if index < no_contact_count:
+            selected.append(no_contact[index])
     if len(selected) < max_clips:
-        selected.extend(contact[contact_count : max_clips - len(selected)])
+        needed = max_clips - len(selected)
+        selected.extend(contact[contact_count : contact_count + needed])
     if len(selected) < max_clips:
+        needed = max_clips - len(selected)
         selected.extend(
-            no_contact[no_contact_count : max_clips - len(selected)]
+            no_contact[no_contact_count : no_contact_count + needed]
         )
     return selected
 
@@ -111,18 +111,20 @@ def load_labeled_split(
         no_contact = [clip for clip in clips if not clip.contact]
         contact_count = min(len(contact), (max_clips + 1) // 2)
         no_contact_count = min(len(no_contact), max_clips // 2)
-        clips = [
-            item
-            for pair in zip(
-                contact[:contact_count],
-                no_contact[:no_contact_count],
+        clips = []
+        for index in range(max(contact_count, no_contact_count)):
+            if index < contact_count:
+                clips.append(contact[index])
+            if index < no_contact_count:
+                clips.append(no_contact[index])
+        if len(clips) < max_clips:
+            needed = max_clips - len(clips)
+            clips.extend(contact[contact_count : contact_count + needed])
+        if len(clips) < max_clips:
+            needed = max_clips - len(clips)
+            clips.extend(
+                no_contact[no_contact_count : no_contact_count + needed]
             )
-            for item in pair
-        ]
-        if len(clips) < max_clips:
-            clips.extend(contact[contact_count : max_clips - len(clips)])
-        if len(clips) < max_clips:
-            clips.extend(no_contact[no_contact_count : max_clips - len(clips)])
     return [
         (
             spatially_pool_clip(
@@ -294,6 +296,10 @@ def main() -> None:
     parser.add_argument("--observations", type=int, default=10000)
     parser.add_argument("--calibration-observations", type=int, default=256)
     parser.add_argument("--initial-edge-activity", type=float, default=0.10)
+    parser.add_argument(
+        "--no-normalize-hidden-active-fan-in",
+        action="store_true",
+    )
     parser.add_argument("--bias-proportional-gain", type=float, default=4.5e-3)
     parser.add_argument("--bias-integral-gain", type=float, default=4.5e-4)
     parser.add_argument("--hidden-size", type=int, default=2000)
@@ -383,15 +389,26 @@ def main() -> None:
         args.calibration_observations,
     )
     if calibration_pairs:
-        thresholds = model.calibrate_biases(
-            calibration_pairs,
-            target_activity=args.initial_edge_activity,
-        )
-        print(
-            "Calibrated median source thresholds: "
-            + ", ".join(f"{value:.6f}" for value in thresholds),
-            flush=True,
-        )
+        if args.no_normalize_hidden_active_fan_in:
+            thresholds = model.calibrate_biases(
+                calibration_pairs,
+                target_activity=args.initial_edge_activity,
+            )
+            print(
+                "Calibrated median source thresholds: "
+                + ", ".join(f"{value:.6f}" for value in thresholds),
+                flush=True,
+            )
+        else:
+            active_fan_in = model.normalize_initial_active_fan_in(
+                calibration_pairs,
+                target_activity=args.initial_edge_activity,
+            )
+            print(
+                "Initial active fan-in: "
+                + ", ".join(f"{value:.2f}" for value in active_fan_in),
+                flush=True,
+            )
     progress_validation = balanced_subset(
         validation,
         args.progress_validation_clips,

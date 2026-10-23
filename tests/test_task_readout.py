@@ -133,6 +133,18 @@ def test_progress_evaluation_is_balanced_and_preserves_temporal_state() -> None:
     assert torch.equal(model.previous_input_frame, saved_input_frame)
 
 
+def test_balanced_subset_fills_an_odd_requested_count() -> None:
+    clips = [
+        (torch.rand(4, 2, 2, 3), contact)
+        for contact in (True, True, False, False)
+    ]
+
+    selected = balanced_subset(clips, 3)
+
+    assert len(selected) == 3
+    assert sum(contact for _, contact in selected) == 2
+
+
 def test_task_readout_learns_separable_hidden_states() -> None:
     readout = LayerTapReadout(1, 8, tap_size=4, seed=3)
     contact = torch.tensor([1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])

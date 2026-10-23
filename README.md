@@ -627,75 +627,34 @@ avoids reopening already learned sparse features. Configure the mechanism with
 `--homeostasis-window` and `--homeostasis-bias-reduction`; setting the window
 to zero disables it.
 
-A matched 3,000-observation one-clip trial lowered 5,760 previously dormant
-connection thresholds. Those connections subsequently activated and latched,
-so later scene windows made no further changes. Compared with homeostasis
-disabled, one-step F1 remained `17.5%`, residual MSE remained `0.000065`, and
-the cumulative activity pass pruned 115 rather than 0 edges. Rollout MSE
-improved slightly from `0.024110` to `0.023578`. Connection-level bootstrap is
-therefore operating as intended, but this short cross-scene trial shows no
-one-step generalization gain.
+The predictive trunk now has three central empirical results:
 
-On the repeated 219-frame training scene itself, 3,000 observations correspond
-to about 13.8 passes. Without/with homeostasis, final residual MSE was
-`0.000005846`/`0.000005858` against persistence at `0.000010272`, and motion
-F1 was `57.28%`/`57.06%`. Thus both learned the scene and beat persistence by
-about 43%, while the present fixed-window homeostasis setting was marginally
-worse rather than better.
+- A one-layer width-2,000 model trained on one clip reaches `60.8%` motion F1,
+  `47.4%` one-step MSE gain, and `37.0%` eight-step rollout gain.
+- With sixteen training clips and equal exposure per clip, one layer reaches
+  `+10.8%` same-scenario holdout gain and `+3.4%` cross-scenario validation
+  gain—the first transfer result better than persistence.
+- Three fan-in-normalized hidden layers improve eight-step rollout as active
+  capacity grows. Width 8,000 reaches `42.7%` rollout gain at 10,000
+  observations and `63.0%` at 20,000, using about 1.64 million active
+  inference scalars. One-step convergence is slower and unseen-clip output is
+  still unstable.
 
-In the first matched grayscale run, calibration raised held-out active-edge
-fractions from roughly `0.1%/0.0%` to `2.6%/2.4%` and motion F1 from `2.1%`
-to `16.6%` after 10,000 observations. It solved gate starvation but not
-prediction: one-step MSE was `12.5%` worse than persistence and rollout MSE
-rose to `0.003322` versus the `0.000226` persistence baseline. Net weights
-decreased on 74.7% of input-layer and 65.6% of output-layer surviving edges,
-but mean absolute changes remained only `0.000071` and `0.000233`; no weights
-reached the `0.001` dead-zone. Reward asymmetry should therefore be evaluated
-against motion precision and recall before increasing positive correction,
-because indiscriminate opening could further worsen false motion.
+The model is edge-sparse but neuron-dense: roughly 10% of connections and 90%
+of neurons activate per frame. Binary co-firing is not sufficient for safe
+neuron folding. Calibration, homeostatic bootstrap, PI sweeps, scene/depth
+curves, active-parameter accounting, fan-in normalization, and comparisons to
+KAN and dendritic models are documented in
+[Model deep dives](MODEL_DEEP_DIVES.md). Rejected structural interpretations
+remain in
+[Unsuccessful and inconclusive experiments](UNSUCCESSFUL_EXPERIMENTS.md).
 
-A 5,000-observation PI sweep confirmed that stronger correction closes gates
-and trades recall for precision. At 1×/3×/10× the moving-dot gains, motion
-precision was `13.6%`/`14.7%`/`16.1%`, recall was
-`21.5%`/`19.7%`/`16.6%`, and F1 was `16.7%`/`16.9%`/`16.3%`.
-Persistence-relative MSE improved from `-16.1%` to `-12.4%` to `-8.3%`, but
-never beat zero-motion persistence. At 10×, output-layer biases increased on
-79.7% of edges and activity fell to 2.0%. Stronger PI therefore suppresses
-false motion but trends toward shutting prediction off rather than learning
-the correct residual. The gains remain configurable through
-`--bias-proportional-gain` and `--bias-integral-gain`. The later overfitting
-ladder established that 3× beats persistence, so it is now the default.
+Reproduce controlled sweeps with:
 
-The subsequent trunk-only overfitting ladder established that the learning
-rule can fit real video motion:
-
-- On one 32×32 grayscale clip, residual input at width 2,000, 10% calibrated
-  activity, and 3× PI reached `60.8%` motion F1, improved one-step MSE by
-  `47.4%`, and improved eight-step rollout MSE by `37.0%` after 10,000
-  observations.
-- Current-frame input with residual-only output reached only `22.5%` F1 and
-  `14.8%` one-step gain. Residual input is therefore retained.
-- Four training clips at matched exposure reached `42.9%` F1, `38.4%`
-  one-step gain, and `14.9%` rollout gain.
-- Sixteen training clips at fixed 40,000-observation compute reached `34.9%`
-  F1, `29.4%` one-step gain, and `2.1%` rollout gain on those clips.
-- Transfer from the early `all_bowls` training clips to the separately
-  distributed `simple`/`sizes` validation clips remained at persistence:
-  `21.5%` F1 and `-0.27%` one-step gain.
-- A same-`all_bowls` four-clip holdout reached `16.4%` F1 and `5.5%`
-  one-step gain, showing modest within-scenario generalization but poor
-  scenario transfer.
-
-Controlled same-scenario variations did not reveal a simple scaling fix.
-Width 4,000 raised holdout F1 to `22.0%` but reduced MSE gain and destabilized
-rollout. Connectivity at 1%/2%/4% produced F1 of
-`7.3%`/`16.4%`/`18.1%`; 2% retained the best balance. Inhibition at
-0%/6%/12% produced F1 of `16.7%`/`16.4%`/`15.3%`, so inhibition was not the
-limiting factor. PI at 1×/3×/10× produced F1 of
-`18.4%`/`16.4%`/`11.7%`, while 3× had the best MSE gain. At 16×16, MSE gain
-improved to `11.1%`, but motion F1 fell to `10.2%`; 24×24 provided neither
-advantage. The reproducible harness is
-`python -m experiments.video.trunk_sweep`.
+```bash
+python -m experiments.video.trunk_sweep
+python -m experiments.video.depth_scale_sweep
+```
 
 These results motivate a V1-like front end, but not an unmeasured segmentation
 stack. The next controlled architecture should train or freeze a spatial
