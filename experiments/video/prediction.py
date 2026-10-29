@@ -30,6 +30,7 @@ class VideoMetrics:
     rollout_persistence_mse: float
     frame_count: int
     active_edge_fractions: tuple[float, ...]
+    active_neuron_fractions: tuple[float, ...]
 
 
 def resolve_device(requested: str) -> torch.device:
@@ -99,6 +100,8 @@ def evaluate_video(
     frame_count = 0
     active_edge_counts = [0 for _ in model.layers]
     possible_edge_counts = [0 for _ in model.layers]
+    active_neuron_counts = [0 for _ in model.layers]
+    possible_neuron_counts = [0 for _ in model.layers]
     try:
         for cpu_clip in clips:
             clip = cpu_clip.to(model.device)
@@ -110,6 +113,9 @@ def evaluate_video(
                 for index, active in enumerate(record.edge_active):
                     active_edge_counts[index] += int(active.sum().item())
                     possible_edge_counts[index] += active.numel()
+                for index, target in enumerate(record.layer_target):
+                    active_neuron_counts[index] += int((target > 0).sum().item())
+                    possible_neuron_counts[index] += target.numel()
                 target_delta = following - current
                 error = target_delta - record.predicted_delta
                 squared_error += error.square().sum().item()
@@ -186,6 +192,13 @@ def evaluate_video(
             for active, possible in zip(
                 active_edge_counts,
                 possible_edge_counts,
+            )
+        ),
+        active_neuron_fractions=tuple(
+            active / possible if possible else 0.0
+            for active, possible in zip(
+                active_neuron_counts,
+                possible_neuron_counts,
             )
         ),
     )

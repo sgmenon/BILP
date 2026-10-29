@@ -249,7 +249,8 @@ def main() -> None:
                             minimum_activity_rate=0.001,
                             minimum_weight=1e-3,
                             homeostasis_window=32,
-                            homeostasis_bias_reduction=0.1,
+                            homeostasis_gain=0.001,
+                            homeostasis_deadband=0.02,
                             cumulative_activity_pruning=True,
                             seed=args.seed + 20_000,
                         )

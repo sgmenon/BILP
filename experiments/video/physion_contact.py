@@ -149,7 +149,9 @@ def train_interleaved(
     minimum_activity_rate: float = 0.0,
     minimum_weight: float = 0.0,
     homeostasis_window: int = 0,
-    homeostasis_bias_reduction: float = 0.1,
+    homeostasis_gain: float = 0.001,
+    homeostasis_deadband: float = 0.02,
+    homeostasis_ema_gain: float = 0.1,
     cumulative_activity_pruning: bool = False,
     seed: int = 17,
     progress_interval: int | None = None,
@@ -187,17 +189,30 @@ def train_interleaved(
                         update_trunk=update_trunk_from_task,
                     )
                 model.correct(record, following - current)
-                model.observe_scene_homeostasis(
-                    record,
-                    warmup_observations=homeostasis_window,
-                    bias_reduction=homeostasis_bias_reduction,
-                )
                 observation += 1
                 if (
                     pruning_interval is not None
                     and observation >= pruning_warmup
                     and observation % pruning_interval == 0
                 ):
+                    if homeostasis_window > 0:
+                        first_probe = max(
+                            1,
+                            frame_index - homeostasis_window + 1,
+                        )
+                        frame_pairs = [
+                            (clip[index - 1], clip[index])
+                            for index in range(
+                                first_probe,
+                                frame_index + 1,
+                            )
+                        ]
+                        model.apply_homeostatic_probe(
+                            frame_pairs,
+                            adjustment_gain=homeostasis_gain,
+                            deadband=homeostasis_deadband,
+                            ema_gain=homeostasis_ema_gain,
+                        )
                     model.prune_inactive(
                         minimum_activity_rate=minimum_activity_rate,
                         minimum_weight=minimum_weight,
@@ -284,8 +299,10 @@ def main() -> None:
         default="residual",
     )
     parser.add_argument("--frame-stride", type=int, default=1)
+    parser.add_argument("--scenario", type=str, default=None)
     parser.add_argument("--max-train-clips", type=int, default=None)
     parser.add_argument("--max-validation-clips", type=int, default=None)
+    parser.add_argument("--same-scenario-holdout", type=int, default=0)
     parser.add_argument("--observations", type=int, default=10000)
     parser.add_argument("--calibration-observations", type=int, default=256)
     parser.add_argument("--initial-edge-activity", type=float, default=0.10)
@@ -314,7 +331,9 @@ def main() -> None:
     parser.add_argument("--minimum-activity-rate", type=float, default=0.001)
     parser.add_argument("--minimum-weight", type=float, default=1e-3)
     parser.add_argument("--homeostasis-window", type=int, default=32)
-    parser.add_argument("--homeostasis-bias-reduction", type=float, default=0.1)
+    parser.add_argument("--homeostasis-gain", type=float, default=0.001)
+    parser.add_argument("--homeostasis-deadband", type=float, default=0.02)
+    parser.add_argument("--homeostasis-ema-gain", type=float, default=0.1)
     parser.add_argument("--rollout-horizon", type=int, default=8)
     parser.add_argument("--progress-interval", type=int, default=1000)
     parser.add_argument("--progress-validation-clips", type=int, default=8)
@@ -333,23 +352,46 @@ def main() -> None:
     torch.set_grad_enabled(False)
     torch.set_num_threads(args.threads)
     device = resolve_device(args.device)
-    train = load_labeled_split(
+    requested_training_clips = (
+        args.max_train_clips + args.same_scenario_holdout
+        if args.max_train_clips is not None and args.same_scenario_holdout > 0
+        else args.max_train_clips
+    )
+    loaded_training = load_labeled_split(
         args.data_root,
         "train",
         size=args.size,
         frame_stride=args.frame_stride,
-        max_clips=args.max_train_clips,
+        max_clips=requested_training_clips,
         adapter_pool=args.adapter_pool,
         channels=args.channels,
+        name_contains=args.scenario,
     )
-    validation = load_labeled_split(
-        args.data_root,
-        "validation",
-        size=args.size,
-        frame_stride=args.frame_stride,
-        max_clips=args.max_validation_clips,
-        adapter_pool=args.adapter_pool,
-        channels=args.channels,
+    if args.same_scenario_holdout > 0:
+        if len(loaded_training) <= args.same_scenario_holdout:
+            raise ValueError("Not enough clips for the same-scenario holdout")
+        if args.max_train_clips is None:
+            split = len(loaded_training) - args.same_scenario_holdout
+        else:
+            split = args.max_train_clips
+        train = loaded_training[:split]
+        validation = loaded_training[split : split + args.same_scenario_holdout]
+    else:
+        train = loaded_training
+        validation = load_labeled_split(
+            args.data_root,
+            "validation",
+            size=args.size,
+            frame_stride=args.frame_stride,
+            max_clips=args.max_validation_clips,
+            adapter_pool=args.adapter_pool,
+            channels=args.channels,
+        )
+    print(
+        f"Data split: training={len(train)} validation={len(validation)} "
+        f"scenario={args.scenario or 'all'} "
+        f"same-scenario={args.same_scenario_holdout > 0}",
+        flush=True,
     )
     if args.size % args.adapter_pool:
         raise ValueError("--size must be divisible by --adapter-pool")
@@ -408,13 +450,20 @@ def main() -> None:
     )
 
     def print_layer_diagnostics(
-        active_fractions: tuple[float, ...],
+        active_edge_fractions: tuple[float, ...],
+        active_neuron_fractions: tuple[float, ...],
     ) -> None:
-        for index, (weights, active) in enumerate(
-            zip(model.layer_weight_diagnostics(), active_fractions)
+        for index, (weights, active_edges, active_neurons) in enumerate(
+            zip(
+                model.layer_weight_diagnostics(),
+                active_edge_fractions,
+                active_neuron_fractions,
+            )
         ):
             print(
-                f"           layer {index}: active={active:.1%} "
+                f"           layer {index}: "
+                f"edges-active={active_edges:.1%} "
+                f"neurons-active={active_neurons:.1%} "
                 f"weights-up={weights.increased_fraction:.1%} "
                 f"weights-down={weights.decreased_fraction:.1%} "
                 f"mean-|dw|={weights.mean_absolute_change:.6f} "
@@ -465,7 +514,10 @@ def main() -> None:
             f"{task_connections}",
             flush=True,
         )
-        print_layer_diagnostics(frame_metrics.active_edge_fractions)
+        print_layer_diagnostics(
+            frame_metrics.active_edge_fractions,
+            frame_metrics.active_neuron_fractions,
+        )
 
     started = perf_counter()
     train_interleaved(
@@ -481,7 +533,9 @@ def main() -> None:
         minimum_activity_rate=args.minimum_activity_rate,
         minimum_weight=args.minimum_weight,
         homeostasis_window=args.homeostasis_window,
-        homeostasis_bias_reduction=args.homeostasis_bias_reduction,
+        homeostasis_gain=args.homeostasis_gain,
+        homeostasis_deadband=args.homeostasis_deadband,
+        homeostasis_ema_gain=args.homeostasis_ema_gain,
         cumulative_activity_pruning=True,
         seed=args.seed + 20_000,
         progress_interval=(
@@ -533,7 +587,10 @@ def main() -> None:
     print(f"Trunk connections:      {model.present_connection_count()}")
     print(f"Trunk zero-gain:        {model.zero_weight_connection_count()}")
     print(f"Trunk pruned:           {model.total_pruned}")
-    print_layer_diagnostics(prediction.active_edge_fractions)
+    print_layer_diagnostics(
+        prediction.active_edge_fractions,
+        prediction.active_neuron_fractions,
+    )
     if contact is not None:
         print(f"Task connections:       {readout.present_connection_count()}")
         print(f"Task pruned:            {readout.total_pruned}")

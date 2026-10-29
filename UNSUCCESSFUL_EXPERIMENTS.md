@@ -275,3 +275,21 @@ the tied-reverse experiment.
 An early moving-dot version sampled an independent three-frame transition for every update. In that setup, periodic pruning improved mean one-step accuracy from `70.0%` to `72.6%`.
 
 The samples were valid transitions but not continuous video. After training was corrected to use overlapping transitions from ten-frame trajectories, the convergence advantage disappeared. Inactive-edge pruning still compressed the network, but the earlier acceleration should not be treated as evidence.
+
+## Wide depth-three same-camera prediction
+
+A width-4,000, three-hidden-layer model trained for 100,000 observations on
+sixteen `all_bowls` clips and evaluated on four held-out `all_bowls` clips.
+This controlled camera placement while retaining separate videos. Slow
+per-neuron homeostasis used stochastic initialization setpoints and ran only at
+the 1,000-observation pruning cadence.
+
+The model converged to persistence rather than useful motion prediction:
+persistence gain was approximately `0.0%`, motion precision/recall/F1 were
+`6.2%`/`0.1%`/`0.2%`, and eight-step rollout MSE was `0.000124` versus
+`0.000120` for persistence. The final two predictive hidden layers were only
+about `10.9%` active, while the first two remained about `79%` active.
+
+Depth four was not run. Additional depth is not justified until depth three
+avoids the near-zero residual solution; the next experiment must address the
+motion-imbalance objective or correction routing rather than add capacity.

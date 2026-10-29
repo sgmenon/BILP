@@ -60,3 +60,16 @@ structure and activity-dependent plasticity: a neuron must compare and sort
 all currently harmful dendrites before updating them. It may still be useful
 where fixed locality is inappropriate or a later task benefits substantially
 from online competitive rewiring.
+
+## Pacemaker drive
+
+A later experiment may add a small class of tonic or oscillatory source
+neurons associated with the Purkinje/readout pathway. Their purpose would be to
+prevent complete network silence while fast task correction and slow intrinsic
+homeostasis operate at separate timescales.
+
+This is deferred because constant sources are mathematically similar to learned
+biases and can create always-on shortcuts. Oscillatory sources can additionally
+leak an artificial clock signal. The experiment must keep pacemaker output
+small, track its accumulated contribution, and ablate it during evaluation to
+show that sensory pathways rather than tonic drive learned the prediction.

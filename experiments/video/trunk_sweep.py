@@ -47,23 +47,37 @@ def main() -> None:
     parser.add_argument("--scenario", type=str, default=None)
     parser.add_argument("--evaluate-validation", action="store_true")
     parser.add_argument("--validation-clips", type=int, default=16)
-    parser.add_argument("--observations", type=int, default=3000)
-    parser.add_argument("--widths", type=_integers, default=[500, 1000, 2000])
+    parser.add_argument("--observations", type=int, default=20_000)
+    parser.add_argument("--widths", type=_integers, default=[2000])
+    parser.add_argument("--hidden-layers", type=int, default=2)
     parser.add_argument(
         "--input-representations",
         type=_strings,
-        default=["residual", "current"],
+        default=["residual"],
     )
-    parser.add_argument("--pi-scales", type=_floats, default=[1.0, 3.0])
+    parser.add_argument(
+        "--kp-scales",
+        type=_floats,
+        default=[1.0, 2.0, 4.0],
+    )
+    parser.add_argument(
+        "--ki-scales",
+        type=_floats,
+        default=[1.0, 2.0, 4.0],
+    )
     parser.add_argument(
         "--activity-targets",
         type=_floats,
-        default=[0.02, 0.05, 0.10],
+        default=[0.10],
     )
     parser.add_argument("--local-connectivity", type=float, default=0.02)
     parser.add_argument("--local-connectivity-sigma", type=float, default=0.05)
     parser.add_argument("--inhibitory-fraction", type=float, default=0.06)
     parser.add_argument("--calibration-observations", type=int, default=128)
+    parser.add_argument(
+        "--no-normalize-hidden-active-fan-in",
+        action="store_true",
+    )
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument("--seed", type=int, default=3)
     parser.add_argument(
@@ -114,94 +128,112 @@ def main() -> None:
     for mode in args.input_representations:
         for width in args.widths:
             for activity in args.activity_targets:
-                for pi_scale in args.pi_scales:
-                    model = DeepMovingDotPredictor(
-                        grid_size=grid_size,
-                        channels=1,
-                        hidden_size=width,
-                        hidden_layer_count=1,
-                        seed=args.seed,
-                        bias_proportional_gain=1.5e-3 * pi_scale,
-                        bias_integral_gain=1.5e-4 * pi_scale,
-                        inhibitory_fraction=args.inhibitory_fraction,
-                        local_connectivity_fraction=args.local_connectivity,
-                        local_connectivity_sigma=args.local_connectivity_sigma,
-                        local_connectivity_scope="all",
-                        bottleneck_fraction=None,
-                        minimum_weight=1e-3,
-                        pixel_residual_input=mode == "residual",
-                        current_frame_input=mode == "current",
-                    )
-                    model.calibrate_biases(
-                        pairs,
-                        target_activity=activity,
-                    )
-                    readout = LayerTapReadout(
-                        1,
-                        width,
-                        tap_size=1,
-                        seed=args.seed + 10_000,
-                    )
-                    started = perf_counter()
-                    train_interleaved(
-                        model,
-                        readout,
-                        clips,
-                        observations=args.observations,
-                        task_correction_gain=0.0,
-                        pruning_interval=1000,
-                        minimum_activity_rate=0.0,
-                        minimum_weight=1e-3,
-                        seed=args.seed + 20_000,
-                    )
-                    elapsed = perf_counter() - started
-                    metrics = evaluate_prediction(
-                        model,
-                        evaluation_clips,
-                        rollout_horizon=8,
-                    )
-                    row = {
-                        "input": mode,
-                        "clips": args.clips,
-                        "holdout_clips": args.holdout_clips,
-                        "scenario": args.scenario or "all",
-                        "evaluation": (
-                            "validation"
-                            if args.evaluate_validation
-                            else ("holdout" if holdout_clips else "training")
-                        ),
-                        "width": width,
-                        "activity": activity,
-                        "pi_scale": pi_scale,
-                        "observations": args.observations,
-                        "seconds": elapsed,
-                        "motion_precision": metrics.motion_precision,
-                        "motion_recall": metrics.motion_recall,
-                        "motion_f1": metrics.motion_f1,
-                        "residual_mse": metrics.residual_mse,
-                        "persistence_gain": metrics.persistence_improvement,
-                        "rollout_mse": metrics.rollout_mse,
-                        "rollout_persistence_mse": (metrics.rollout_persistence_mse),
-                        "connections": model.present_connection_count(),
-                        "pruned": model.total_pruned,
-                        "active_input": metrics.active_edge_fractions[0],
-                        "active_output": metrics.active_edge_fractions[-1],
-                    }
-                    rows.append(row)
-                    print(
-                        f"{mode} width={width} activity={activity:.0%} "
-                        f"pi={pi_scale:g} f1={metrics.motion_f1:.1%} "
-                        f"gain={metrics.persistence_improvement:.1%}",
-                        flush=True,
-                    )
-                    args.output.parent.mkdir(parents=True, exist_ok=True)
-                    with args.output.open("w", newline="") as target:
-                        writer = csv.DictWriter(
-                            target,
-                            fieldnames=list(rows[0]),
+                for kp_scale in args.kp_scales:
+                    for ki_scale in args.ki_scales:
+                        model = DeepMovingDotPredictor(
+                            grid_size=grid_size,
+                            channels=1,
+                            hidden_size=width,
+                            hidden_layer_count=args.hidden_layers,
+                            seed=args.seed,
+                            bias_proportional_gain=4.5e-3 * kp_scale,
+                            bias_integral_gain=4.5e-4 * ki_scale,
+                            inhibitory_fraction=args.inhibitory_fraction,
+                            local_connectivity_fraction=args.local_connectivity,
+                            local_connectivity_sigma=args.local_connectivity_sigma,
+                            local_connectivity_scope="all",
+                            bottleneck_fraction=None,
+                            minimum_weight=1e-3,
+                            pixel_residual_input=mode == "residual",
+                            current_frame_input=mode == "current",
                         )
-                        writer.writeheader()
-                        writer.writerows(rows)
+                        if args.no_normalize_hidden_active_fan_in:
+                            model.calibrate_biases(
+                                pairs,
+                                target_activity=activity,
+                            )
+                        else:
+                            model.normalize_initial_active_fan_in(
+                                pairs,
+                                target_activity=activity,
+                            )
+                        readout = LayerTapReadout(
+                            args.hidden_layers,
+                            width,
+                            tap_size=1,
+                            seed=args.seed + 10_000,
+                        )
+                        started = perf_counter()
+                        train_interleaved(
+                            model,
+                            readout,
+                            clips,
+                            observations=args.observations,
+                            task_correction_gain=0.0,
+                            pruning_interval=1000,
+                            pruning_warmup=1000,
+                            minimum_activity_rate=0.0,
+                            minimum_weight=1e-3,
+                            homeostasis_window=32,
+                            cumulative_activity_pruning=True,
+                            seed=args.seed + 20_000,
+                        )
+                        elapsed = perf_counter() - started
+                        metrics = evaluate_prediction(
+                            model,
+                            evaluation_clips,
+                            rollout_horizon=8,
+                        )
+                        row = {
+                            "input": mode,
+                            "clips": args.clips,
+                            "holdout_clips": args.holdout_clips,
+                            "scenario": args.scenario or "all",
+                            "evaluation": (
+                                "validation"
+                                if args.evaluate_validation
+                                else ("holdout" if holdout_clips else "training")
+                            ),
+                            "width": width,
+                            "hidden_layers": args.hidden_layers,
+                            "activity": activity,
+                            "kp_scale": kp_scale,
+                            "ki_scale": ki_scale,
+                            "kp": 4.5e-3 * kp_scale,
+                            "ki": 4.5e-4 * ki_scale,
+                            "observations": args.observations,
+                            "seconds": elapsed,
+                            "motion_precision": metrics.motion_precision,
+                            "motion_recall": metrics.motion_recall,
+                            "motion_f1": metrics.motion_f1,
+                            "residual_mse": metrics.residual_mse,
+                            "persistence_gain": (metrics.persistence_improvement),
+                            "rollout_mse": metrics.rollout_mse,
+                            "rollout_persistence_mse": (
+                                metrics.rollout_persistence_mse
+                            ),
+                            "connections": model.present_connection_count(),
+                            "pruned": model.total_pruned,
+                            "active_input": metrics.active_edge_fractions[0],
+                            "active_output": metrics.active_edge_fractions[-1],
+                        }
+                        rows.append(row)
+                        print(
+                            f"{mode} width={width} "
+                            f"activity={activity:.0%} "
+                            f"kp={kp_scale:g} ki={ki_scale:g} "
+                            f"f1={metrics.motion_f1:.1%} "
+                            f"gain={metrics.persistence_improvement:.1%}",
+                            flush=True,
+                        )
+                        args.output.parent.mkdir(parents=True, exist_ok=True)
+                        with args.output.open("w", newline="") as target:
+                            writer = csv.DictWriter(
+                                target,
+                                fieldnames=list(rows[0]),
+                            )
+                            writer.writeheader()
+                            writer.writerows(rows)
     print(f"Results: {args.output}")
 
 

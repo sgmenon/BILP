@@ -77,18 +77,14 @@ $$
 
 This prevents initial gate starvation without changing random weights.
 
-Calibration controls aggregate activity but does not guarantee that every
-connection participates. Each clip therefore begins with a 32-observation
-homeostatic window. A hidden connection that remains silent and has never
-received nonzero local correction gets one 10% threshold reduction. Once it
-activates and receives correction, it is permanently exempt.
-
-In a matched 3,000-observation run, this mechanism lowered 5,760 dormant
-thresholds. One-step F1 and MSE were unchanged; rollout MSE improved only from
-`0.024110` to `0.023578`. On the repeated training clip, control and
-homeostatic models both beat persistence by about 43%, with homeostasis
-marginally worse. Bootstrap works mechanically but has not yet improved
-generalization.
+Calibration controls aggregate edge activity but does not guarantee sparse,
+stable neuron firing. Hidden neurons track their firing rates over fixed
+windows using persistent exponential averages. Each neuron's setpoint is its
+healthy firing rate measured during stochastic initialization rather than a
+shared population target. Outside a deadband, excitatory thresholds rise and
+inhibitory thresholds fall above the setpoint; the directions reverse below
+it. A small recent-frame probe updates this slow controller only at the pruning
+cadence; fast inverse-replay correction remains per observation.
 
 ## Scene diversity and predictive depth
 

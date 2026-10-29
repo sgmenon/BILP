@@ -328,7 +328,12 @@ class DeepMovingDotPredictor:
         self.scene_active_edges = [
             torch.zeros(layer.edge_count, dtype=torch.bool) for layer in self.layers
         ]
-        self.scene_homeostasis_observations = 0
+        self.homeostatic_target_activity = [
+            torch.zeros(layer.target_count) for layer in self.layers[:-1]
+        ]
+        self.homeostatic_activity_ema = [
+            torch.zeros(layer.target_count) for layer in self.layers[:-1]
+        ]
         self.total_homeostatic_adjustments = 0
         self.total_pruned = 0
         self.device = torch.device("cpu")
@@ -448,6 +453,12 @@ class DeepMovingDotPredictor:
         ]
         self.scene_active_edges = [
             active.to(self.device) for active in self.scene_active_edges
+        ]
+        self.homeostatic_target_activity = [
+            activity.to(self.device) for activity in self.homeostatic_target_activity
+        ]
+        self.homeostatic_activity_ema = [
+            activity.to(self.device) for activity in self.homeostatic_activity_ema
         ]
         self.hidden_inhibitory = tuple(
             mask.to(self.device) for mask in self.hidden_inhibitory
@@ -602,6 +613,27 @@ class DeepMovingDotPredictor:
         self.previous_input_frame = saved_input_frame
         return record
 
+    def _calibrate_homeostatic_target(
+        self,
+        layer_index: int,
+        source_samples: Tensor,
+    ) -> None:
+        """Store each hidden neuron's healthy stochastic firing-rate setpoint."""
+        if layer_index >= self.output_layer_index:
+            return
+        layer = self.layers[layer_index]
+        active = torch.zeros(
+            layer.target_count,
+            dtype=layer.weight.dtype,
+            device=self.device,
+        )
+        for source in source_samples:
+            target, _, _ = self._forward_layer(layer_index, source)
+            active += (target > 0).to(layer.weight.dtype)
+        target_activity = active / source_samples.shape[0]
+        self.homeostatic_target_activity[layer_index].copy_(target_activity)
+        self.homeostatic_activity_ema[layer_index].copy_(target_activity)
+
     def calibrate_biases(
         self,
         frame_pairs: list[tuple[Tensor, Tensor]],
@@ -635,6 +667,10 @@ class DeepMovingDotPredictor:
             )
             layer.bias.copy_(layer.weight * source_threshold[layer.source_index])
             self.initial_bias[layer_index] = layer.bias.clone()
+            self._calibrate_homeostatic_target(
+                layer_index,
+                source_samples,
+            )
             median_thresholds.append(float(source_threshold.median().item()))
         return tuple(median_thresholds)
 
@@ -694,6 +730,10 @@ class DeepMovingDotPredictor:
             layer.bias.mul_(edge_scale)
             self.initial_weight[layer_index] = layer.weight.clone()
             self.initial_bias[layer_index] = layer.bias.clone()
+            self._calibrate_homeostatic_target(
+                layer_index,
+                source_samples,
+            )
             mean_active_fan_in.append(float(target_active_fan_in.mean().item()))
         self.initial_active_fan_in = tuple(mean_active_fan_in)
         return self.initial_active_fan_in
@@ -946,41 +986,69 @@ class DeepMovingDotPredictor:
         return error.square().mean()
 
     def begin_scene(self) -> None:
-        """Start a new scene-local homeostatic activity window."""
+        """Start a new scene-local activity record."""
         for active in self.scene_active_edges:
             active.zero_()
-        self.scene_homeostasis_observations = 0
 
-    def observe_scene_homeostasis(
+    def apply_homeostatic_probe(
         self,
-        record: DeepVideoRecord,
+        frame_pairs: list[tuple[Tensor, Tensor]],
         *,
-        warmup_observations: int,
-        bias_reduction: float,
+        adjustment_gain: float,
+        deadband: float,
+        ema_gain: float = 0.1,
     ) -> int:
-        """Give still-unclaimed hidden edges one threshold reduction per scene."""
-        if warmup_observations <= 0:
+        """Apply one slow homeostatic update from representative frame probes."""
+        if not frame_pairs:
             return 0
-        if not 0 < bias_reduction <= 1:
-            raise ValueError("bias_reduction must be in (0, 1]")
-        if self.scene_homeostasis_observations >= warmup_observations:
-            return 0
+        if adjustment_gain <= 0:
+            raise ValueError("adjustment_gain must be positive")
+        if not 0 <= deadband < 1:
+            raise ValueError("deadband must be in [0, 1)")
+        if not 0 < ema_gain <= 1:
+            raise ValueError("ema_gain must be in (0, 1]")
 
-        for layer_index in range(self.output_layer_index):
-            self.scene_active_edges[layer_index] |= record.edge_active[layer_index]
-        self.scene_homeostasis_observations += 1
-        if self.scene_homeostasis_observations < warmup_observations:
-            return 0
+        observed_activity = [
+            torch.zeros_like(activity) for activity in self.homeostatic_activity_ema
+        ]
+        for previous, current in frame_pairs:
+            record = self.record_from_pair(
+                previous.to(self.device),
+                current.to(self.device),
+            )
+            for layer_index, observed in enumerate(observed_activity):
+                observed += (record.layer_target[layer_index] > 0).to(observed.dtype)
 
         adjusted = 0
-        for layer_index in range(self.output_layer_index):
+        for layer_index, (activity_ema, observed) in enumerate(
+            zip(self.homeostatic_activity_ema, observed_activity)
+        ):
+            activity_ema.lerp_(observed / len(frame_pairs), ema_gain)
             layer = self.layers[layer_index]
-            dormant = (
-                ~self.corrected_edges[layer_index]
-                & ~self.scene_active_edges[layer_index]
+            target_activity = self.homeostatic_target_activity[layer_index]
+            error = activity_ema - target_activity
+            outside_deadband = error.abs() > deadband
+            positive_scale = (1.0 - target_activity).clamp_min(0.05)
+            negative_scale = target_activity.clamp_min(0.05)
+            normalized_error = torch.where(
+                error >= 0,
+                error / positive_scale,
+                error / negative_scale,
             )
-            layer.bias[dormant] *= 1.0 - bias_reduction
-            adjusted += int(dormant.sum().item())
+            normalized_error = torch.where(
+                outside_deadband,
+                normalized_error,
+                torch.zeros_like(normalized_error),
+            ).clamp(min=-1.0, max=1.0)
+            edge_adjustment = (
+                adjustment_gain
+                * layer.weight
+                * normalized_error[layer.target_index]
+                * self._edge_sign(layer_index)
+            )
+            layer.bias.add_(edge_adjustment)
+            layer.bias.clamp_(min=0.0)
+            adjusted += int(outside_deadband.sum().item())
         self.total_homeostatic_adjustments += adjusted
         return adjusted
 

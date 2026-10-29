@@ -616,16 +616,16 @@ with $b_{ij}=w_{ij}q_i$. This leaves random weights unchanged while ensuring
 that the observed sensor stream can open a small fraction of gates. Configure
 this with `--calibration-observations` and `--initial-edge-activity`.
 
-Calibration controls aggregate edge activity but does not guarantee that every
-connection participates. During training, each new video clip therefore starts
-a 32-observation homeostatic window. A hidden connection that remains silent
-through that window and has never received a nonzero local correction gets one
-10% threshold reduction. The opportunity is repeated in later scenes, but the
-connection is permanently exempt as soon as it activates and receives
-meaningful correction. This keeps evaluation forward passes immutable and
-avoids reopening already learned sparse features. Configure the mechanism with
-`--homeostasis-window` and `--homeostasis-bias-reduction`; setting the window
-to zero disables it.
+Calibration controls aggregate edge activity but does not guarantee sparse,
+stable neuron firing. During training, each hidden neuron therefore tracks its
+firing rate with a slow exponential average. Its target is the healthy rate
+measured during stochastic initialization, not a shared population percentage.
+Incoming excitatory and inhibitory thresholds change only outside a deadband
+around that setpoint. Homeostasis is evaluated only at the pruning cadence,
+using a small recent-frame probe rather than adding work to every correction.
+Configure it with `--homeostasis-window`, `--homeostasis-gain`,
+`--homeostasis-deadband`, and `--homeostasis-ema-gain`; setting the window to
+zero disables it.
 
 The predictive trunk now has three central empirical results:
 

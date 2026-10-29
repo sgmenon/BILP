@@ -67,7 +67,9 @@ def test_sweep_records_one_hidden_mask_per_trainable_transition() -> None:
         model,
         clip,
         homeostasis_window=2,
-        homeostasis_bias_reduction=0.1,
+        homeostasis_gain=0.001,
+        homeostasis_deadband=0.02,
+        homeostasis_ema_gain=0.1,
     )
 
     assert activity.shape == (3, 4)

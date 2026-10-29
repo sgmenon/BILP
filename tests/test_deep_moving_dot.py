@@ -322,7 +322,7 @@ def test_correction_updates_every_layer_without_autograd() -> None:
         assert not layer.weight.requires_grad
 
 
-def test_scene_homeostasis_retries_only_uncorrected_dormant_edges() -> None:
+def test_scene_homeostasis_moves_neurons_toward_target_activity() -> None:
     model = DeepMovingDotPredictor(
         grid_size=1,
         hidden_size=2,
@@ -333,45 +333,35 @@ def test_scene_homeostasis_retries_only_uncorrected_dormant_edges() -> None:
     )
     first = model.layers[0]
     first.weight.fill_(1.0)
-    first.bias.zero_()
-    model._update_layer(
-        0,
-        torch.ones(1),
-        torch.tensor([1.0, 0.0]),
-        torch.ones(first.edge_count, dtype=torch.bool),
-    )
-    first.bias.fill_(2.0)
+    first.bias.copy_(torch.tensor([0.0, 2.0]))
+    model.homeostatic_target_activity[0].fill_(0.5)
+    model.homeostatic_activity_ema[0].fill_(0.5)
     output_bias = model.layers[-1].bias.clone()
+    pairs = [
+        (torch.ones(1, 1), torch.ones(1, 1)),
+        (torch.ones(1, 1), torch.ones(1, 1)),
+    ]
 
-    model.begin_scene()
-    for _ in range(2):
-        record = model.forward(torch.ones(1, 1))
-        model.observe_scene_homeostasis(
-            record,
-            warmup_observations=2,
-            bias_reduction=0.5,
-        )
-
-    assert torch.equal(first.bias, torch.tensor([2.0, 1.0]))
-    assert torch.equal(model.layers[-1].bias, output_bias)
-
-    record = model.forward(torch.ones(1, 1))
-    model.observe_scene_homeostasis(
-        record,
-        warmup_observations=2,
-        bias_reduction=0.5,
+    model.apply_homeostatic_probe(
+        pairs,
+        adjustment_gain=0.1,
+        deadband=0.0,
+        ema_gain=0.5,
     )
-    assert torch.equal(first.bias, torch.tensor([2.0, 1.0]))
 
-    model.begin_scene()
-    for _ in range(2):
-        record = model.forward(torch.ones(1, 1))
-        model.observe_scene_homeostasis(
-            record,
-            warmup_observations=2,
-            bias_reduction=0.5,
-        )
-    assert torch.equal(first.bias, torch.tensor([2.0, 0.5]))
+    assert torch.all(first.bias > torch.tensor([0.0, 1.9]))
+    assert torch.all(first.bias < torch.tensor([0.1, 2.0]))
+    assert torch.equal(model.layers[-1].bias, output_bias)
+    first_bias = first.bias.clone()
+
+    model.apply_homeostatic_probe(
+        pairs,
+        adjustment_gain=0.1,
+        deadband=0.0,
+        ema_gain=0.5,
+    )
+    assert first.bias[0] > first_bias[0]
+    assert first.bias[1] < first_bias[1]
 
 
 def test_one_hidden_layer_does_not_use_inverse_replay() -> None:
