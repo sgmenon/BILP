@@ -108,7 +108,6 @@ def main() -> None:
                         local_connectivity_fraction=args.local_connectivity,
                         local_connectivity_sigma=args.local_connectivity_sigma,
                         local_connectivity_scope=args.local_connectivity_scope,
-                        bottleneck_fraction=None,
                         pixel_residual_input=(args.input_representation == "residual"),
                         current_frame_input=(args.input_representation == "current"),
                     )

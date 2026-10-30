@@ -50,7 +50,6 @@ def build_model(
         local_connectivity_fraction=0.02,
         local_connectivity_sigma=0.05,
         local_connectivity_scope="all",
-        bottleneck_fraction=None,
         minimum_weight=1e-3,
         pixel_residual_input=True,
     )
@@ -203,7 +202,6 @@ def compress_last_sweep(
     if (
         model.hidden_layer_count != 1
         or not model.direct_first_hidden
-        or model.bottleneck_layer_indices
         or len(model.layers) != 2
     ):
         raise ValueError("The compression probe supports one direct hidden layer only")

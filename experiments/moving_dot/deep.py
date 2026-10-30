@@ -34,13 +34,27 @@ from experiments.moving_dot.shallow import (
 )
 
 
+def apply_soft_weight_update_(
+    weight: Tensor,
+    update: Tensor,
+    *,
+    minimum_weight: float,
+) -> None:
+    """Apply an additive local update without making depression irreversible."""
+    denominator = weight.clamp_min(max(minimum_weight, torch.finfo(weight.dtype).eps))
+    depressed = weight * torch.exp((update / denominator).clamp(min=-20.0, max=0.0))
+    updated = torch.where(update < 0, depressed, weight + update).clamp_min(
+        minimum_weight
+    )
+    weight.copy_(updated)
+
+
 @dataclass(frozen=True)
 class DeepVideoRecord:
     current_input: Tensor
     previous_first_raw: Tensor
     raw_hidden: tuple[Tensor, ...]
     hidden: tuple[Tensor, ...]
-    bottleneck: tuple[Tensor, ...]
     layer_source: tuple[Tensor, ...]
     layer_target: tuple[Tensor, ...]
     output: Tensor
@@ -98,9 +112,9 @@ class DeepMovingDotPredictor:
         local_connectivity_fraction: float | None = None,
         local_connectivity_sigma: float | None = None,
         local_connectivity_scope: str = "hidden",
-        bottleneck_fraction: float | None = None,
         minimum_weight: float = 1e-4,
         update_hidden: bool = True,
+        replay_strategy: str = "plasticity",
         pixel_residual_input: bool = False,
         current_frame_input: bool = False,
     ) -> None:
@@ -127,11 +141,8 @@ class DeepMovingDotPredictor:
             raise ValueError("Local connectivity sigma must be positive")
         if local_connectivity_scope not in {"all", "hidden"}:
             raise ValueError("Local connectivity scope must be 'all' or 'hidden'")
-        if bottleneck_fraction is not None:
-            if not 0 <= bottleneck_fraction <= 1:
-                raise ValueError("Bottleneck fraction must be in [0, 1]")
-            if bottleneck_fraction > 0 and local_connectivity_fraction is None:
-                local_connectivity_fraction = 0.1
+        if replay_strategy not in {"inverse", "plasticity"}:
+            raise ValueError("Unknown replay strategy")
         generator = torch.Generator().manual_seed(seed)
         self.grid_size = grid_size
         self.channels = channels
@@ -165,14 +176,9 @@ class DeepMovingDotPredictor:
             else local_connectivity_sigma
         )
         self.local_connectivity_scope = local_connectivity_scope
-        self.bottleneck_fraction = bottleneck_fraction
-        self.bottleneck_size = (
-            max(1, ceil(bottleneck_fraction * hidden_size))
-            if bottleneck_fraction is not None and bottleneck_fraction > 0
-            else None
-        )
         self.minimum_weight = minimum_weight
         self.update_hidden = update_hidden
+        self.replay_strategy = replay_strategy
         self.initial_active_fan_in: tuple[float, ...] = ()
 
         hidden_arguments = {
@@ -190,35 +196,19 @@ class DeepMovingDotPredictor:
             )
         ]
         self.hidden_layer_indices = [0]
-        self.bottleneck_layer_indices: list[int] = []
-        source_count = hidden_size
-        for stage in range(hidden_layer_count):
-            if self.bottleneck_size is not None:
-                self.layers.append(
-                    SparseConnectionLayer(
-                        hidden_size,
-                        self.bottleneck_size,
-                        generator=generator,
-                        **hidden_arguments,
-                    )
-                )
-                self.bottleneck_layer_indices.append(len(self.layers) - 1)
-                source_count = self.bottleneck_size
-            if stage == hidden_layer_count - 1:
-                break
+        for _ in range(1, hidden_layer_count):
             self.layers.append(
                 SparseConnectionLayer(
-                    source_count,
+                    hidden_size,
                     hidden_size,
                     generator=generator,
                     **hidden_arguments,
                 )
             )
             self.hidden_layer_indices.append(len(self.layers) - 1)
-            source_count = hidden_size
         self.layers.append(
             SparseConnectionLayer(
-                source_count,
+                hidden_size,
                 self.output_size,
                 generator=generator,
                 weight_low=0.08,
@@ -227,6 +217,43 @@ class DeepMovingDotPredictor:
                 bias_high=0.014,
             )
         )
+
+        type_generator = torch.Generator().manual_seed(seed + 1_000_003)
+        hidden_target_sizes = [
+            self.first_raw_size,
+            *([hidden_size] * (hidden_layer_count - 1)),
+        ]
+        inhibitory_masks: list[Tensor] = []
+        for neuron_count in hidden_target_sizes:
+            inhibitory_count = round(inhibitory_fraction * neuron_count)
+            mask = torch.zeros(neuron_count, dtype=torch.bool)
+            if inhibitory_count:
+                selected = torch.randperm(
+                    neuron_count,
+                    generator=type_generator,
+                )[:inhibitory_count]
+                mask[selected] = True
+            inhibitory_masks.append(mask)
+        self.hidden_inhibitory = tuple(inhibitory_masks)
+        first_hidden_sign = torch.where(
+            self.hidden_inhibitory[0],
+            -torch.ones(self.first_raw_size),
+            torch.ones(self.first_raw_size),
+        )
+        if not self.direct_first_hidden:
+            first_hidden_sign = first_hidden_sign.repeat_interleave(2)
+        self.hidden_output_sign = (
+            first_hidden_sign,
+            *(
+                torch.where(
+                    mask,
+                    -torch.ones(mask.numel()),
+                    torch.ones(mask.numel()),
+                )
+                for mask in self.hidden_inhibitory[1:]
+            ),
+        )
+
         if local_connectivity_fraction is not None:
             topology_generator = torch.Generator().manual_seed(seed + 2_000_003)
             for layer_index, layer in enumerate(self.layers):
@@ -250,63 +277,6 @@ class DeepMovingDotPredictor:
         ]
         self.initial_weight = [layer.weight.clone() for layer in self.layers]
         self.initial_bias = [layer.bias.clone() for layer in self.layers]
-
-        type_generator = torch.Generator().manual_seed(seed + 1_000_003)
-        hidden_target_sizes = (
-            [
-                self.first_raw_size,
-                *([self.bottleneck_size, hidden_size] * (hidden_layer_count - 1)),
-                *([self.bottleneck_size] if self.bottleneck_size is not None else []),
-            ]
-            if self.bottleneck_size is not None
-            else [
-                self.first_raw_size,
-                *([hidden_size] * (hidden_layer_count - 1)),
-            ]
-        )
-        inhibitory_masks: list[Tensor] = []
-        for neuron_count in hidden_target_sizes:
-            inhibitory_count = round(inhibitory_fraction * neuron_count)
-            mask = torch.zeros(neuron_count, dtype=torch.bool)
-            if inhibitory_count:
-                selected = torch.randperm(
-                    neuron_count,
-                    generator=type_generator,
-                )[:inhibitory_count]
-                mask[selected] = True
-            inhibitory_masks.append(mask)
-        self.hidden_inhibitory = tuple(inhibitory_masks)
-        first_hidden_sign = torch.where(
-            self.hidden_inhibitory[0],
-            -torch.ones(self.first_raw_size),
-            torch.ones(self.first_raw_size),
-        )
-        if not self.direct_first_hidden:
-            first_hidden_sign = first_hidden_sign.repeat_interleave(2)
-        if self.bottleneck_layer_indices:
-            self.hidden_output_sign = tuple(
-                [first_hidden_sign]
-                + [
-                    torch.where(
-                        mask,
-                        -torch.ones(mask.numel()),
-                        torch.ones(mask.numel()),
-                    )
-                    for mask in self.hidden_inhibitory[1:]
-                ]
-            )
-        else:
-            self.hidden_output_sign = (
-                first_hidden_sign,
-                *(
-                    torch.where(
-                        mask,
-                        -torch.ones(mask.numel()),
-                        torch.ones(mask.numel()),
-                    )
-                    for mask in self.hidden_inhibitory[1:]
-                ),
-            )
 
         controller_arguments = {
             "proportional_gain": bias_proportional_gain,
@@ -528,7 +498,6 @@ class DeepMovingDotPredictor:
         source = model_input
         raw_hidden: list[Tensor] = []
         hidden: list[Tensor] = []
-        bottleneck: list[Tensor] = []
         layer_source: list[Tensor] = []
         layer_target: list[Tensor] = []
         edge_active: list[Tensor] = []
@@ -561,20 +530,7 @@ class DeepMovingDotPredictor:
                 if stage == 0:
                     self.previous_first_raw = raw.clone()
             hidden.append(state)
-            if self.bottleneck_layer_indices:
-                bottleneck_index = self.bottleneck_layer_indices[stage]
-                layer_source.append(state)
-                narrowed, active, contribution = self._forward_layer(
-                    bottleneck_index,
-                    state,
-                )
-                layer_target.append(narrowed)
-                bottleneck.append(narrowed)
-                edge_active.append(active)
-                edge_contribution.append(contribution)
-                source = narrowed
-            else:
-                source = state
+            source = state
 
         layer_source.append(source)
         output, output_active, output_contribution = self._forward_layer(
@@ -591,7 +547,6 @@ class DeepMovingDotPredictor:
             previous_first_raw=previous_first_raw,
             raw_hidden=tuple(raw_hidden),
             hidden=tuple(hidden),
-            bottleneck=tuple(bottleneck),
             layer_source=tuple(layer_source),
             layer_target=tuple(layer_target),
             output=output,
@@ -738,6 +693,70 @@ class DeepMovingDotPredictor:
         self.initial_active_fan_in = tuple(mean_active_fan_in)
         return self.initial_active_fan_in
 
+    def normalize_initial_inhibitory_balance(
+        self,
+        frame_pairs: list[tuple[Tensor, Tensor]],
+    ) -> tuple[float, ...]:
+        """Balance sampled excitatory and inhibitory input at each signed layer."""
+        if not frame_pairs:
+            raise ValueError("Inhibitory normalization requires frame pairs")
+        median_scales: list[float] = []
+        for layer_index, layer in enumerate(self.layers[:-1]):
+            edge_sign = self._edge_sign(layer_index)
+            if torch.all(edge_sign > 0):
+                median_scales.append(1.0)
+                continue
+            source_samples = torch.stack(
+                [
+                    self._recorded_source(
+                        self.record_from_pair(
+                            previous.to(self.device),
+                            current.to(self.device),
+                        ),
+                        layer_index,
+                    )
+                    for previous, current in frame_pairs
+                ]
+            )
+            contribution = torch.stack(
+                [layer.edge_contribution(source) for source in source_samples]
+            )
+            target_index = layer.target_index.expand(contribution.shape[0], -1)
+            excitatory = contribution.new_zeros(
+                contribution.shape[0],
+                layer.target_count,
+            )
+            excitatory.scatter_add_(
+                1,
+                target_index,
+                contribution * (edge_sign > 0),
+            )
+            excitatory_mean = excitatory.mean(dim=0)
+            inhibitory = contribution.new_zeros(
+                contribution.shape[0],
+                layer.target_count,
+            )
+            inhibitory.scatter_add_(
+                1,
+                target_index,
+                contribution * (edge_sign < 0),
+            )
+            inhibitory_mean = inhibitory.mean(dim=0)
+            target_scale = torch.where(
+                inhibitory_mean > 1e-12,
+                excitatory_mean / inhibitory_mean.clamp_min(1e-12),
+                torch.ones_like(inhibitory_mean),
+            )
+            inhibitory_edge = edge_sign < 0
+            edge_scale = target_scale[layer.target_index[inhibitory_edge]]
+            layer.weight[inhibitory_edge] *= edge_scale
+            layer.bias[inhibitory_edge] *= edge_scale
+            self.initial_weight[layer_index] = layer.weight.clone()
+            self.initial_bias[layer_index] = layer.bias.clone()
+            self._calibrate_homeostatic_target(layer_index, source_samples)
+            median_scales.append(float(target_scale.median().item()))
+        return tuple(median_scales)
+
     def backward(
         self,
         layer_index: int,
@@ -748,7 +767,6 @@ class DeepMovingDotPredictor:
         """Approximate the source state that would produce desired_target."""
         layer = self.layers[layer_index]
         low_gain = layer.weight <= self.minimum_weight
-        layer.weight[low_gain] = 0.0
         invertible = (recorded_contribution > 0) & (~low_gain)
         invertible_contribution = recorded_contribution * invertible
         target_contribution = torch.zeros(
@@ -812,6 +830,31 @@ class DeepMovingDotPredictor:
             )
         return desired_source
 
+    def _source_request_from_plasticity(
+        self,
+        layer_index: int,
+        recorded_source: Tensor,
+        requested_weight_update: Tensor,
+    ) -> Tensor:
+        """Recover signed output correction from local plasticity requests."""
+        layer = self.layers[layer_index]
+        source_activation = recorded_source[layer.source_index]
+        eligible = (requested_weight_update != 0) & (source_activation > 0)
+        edge_request = requested_weight_update.new_zeros(requested_weight_update.shape)
+        edge_request[eligible] = requested_weight_update[eligible] / (
+            self.weight_learning_rate * source_activation[eligible]
+        )
+        correction_sum = recorded_source.new_zeros(layer.source_count)
+        correction_count = recorded_source.new_zeros(layer.source_count)
+        correction_sum.scatter_add_(0, layer.source_index, edge_request)
+        correction_count.scatter_add_(
+            0,
+            layer.source_index,
+            eligible.to(recorded_source.dtype),
+        )
+        source_correction = correction_sum / correction_count.clamp_min(1.0)
+        return (recorded_source + source_correction).clamp_min(0.0)
+
     def _recorded_source(
         self,
         record: DeepVideoRecord,
@@ -846,7 +889,7 @@ class DeepMovingDotPredictor:
         source: Tensor,
         target_correction: Tensor,
         recorded_active: Tensor,
-    ) -> None:
+    ) -> Tensor:
         layer = self.layers[layer_index]
         if layer_index != self.output_layer_index:
             self.corrected_edges[layer_index] |= recorded_active & (
@@ -864,13 +907,19 @@ class DeepMovingDotPredictor:
         layer.bias.clamp_(min=0.0)
 
         final_active = (layer.edge_contribution(source) > 0) & recorded_active
-        layer.weight.add_(
+        weight_update = (
             self.weight_learning_rate
             * edge_sign
             * target_correction[layer.target_index]
             * source[layer.source_index]
             * final_active
         )
+        apply_soft_weight_update_(
+            layer.weight,
+            weight_update,
+            minimum_weight=self.minimum_weight,
+        )
+        return weight_update
 
     def correct(
         self,
@@ -916,32 +965,7 @@ class DeepMovingDotPredictor:
         desired_target = last_source + hidden_correction
 
         for stage in reversed(range(self.hidden_layer_count)):
-            if self.bottleneck_layer_indices:
-                bottleneck_index = self.bottleneck_layer_indices[stage]
-                bottleneck_correction = desired_target - self._recorded_target(
-                    record, bottleneck_index
-                )
-                if self.update_hidden:
-                    self._update_layer(
-                        bottleneck_index,
-                        self._recorded_source(record, bottleneck_index),
-                        bottleneck_correction,
-                        record.edge_active[bottleneck_index],
-                    )
-                updated_contribution = (
-                    self.layers[bottleneck_index].edge_contribution(
-                        self._recorded_source(record, bottleneck_index)
-                    )
-                    * record.edge_active[bottleneck_index]
-                )
-                desired_hidden = self.backward(
-                    bottleneck_index,
-                    desired_target,
-                    updated_contribution,
-                    self._recorded_source(record, bottleneck_index),
-                )
-            else:
-                desired_hidden = desired_target
+            desired_hidden = desired_target
             layer_index = self.hidden_layer_indices[stage]
             recorded_target = self._recorded_target(
                 record,
@@ -956,8 +980,9 @@ class DeepMovingDotPredictor:
                 desired_for_update = desired_hidden
             target_correction = desired_for_update - recorded_target
 
+            requested_weight_update: Tensor | None = None
             if self.update_hidden:
-                self._update_layer(
+                requested_weight_update = self._update_layer(
                     layer_index,
                     self._recorded_source(record, layer_index),
                     target_correction,
@@ -965,20 +990,24 @@ class DeepMovingDotPredictor:
                 )
 
             if stage > 0:
-                replay_contribution = record.edge_contribution[layer_index]
-                if self.bottleneck_layer_indices:
-                    replay_contribution = (
-                        self.layers[layer_index].edge_contribution(
-                            self._recorded_source(record, layer_index)
-                        )
-                        * record.edge_active[layer_index]
+                recorded_source = self._recorded_source(record, layer_index)
+                if (
+                    getattr(self, "replay_strategy", "inverse") == "plasticity"
+                    and requested_weight_update is not None
+                ):
+                    desired_target = self._source_request_from_plasticity(
+                        layer_index,
+                        recorded_source,
+                        requested_weight_update,
                     )
-                desired_target = self.backward(
-                    layer_index,
-                    desired_hidden,
-                    replay_contribution,
-                    self._recorded_source(record, layer_index),
-                )
+                else:
+                    replay_contribution = record.edge_contribution[layer_index]
+                    desired_target = self.backward(
+                        layer_index,
+                        desired_hidden,
+                        replay_contribution,
+                        recorded_source,
+                    )
 
         for index, active in enumerate(record.edge_active):
             self.activity_counts[index] += active.to(torch.int64)
@@ -989,6 +1018,13 @@ class DeepMovingDotPredictor:
         """Start a new scene-local activity record."""
         for active in self.scene_active_edges:
             active.zero_()
+
+    def set_homeostatic_target_activity(self, target_activity: float) -> None:
+        """Set a shared hidden-neuron firing setpoint for slow homeostasis."""
+        if not 0 < target_activity < 1:
+            raise ValueError("target_activity must be between zero and one")
+        for target in self.homeostatic_target_activity:
+            target.fill_(target_activity)
 
     def apply_homeostatic_probe(
         self,
@@ -1040,14 +1076,12 @@ class DeepMovingDotPredictor:
                 normalized_error,
                 torch.zeros_like(normalized_error),
             ).clamp(min=-1.0, max=1.0)
-            edge_adjustment = (
-                adjustment_gain
-                * layer.weight
+            log_weight_scale = (
+                -adjustment_gain
                 * normalized_error[layer.target_index]
                 * self._edge_sign(layer_index)
             )
-            layer.bias.add_(edge_adjustment)
-            layer.bias.clamp_(min=0.0)
+            layer.weight.mul_(torch.exp(log_weight_scale))
             adjusted += int(outside_deadband.sum().item())
         self.total_homeostatic_adjustments += adjusted
         return adjusted
@@ -1058,10 +1092,6 @@ class DeepMovingDotPredictor:
         desired_hidden: tuple[Tensor, ...],
     ) -> None:
         """Apply side-readout requests through the predictive hidden stack."""
-        if self.bottleneck_layer_indices:
-            raise ValueError(
-                "Side-readout correction requires no predictive bottlenecks"
-            )
         if len(desired_hidden) != self.hidden_layer_count:
             raise ValueError("Need one desired state for every predictive hidden layer")
         propagated: Tensor | None = None
@@ -1087,20 +1117,32 @@ class DeepMovingDotPredictor:
             target_correction = desired_for_update - self._recorded_target(
                 record, layer_index
             )
+            requested_weight_update: Tensor | None = None
             if self.update_hidden:
-                self._update_layer(
+                requested_weight_update = self._update_layer(
                     layer_index,
                     self._recorded_source(record, layer_index),
                     target_correction,
                     record.edge_active[layer_index],
                 )
             if stage > 0:
-                propagated = self.backward(
-                    layer_index,
-                    combined_desired,
-                    record.edge_contribution[layer_index],
-                    self._recorded_source(record, layer_index),
-                )
+                recorded_source = self._recorded_source(record, layer_index)
+                if (
+                    getattr(self, "replay_strategy", "inverse") == "plasticity"
+                    and requested_weight_update is not None
+                ):
+                    propagated = self._source_request_from_plasticity(
+                        layer_index,
+                        recorded_source,
+                        requested_weight_update,
+                    )
+                else:
+                    propagated = self.backward(
+                        layer_index,
+                        combined_desired,
+                        record.edge_contribution[layer_index],
+                        recorded_source,
+                    )
 
     def prune_inactive(
         self,
@@ -1210,8 +1252,6 @@ class DeepMovingDotPredictor:
         self,
     ) -> tuple[NeuronClassConnectivity, ...]:
         """Summarize post-pruning fan-in and fan-out by hidden neuron type."""
-        if self.bottleneck_layer_indices:
-            return ()
         summaries: list[NeuronClassConnectivity] = []
         for layer_index, inhibitory in enumerate(self.hidden_inhibitory):
             neuron_count = inhibitory.numel()
@@ -1368,7 +1408,7 @@ def run_online_experiment(
     local_connectivity_fraction: float = 0.1,
     local_connectivity_sigma: float | None = None,
     local_connectivity_scope: str = "all",
-    bottleneck_fraction: float = 0.1,
+    replay_strategy: str = "plasticity",
     update_hidden: bool = True,
     pruning_interval: int | None = None,
     minimum_activity_rate: float = 0.001,
@@ -1390,7 +1430,7 @@ def run_online_experiment(
         local_connectivity_fraction=local_connectivity_fraction,
         local_connectivity_sigma=local_connectivity_sigma,
         local_connectivity_scope=local_connectivity_scope,
-        bottleneck_fraction=bottleneck_fraction,
+        replay_strategy=replay_strategy,
         minimum_weight=minimum_weight,
         update_hidden=update_hidden,
     )
@@ -1479,11 +1519,15 @@ def main() -> None:
         choices=["all", "hidden"],
         default="hidden",
     )
-    parser.add_argument("--bottleneck-fraction", type=float, default=None)
     parser.add_argument("--pruning-interval", type=int, default=1000)
     parser.add_argument("--no-pruning", action="store_true")
     parser.add_argument("--minimum-activity-rate", type=float, default=0.001)
     parser.add_argument("--minimum-weight", type=float, default=1e-3)
+    parser.add_argument(
+        "--replay-strategy",
+        choices=["inverse", "plasticity"],
+        default="plasticity",
+    )
     parser.add_argument("--freeze-hidden", action="store_true")
     parser.add_argument(
         "--no-normalize-hidden-active-fan-in",
@@ -1501,7 +1545,7 @@ def main() -> None:
         local_connectivity_fraction=args.local_connectivity,
         local_connectivity_sigma=args.local_connectivity_sigma,
         local_connectivity_scope=args.local_connectivity_scope,
-        bottleneck_fraction=args.bottleneck_fraction,
+        replay_strategy=args.replay_strategy,
         update_hidden=not args.freeze_hidden,
         pruning_interval=(None if args.no_pruning else args.pruning_interval),
         minimum_activity_rate=args.minimum_activity_rate,
@@ -1527,22 +1571,12 @@ def main() -> None:
         )
     )
     print(f"Hidden updates:        {model.update_hidden}")
+    print(f"Replay strategy:       {model.replay_strategy}")
     if model.initial_active_fan_in:
         print(
             "Initial active fan-in: "
             + ", ".join(f"{value:.2f}" for value in model.initial_active_fan_in)
         )
-    print(
-        "Learned bottlenecks:  "
-        + (
-            " off"
-            if not model.bottleneck_layer_indices
-            else (
-                f" {model.bottleneck_fraction:.1%}, "
-                f"features={model.bottleneck_size}, learned sparse"
-            )
-        )
-    )
     print(f"Autograd used:         no")
     print(f"Final MSE:             {mse:.6f}")
     print(f"Persistence MSE:       {persistence_mse:.6f}")

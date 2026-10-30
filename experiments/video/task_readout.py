@@ -12,11 +12,13 @@ from experiments.common.sparse_connections import SparseConnectionLayer
 from experiments.moving_dot.deep import (
     DeepMovingDotPredictor,
     DeepVideoRecord,
+    apply_soft_weight_update_,
 )
 
 
 @dataclass(frozen=True)
 class TaskReadoutRecord:
+    pooled_hidden: tuple[Tensor, ...]
     tap_output: tuple[Tensor, ...]
     tap_active: tuple[Tensor, ...]
     tap_contribution: tuple[Tensor, ...]
@@ -26,8 +28,14 @@ class TaskReadoutRecord:
     output_contribution: Tensor
 
 
+@dataclass(frozen=True)
+class TaskCorrectionDiagnostics:
+    mean_absolute_correction: tuple[float, ...]
+    corrected_neuron_fraction: tuple[float, ...]
+
+
 class LayerTapReadout:
-    """Fully connected per-layer taps feeding one binary task head."""
+    """Fully connected per-layer taps feeding a task embedding."""
 
     def __init__(
         self,
@@ -35,23 +43,41 @@ class LayerTapReadout:
         hidden_size: int,
         *,
         tap_size: int = 10,
+        output_size: int = 2,
+        microcolumn_size: int = 16,
         seed: int = 101,
         weight_learning_rate: float = 5e-2,
         bias_proportional_gain: float = 1.5e-3,
         bias_integral_gain: float = 1.5e-4,
         bias_integral_decay: float = 0.99,
         bias_integral_limit: float = 20.0,
+        minimum_weight: float = 1e-4,
     ) -> None:
-        if hidden_layer_count < 1 or hidden_size < 1 or tap_size < 1:
-            raise ValueError("layer count, hidden size, and tap size must be positive")
+        if (
+            min(
+                hidden_layer_count,
+                hidden_size,
+                tap_size,
+                output_size,
+                microcolumn_size,
+            )
+            < 1
+        ):
+            raise ValueError("layer, hidden, tap, and output sizes must be positive")
+        if minimum_weight < 0:
+            raise ValueError("minimum_weight must be nonnegative")
         generator = torch.Generator().manual_seed(seed)
         self.hidden_layer_count = hidden_layer_count
         self.hidden_size = hidden_size
         self.tap_size = tap_size
+        self.output_size = output_size
+        self.microcolumn_size = microcolumn_size
+        self.pooled_size = (hidden_size + microcolumn_size - 1) // microcolumn_size
         self.weight_learning_rate = weight_learning_rate
+        self.minimum_weight = minimum_weight
         self.tap_layers = [
             SparseConnectionLayer(
-                hidden_size,
+                self.pooled_size,
                 tap_size,
                 generator=generator,
                 weight_low=0.08,
@@ -63,7 +89,7 @@ class LayerTapReadout:
         ]
         self.output_layer = SparseConnectionLayer(
             hidden_layer_count * tap_size,
-            2,
+            output_size,
             generator=generator,
             weight_low=0.08,
             weight_high=0.20,
@@ -86,6 +112,10 @@ class LayerTapReadout:
         ]
         self.activity_observations = 0
         self.total_pruned = 0
+        self.hidden_correction_sum = [
+            torch.zeros(hidden_size) for _ in range(hidden_layer_count)
+        ]
+        self.hidden_correction_events = 0
         self.device = torch.device("cpu")
 
     def to(self, device: torch.device | str) -> LayerTapReadout:
@@ -97,15 +127,19 @@ class LayerTapReadout:
         self.activity_counts = [
             counts.to(self.device) for counts in self.activity_counts
         ]
+        self.hidden_correction_sum = [
+            correction.to(self.device) for correction in self.hidden_correction_sum
+        ]
         return self
 
     def forward(self, hidden: tuple[Tensor, ...]) -> TaskReadoutRecord:
         if len(hidden) != self.hidden_layer_count:
             raise ValueError("Need one hidden state per task tap")
+        pooled_hidden = tuple(self._pool(source) for source in hidden)
         tap_output: list[Tensor] = []
         tap_active: list[Tensor] = []
         tap_contribution: list[Tensor] = []
-        for layer, source in zip(self.tap_layers, hidden):
+        for layer, source in zip(self.tap_layers, pooled_hidden):
             output, active = layer.forward(source)
             tap_output.append(output)
             tap_active.append(active)
@@ -113,6 +147,7 @@ class LayerTapReadout:
         combined = torch.cat(tap_output)
         output, output_active = self.output_layer.forward(combined)
         return TaskReadoutRecord(
+            pooled_hidden=pooled_hidden,
             tap_output=tuple(tap_output),
             tap_active=tuple(tap_active),
             tap_contribution=tuple(tap_contribution),
@@ -121,6 +156,95 @@ class LayerTapReadout:
             output_active=output_active,
             output_contribution=self.output_layer.edge_contribution(combined),
         )
+
+    def _pool(self, source: Tensor) -> Tensor:
+        """Take one fixed maximum from each contiguous microcolumn."""
+        column_size = getattr(self, "microcolumn_size", 1)
+        return torch.stack(
+            [
+                source[start : start + column_size].max()
+                for start in range(0, self.hidden_size, column_size)
+            ]
+        )
+
+    def _broadcast_pool_correction(
+        self,
+        source: Tensor,
+        pool_correction: Tensor,
+    ) -> Tensor:
+        """Broadcast correction independently by activity relative to the winner."""
+        desired = source.clone()
+        column_size = getattr(self, "microcolumn_size", 1)
+        for pool_index, start in enumerate(range(0, self.hidden_size, column_size)):
+            stop = min(start + column_size, self.hidden_size)
+            activity = source[start:stop].clamp_min(0.0)
+            maximum = activity.max()
+            if maximum > 0:
+                desired[start:stop] += pool_correction[pool_index] * activity / maximum
+        return desired.clamp_min(0.0)
+
+    def normalize_initial_active_fan_in(
+        self,
+        hidden_samples: list[tuple[Tensor, ...]],
+        *,
+        target_activity: float = 0.10,
+    ) -> tuple[float, ...]:
+        """Calibrate and scale taps using representative hidden states."""
+        if not hidden_samples:
+            raise ValueError("Readout normalization requires hidden samples")
+        if not 0 < target_activity < 1:
+            raise ValueError("target_activity must be between zero and one")
+        quantile = 1.0 - target_activity
+        device_samples = [
+            tuple(value.to(self.device) for value in sample)
+            for sample in hidden_samples
+        ]
+        mean_active_fan_in: list[float] = []
+        for layer_index, layer in enumerate(self.tap_layers):
+            sources = torch.stack(
+                [self._pool(sample[layer_index]) for sample in device_samples]
+            )
+            source_threshold = torch.quantile(sources, quantile, dim=0)
+            layer.bias.copy_(layer.weight * source_threshold[layer.source_index])
+            mean_active_fan_in.append(self._scale_active_fan_in(layer, sources))
+        combined = torch.stack(
+            [self.forward(sample).combined for sample in device_samples]
+        )
+        source_threshold = torch.quantile(combined, quantile, dim=0)
+        self.output_layer.bias.copy_(
+            self.output_layer.weight * source_threshold[self.output_layer.source_index]
+        )
+        mean_active_fan_in.append(
+            self._scale_active_fan_in(self.output_layer, combined)
+        )
+        return tuple(mean_active_fan_in)
+
+    @staticmethod
+    def _scale_active_fan_in(
+        layer: SparseConnectionLayer,
+        sources: Tensor,
+    ) -> float:
+        active_probability = (
+            (sources[:, layer.source_index] * layer.weight > layer.bias)
+            .to(layer.weight.dtype)
+            .mean(dim=0)
+        )
+        target_active_fan_in = torch.zeros(
+            layer.target_count,
+            dtype=layer.weight.dtype,
+            device=layer.weight.device,
+        )
+        target_active_fan_in.scatter_add_(
+            0,
+            layer.target_index,
+            active_probability,
+        )
+        edge_scale = target_active_fan_in.clamp_min(1.0).reciprocal()[
+            layer.target_index
+        ]
+        layer.weight.mul_(edge_scale)
+        layer.bias.mul_(edge_scale)
+        return float(target_active_fan_in.mean().item())
 
     def _update_layer(
         self,
@@ -134,13 +258,17 @@ class LayerTapReadout:
         layer.bias.sub_(self.controllers[layer_index].update(edge_correction))
         layer.bias.clamp_(min=0.0)
         final_active = (layer.edge_contribution(source) > 0) & recorded_active
-        layer.weight.add_(
+        weight_update = (
             self.weight_learning_rate
             * target_correction[layer.target_index]
             * source[layer.source_index]
             * final_active
         )
-        layer.weight.clamp_(min=0.0)
+        apply_soft_weight_update_(
+            layer.weight,
+            weight_update,
+            minimum_weight=self.minimum_weight,
+        )
 
     @staticmethod
     def _desired_source(
@@ -167,19 +295,36 @@ class LayerTapReadout:
         source_correction *= source > 0
         return (source + source_correction).clamp_min(0.0)
 
-    def correct(
+    def correct_target(
         self,
         record: TaskReadoutRecord,
         hidden: tuple[Tensor, ...],
         *,
-        contact: bool,
+        desired_output: Tensor,
+        output_valid: Tensor | None = None,
+        output_weight: Tensor | None = None,
         correction_gain: float = 1.0,
     ) -> tuple[Tensor, ...]:
-        """Correct the binary head and return desired trunk hidden states."""
+        """Correct an embedding target and return desired trunk hidden states."""
         if correction_gain < 0:
             raise ValueError("correction_gain must be nonnegative")
-        desired_output = record.output.new_tensor([1.0, 0.0] if contact else [0.0, 1.0])
+        desired_output = desired_output.to(
+            device=record.output.device,
+            dtype=record.output.dtype,
+        )
+        if desired_output.shape != record.output.shape:
+            raise ValueError("Desired output shape does not match task output")
         output_correction = correction_gain * (desired_output - record.output)
+        if output_valid is not None:
+            output_correction *= output_valid.to(
+                device=record.output.device,
+                dtype=record.output.dtype,
+            )
+        if output_weight is not None:
+            output_correction *= output_weight.to(
+                device=record.output.device,
+                dtype=record.output.dtype,
+            )
         output_index = self.hidden_layer_count
         self._update_layer(
             output_index,
@@ -196,7 +341,9 @@ class LayerTapReadout:
         )
 
         desired_hidden: list[Tensor] = []
-        for index, (layer, source) in enumerate(zip(self.tap_layers, hidden)):
+        for index, (layer, source, pooled) in enumerate(
+            zip(self.tap_layers, hidden, record.pooled_hidden)
+        ):
             start = index * self.tap_size
             desired_tap = desired_combined[start : start + self.tap_size]
             tap_correction = desired_tap - record.tap_output[index]
@@ -206,20 +353,44 @@ class LayerTapReadout:
                 tap_correction,
                 record.tap_active[index],
             )
-            desired_hidden.append(
-                self._desired_source(
-                    layer,
-                    source,
-                    tap_correction,
-                    record.tap_active[index],
-                    record.tap_contribution[index],
-                )
+            desired_source = self._desired_source(
+                layer,
+                pooled,
+                tap_correction,
+                record.tap_active[index],
+                record.tap_contribution[index],
             )
+            desired_hidden_source = self._broadcast_pool_correction(
+                source,
+                desired_source - pooled,
+            )
+            desired_hidden.append(desired_hidden_source)
+            self.hidden_correction_sum[index] += (desired_hidden_source - source).abs()
 
         for index, active in enumerate([*record.tap_active, record.output_active]):
             self.activity_counts[index] += active.to(torch.int64)
         self.activity_observations += 1
+        self.hidden_correction_events += 1
         return tuple(desired_hidden)
+
+    def correct(
+        self,
+        record: TaskReadoutRecord,
+        hidden: tuple[Tensor, ...],
+        *,
+        contact: bool,
+        correction_gain: float = 1.0,
+    ) -> tuple[Tensor, ...]:
+        """Compatibility wrapper for the two-output contact target."""
+        if self.output_size != 2:
+            raise ValueError("Binary contact correction requires output_size=2")
+        desired_output = record.output.new_tensor([1.0, 0.0] if contact else [0.0, 1.0])
+        return self.correct_target(
+            record,
+            hidden,
+            desired_output=desired_output,
+            correction_gain=correction_gain,
+        )
 
     def correct_model(
         self,
@@ -241,6 +412,43 @@ class LayerTapReadout:
         if update_trunk:
             model.correct_hidden_requests(video_record, desired_hidden)
         return record.output
+
+    def correct_model_target(
+        self,
+        model: DeepMovingDotPredictor,
+        video_record: DeepVideoRecord,
+        *,
+        desired_output: Tensor,
+        output_valid: Tensor | None = None,
+        output_weight: Tensor | None = None,
+        correction_gain: float = 1.0,
+        update_trunk: bool = True,
+    ) -> Tensor:
+        """Correct an embedding and optionally propagate into the trunk."""
+        record = self.forward(video_record.hidden)
+        desired_hidden = self.correct_target(
+            record,
+            video_record.hidden,
+            desired_output=desired_output,
+            output_valid=output_valid,
+            output_weight=output_weight,
+            correction_gain=correction_gain,
+        )
+        if update_trunk:
+            model.correct_hidden_requests(video_record, desired_hidden)
+        return record.output
+
+    def correction_diagnostics(self) -> TaskCorrectionDiagnostics:
+        denominator = max(self.hidden_correction_events, 1)
+        means = tuple(
+            float((correction / denominator).mean().item())
+            for correction in self.hidden_correction_sum
+        )
+        fractions = tuple(
+            float((correction > 0).float().mean().item())
+            for correction in self.hidden_correction_sum
+        )
+        return TaskCorrectionDiagnostics(means, fractions)
 
     def prune_inactive(
         self,

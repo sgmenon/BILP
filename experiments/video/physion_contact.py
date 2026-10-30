@@ -13,7 +13,8 @@ from torch import Tensor
 
 from experiments.moving_dot.deep import DeepMovingDotPredictor
 from experiments.video.data import load_clip
-from experiments.video.physion_data import load_manifest
+from experiments.video.physion_cli import add_common_physion_arguments
+from experiments.video.physion_data import balanced_clip_subset, load_manifest
 from experiments.video.prediction import (
     VideoMetrics,
     evaluate_video,
@@ -101,23 +102,7 @@ def load_labeled_split(
     clips = load_manifest(root, split)
     if name_contains is not None:
         clips = [clip for clip in clips if name_contains in clip.name]
-    if max_clips is not None:
-        contact = [clip for clip in clips if clip.contact]
-        no_contact = [clip for clip in clips if not clip.contact]
-        contact_count = min(len(contact), (max_clips + 1) // 2)
-        no_contact_count = min(len(no_contact), max_clips // 2)
-        clips = []
-        for index in range(max(contact_count, no_contact_count)):
-            if index < contact_count:
-                clips.append(contact[index])
-            if index < no_contact_count:
-                clips.append(no_contact[index])
-        if len(clips) < max_clips:
-            needed = max_clips - len(clips)
-            clips.extend(contact[contact_count : contact_count + needed])
-        if len(clips) < max_clips:
-            needed = max_clips - len(clips)
-            clips.extend(no_contact[no_contact_count : no_contact_count + needed])
+    clips = balanced_clip_subset(clips, max_clips)
     return [
         (
             spatially_pool_clip(
@@ -284,26 +269,22 @@ def evaluate_prediction(
 
 def main() -> None:
     parser = ArgumentParser()
-    parser.add_argument(
-        "data_root",
-        type=Path,
-        nargs="?",
-        default=Path("data/physion-drop/clips"),
+    add_common_physion_arguments(
+        parser,
+        max_train_clips=None,
+        max_validation_clips=None,
+        hidden_size=2000,
+        hidden_layers=1,
+        local_connectivity=0.02,
+        local_connectivity_sigma=0.05,
+        inhibitory_fraction=0.06,
     )
-    parser.add_argument("--size", type=int, default=128)
-    parser.add_argument("--adapter-pool", type=int, default=4)
-    parser.add_argument("--channels", type=int, choices=(1, 3), default=1)
     parser.add_argument(
         "--input-representation",
         choices=("residual", "current"),
         default="residual",
     )
-    parser.add_argument("--frame-stride", type=int, default=1)
-    parser.add_argument("--scenario", type=str, default=None)
-    parser.add_argument("--max-train-clips", type=int, default=None)
-    parser.add_argument("--max-validation-clips", type=int, default=None)
     parser.add_argument("--same-scenario-holdout", type=int, default=0)
-    parser.add_argument("--observations", type=int, default=10000)
     parser.add_argument("--calibration-observations", type=int, default=256)
     parser.add_argument("--initial-edge-activity", type=float, default=0.10)
     parser.add_argument(
@@ -312,24 +293,15 @@ def main() -> None:
     )
     parser.add_argument("--bias-proportional-gain", type=float, default=4.5e-3)
     parser.add_argument("--bias-integral-gain", type=float, default=4.5e-4)
-    parser.add_argument("--hidden-size", type=int, default=2000)
-    parser.add_argument("--hidden-layers", type=int, default=1)
-    parser.add_argument("--tap-size", type=int, default=10)
     parser.add_argument("--task-samples", type=int, default=4)
     parser.add_argument("--task-correction-gain", type=float, default=0.0)
     parser.add_argument("--update-trunk-from-task", action="store_true")
-    parser.add_argument("--local-connectivity", type=float, default=0.02)
-    parser.add_argument("--local-connectivity-sigma", type=float, default=0.05)
     parser.add_argument(
         "--local-connectivity-scope",
         choices=("all", "hidden"),
         default="all",
     )
-    parser.add_argument("--inhibitory-fraction", type=float, default=0.06)
-    parser.add_argument("--pruning-interval", type=int, default=1000)
     parser.add_argument("--pruning-warmup", type=int, default=1000)
-    parser.add_argument("--minimum-activity-rate", type=float, default=0.001)
-    parser.add_argument("--minimum-weight", type=float, default=1e-3)
     parser.add_argument("--homeostasis-window", type=int, default=32)
     parser.add_argument("--homeostasis-gain", type=float, default=0.001)
     parser.add_argument("--homeostasis-deadband", type=float, default=0.02)
@@ -340,13 +312,6 @@ def main() -> None:
     parser.add_argument("--prediction-preview", type=Path)
     parser.add_argument("--prediction-preview-clip", type=int, default=0)
     parser.add_argument("--prediction-preview-stride", type=int, default=1)
-    parser.add_argument("--threads", type=int, default=1)
-    parser.add_argument(
-        "--device",
-        choices=("auto", "cpu", "cuda", "mps"),
-        default="auto",
-    )
-    parser.add_argument("--seed", type=int, default=3)
     args = parser.parse_args()
 
     torch.set_grad_enabled(False)
@@ -408,7 +373,6 @@ def main() -> None:
         local_connectivity_fraction=args.local_connectivity,
         local_connectivity_sigma=args.local_connectivity_sigma,
         local_connectivity_scope=args.local_connectivity_scope,
-        bottleneck_fraction=None,
         minimum_weight=args.minimum_weight,
         pixel_residual_input=args.input_representation == "residual",
         current_frame_input=args.input_representation == "current",

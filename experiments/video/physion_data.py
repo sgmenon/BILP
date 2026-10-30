@@ -9,6 +9,7 @@ from io import BytesIO
 from pathlib import Path
 
 import h5py
+import numpy as np
 from PIL import Image
 
 from experiments.video.physion_download import read_contact_labels
@@ -20,6 +21,22 @@ class LabeledClip:
     split: str
     contact: bool
     directory: Path
+
+
+PHYSICS_SIDECAR = "physics_targets.npz"
+
+
+@dataclass(frozen=True)
+class PhysicsSequence:
+    """Per-frame object state extracted from privileged simulator metadata."""
+
+    object_ids: np.ndarray
+    positions: np.ndarray
+    velocities: np.ndarray
+    depths: np.ndarray
+    normals: np.ndarray
+    touching: np.ndarray
+    target_contacting_zone: np.ndarray
 
 
 def load_manifest(root: Path, split: str) -> list[LabeledClip]:
@@ -40,6 +57,26 @@ def load_manifest(root: Path, split: str) -> list[LabeledClip]:
     return clips
 
 
+def balanced_clip_subset(
+    clips: list[LabeledClip],
+    maximum: int | None,
+) -> list[LabeledClip]:
+    """Select an interleaved contact/no-contact subset."""
+    if maximum is None:
+        return clips
+    contact = [clip for clip in clips if clip.contact]
+    no_contact = [clip for clip in clips if not clip.contact]
+    selected: list[LabeledClip] = []
+    for index in range(max(len(contact), len(no_contact))):
+        if index < len(contact):
+            selected.append(contact[index])
+        if index < len(no_contact):
+            selected.append(no_contact[index])
+        if len(selected) >= maximum:
+            break
+    return selected[:maximum]
+
+
 def _decode_frame(frame_group: h5py.Group, size: int) -> Image.Image:
     encoded = frame_group["images"]["_img"][()].tobytes()
     with Image.open(BytesIO(encoded)) as image:
@@ -47,6 +84,131 @@ def _decode_frame(frame_group: h5py.Group, size: int) -> Image.Image:
             (size, size),
             Image.Resampling.LANCZOS,
         )
+
+
+def _ordered_object_indices(static: h5py.Group) -> np.ndarray:
+    object_ids = np.asarray(static["object_ids"], dtype=np.int64)
+    target_id = int(static["target_id"][()])
+    zone_id = int(static["zone_id"][()])
+    priority = [target_id, zone_id]
+    ordered_ids = priority + [
+        int(object_id) for object_id in object_ids if int(object_id) not in priority
+    ]
+    index_by_id = {int(object_id): index for index, object_id in enumerate(object_ids)}
+    return np.asarray([index_by_id[object_id] for object_id in ordered_ids])
+
+
+def _camera_depth(positions: np.ndarray, camera_matrix: np.ndarray) -> np.ndarray:
+    homogeneous = np.concatenate(
+        [positions, np.ones((positions.shape[0], 1), dtype=np.float32)],
+        axis=1,
+    )
+    camera_positions = homogeneous @ camera_matrix.reshape(4, 4).T
+    return -camera_positions[:, 2]
+
+
+def _extract_physics_sequence(
+    data: h5py.File,
+    frame_names: list[str],
+) -> PhysicsSequence | None:
+    if "static" not in data or "object_ids" not in data["static"]:
+        return None
+    order = _ordered_object_indices(data["static"])
+    object_ids = np.asarray(data["static"]["object_ids"], dtype=np.int64)[order]
+    object_index = {int(object_id): index for index, object_id in enumerate(object_ids)}
+    positions: list[np.ndarray] = []
+    velocities: list[np.ndarray] = []
+    depths: list[np.ndarray] = []
+    normals: list[np.ndarray] = []
+    touching: list[np.ndarray] = []
+    target_contacting_zone: list[bool] = []
+    for frame_name in frame_names:
+        frame = data["frames"][frame_name]
+        objects = frame["objects"]
+        frame_positions = np.asarray(objects["positions"], dtype=np.float32)[order]
+        positions.append(frame_positions)
+        velocities.append(np.asarray(objects["velocities"], dtype=np.float32)[order])
+        normals.append(np.asarray(objects["forwards"], dtype=np.float32)[order])
+        depths.append(
+            _camera_depth(
+                frame_positions,
+                np.asarray(
+                    frame["camera_matrices"]["camera_matrix"],
+                    dtype=np.float32,
+                ),
+            )
+        )
+        frame_touching = np.zeros(object_ids.shape[0], dtype=np.bool_)
+        for pair in np.asarray(frame["collisions"]["object_ids"], dtype=np.int64):
+            for object_id in pair.reshape(-1):
+                index = object_index.get(int(object_id))
+                if index is not None:
+                    frame_touching[index] = True
+        touching.append(frame_touching)
+        target_contacting_zone.append(
+            bool(frame["labels"]["target_contacting_zone"][()])
+        )
+    return PhysicsSequence(
+        object_ids=object_ids,
+        positions=np.stack(positions),
+        velocities=np.stack(velocities),
+        depths=np.stack(depths),
+        normals=np.stack(normals),
+        touching=np.stack(touching),
+        target_contacting_zone=np.asarray(
+            target_contacting_zone,
+            dtype=np.bool_,
+        ),
+    )
+
+
+def _save_physics_sequence(sequence: PhysicsSequence, destination: Path) -> None:
+    np.savez_compressed(
+        destination / PHYSICS_SIDECAR,
+        object_ids=sequence.object_ids,
+        positions=sequence.positions,
+        velocities=sequence.velocities,
+        depths=sequence.depths,
+        normals=sequence.normals,
+        touching=sequence.touching,
+        target_contacting_zone=sequence.target_contacting_zone,
+    )
+
+
+def load_physics_sequence(clip_directory: Path) -> PhysicsSequence:
+    """Load the compact object-state sidecar for an extracted clip."""
+    path = clip_directory / PHYSICS_SIDECAR
+    if not path.is_file():
+        raise FileNotFoundError(f"Missing {path}; rerun experiments.video.physion_data")
+    with np.load(path) as values:
+        return PhysicsSequence(
+            object_ids=values["object_ids"],
+            positions=values["positions"],
+            velocities=values["velocities"],
+            depths=values["depths"],
+            normals=values["normals"],
+            touching=values["touching"],
+            target_contacting_zone=values["target_contacting_zone"],
+        )
+
+
+def stride_physics_sequence(
+    sequence: PhysicsSequence,
+    frame_stride: int,
+) -> PhysicsSequence:
+    """Align simulator targets with a strided extracted video."""
+    if frame_stride < 1:
+        raise ValueError("frame_stride must be positive")
+    frame_slice = slice(None, None, frame_stride)
+    return PhysicsSequence(
+        object_ids=sequence.object_ids,
+        positions=sequence.positions[frame_slice],
+        velocities=sequence.velocities[frame_slice],
+        depths=sequence.depths[frame_slice],
+        normals=sequence.normals[frame_slice],
+        touching=sequence.touching[frame_slice],
+        target_contacting_zone=sequence.target_contacting_zone[frame_slice],
+    )
 
 
 def extract_clip(
@@ -65,6 +227,11 @@ def extract_clip(
         frame_names = sorted(data["frames"].keys())
         if max_frames is not None:
             frame_names = frame_names[:max_frames]
+        physics_path = destination / PHYSICS_SIDECAR
+        if not physics_path.is_file():
+            sequence = _extract_physics_sequence(data, frame_names)
+            if sequence is not None:
+                _save_physics_sequence(sequence, destination)
         existing = sorted(destination.glob("*.png"))
         if len(existing) >= len(frame_names):
             return len(frame_names)

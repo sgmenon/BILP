@@ -38,7 +38,7 @@ which use sums of trainable ReLU thresholds.
 
 The edge nonlinearity itself is therefore not novel. The experimental
 combination is sparse Gaussian topology, fixed-sign inhibition, online local PI
-correction, active-path inverse replay, and self-supervised video prediction.
+correction, active-path plasticity replay, and self-supervised video prediction.
 
 ## Sparse edges do not imply sparse neurons
 
@@ -84,7 +84,7 @@ healthy firing rate measured during stochastic initialization rather than a
 shared population target. Outside a deadband, excitatory thresholds rise and
 inhibitory thresholds fall above the setpoint; the directions reverse below
 it. A small recent-frame probe updates this slow controller only at the pruning
-cadence; fast inverse-replay correction remains per observation.
+cadence; fast plasticity-replay correction remains per observation.
 
 ## Scene diversity and predictive depth
 
@@ -112,7 +112,7 @@ for one layer, consistent with excess activity or correction crosstalk.
 
 The transfer gap shrinks with data and exposure, but current endpoints do not
 distinguish slower convergence from faulty deep credit assignment. Required
-diagnostics are per-layer correction RMS, inverse-replay reconstruction error,
+diagnostics are per-layer correction RMS, source-request disagreement,
 active-path coverage, and alignment with a backprop gradient used only as a
 reference.
 

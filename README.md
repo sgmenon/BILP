@@ -82,12 +82,13 @@ This simplicity is also the main risk. The same correction may not be appropriat
 
 Hinton's Forward-Forward algorithm is another useful comparison. It trains each layer using examples of “good” and “bad” data instead of sending an error backward through the whole network [[9](#references)]. We can test it later, after understanding the simpler rule above.
 
-### Proposed deep extension: reverse targets and signed local correction
+### Deep correction: plasticity replay
 
 The successful one-hidden-layer rule does not tell a deeper neuron which of
 its active incoming connections was responsible for a poor desired state.
-The deep experiment retains ordinary active-connection PI correction while
-using recorded contribution magnitudes to allocate correction between layers.
+Deep correction retains ordinary active-connection PI correction while using
+the local weight update requested by each eligible edge to propagate a signal
+to the preceding layer.
 The source neuron's fixed outgoing sign $s_i\in\{-1,+1\}$ reverses local
 correction for inhibitory paths. Inactive connections receive no correction
 and can later be physically removed.
@@ -101,6 +102,37 @@ contribution plays the role of local eligibility, the desired-state correction
 plays the modulatory role, and the PI value supplies temporal memory. It is not
 an implementation of spike-timing-dependent plasticity, and the PI value is
 not an independent biological neuromodulator.
+
+#### Biological control analogy
+
+The PI terms have a plausible but explicitly hypothetical biological analogy:
+
+- Phasic dopamine can encode reward-prediction error and modulate
+  NMDA-dependent plasticity and AMPA-receptor trafficking
+  [[21](#references)]. This resembles a fast proportional teaching signal, but
+  dopamine is neither a universal scalar error nor literally $K_P$.
+- Activity-dependent H2S signaling and protein S-persulfidation can facilitate
+  NMDA-dependent long-term potentiation, including through serine racemase and
+  d-serine availability [[22](#references)]. The original hypothesis here is
+  that repeated activity accumulates a slower H2S/S-persulfidation state,
+  inactivity or opposing signals let it decay, and that state modulates
+  synaptic strength. This has the same accumulate, retain, and unwind structure
+  as the bounded $K_I$ trace. The chemical signal need not be signed:
+  H2S-dependent maintenance or potentiation can oppose constitutive receptor
+  turnover and synaptic decay, so withdrawal of H2S unwinds strength. Reduced
+  CSE and protein persulfidation in human Alzheimer disease, together with
+  partial rescue by an H2S donor in a mouse model, support this maintenance
+  interpretation [[24](#references)].
+- Calbindin shapes the amplitude and time course of calcium transients in
+  Purkinje cells [[23](#references)]. The weaker hypothesis is that calcium
+  buffering supplies derivative-like damping indirectly through rapid changes
+  in membrane voltage and intracellular calcium. Unlike a true $K_D$ term, it
+  responds to neuronal dynamics rather than the derivative of prediction
+  error.
+
+The current learner implements PI, not PID. A $K_D$ term is justified only if
+measured corrections oscillate or overshoot, because temporal differencing can
+also amplify frame-level noise.
 
 An earlier design added a second PI trace and ranked harmful incoming edges
 within every neuron. It learned, but Gaussian structural locality now matches
@@ -117,66 +149,40 @@ $$
 C_i = \frac{\sum_j s_i q_{ij} c_j}{\sum_j q_{ij} + \epsilon}, \qquad h_i^* = h_i + C_i
 $$
 
-The incoming connections of that hidden layer are then updated toward
-$h^*$. With one hidden layer, correction stops there: no output inverse is
-needed, because the real next frame already supplied the error. Only when an
-earlier hidden layer exists does the experiment approximately invert an
-updated hidden-to-hidden layer along the recorded active path.
-
-If a forward edge computes
+The incoming connections of that hidden layer are then updated toward $h^*$.
+With one hidden layer, correction stops there: no replay is needed because the
+real next frame supplied the error. Below the final hidden layer, an eligible
+edge from source $i$ to target $j$ requests
 
 $$
-q_{ij} = \mathrm{ReLU}(h_i w_{ij} - b_{ij})
+\Delta w_{ij}^{\mathrm{request}}
+  = \eta s_i c_j x_i .
 $$
 
-and the receiving neuron computes
+The source correction implied by that local plasticity request is recovered
+without dividing by the current weight:
 
 $$
-h_j = \mathrm{ReLU}\left(\sum_i s_i q_{ij}\right)
+r_{ij} =
+\frac{\Delta w_{ij}^{\mathrm{request}}}{\eta x_i}
+=s_i c_j .
 $$
 
-the recorded magnitudes allocate a desired change among its active incoming
-edges:
+Requests from eligible outgoing edges are averaged for each source neuron and
+added to its recorded activation, with the result clamped at zero. This
+plasticity replay is the default. It is a local credit heuristic rather than
+the gradient: downstream requests may conflict, averaging discards confidence,
+and a source with no eligible active edge receives no correction.
 
-$$
-\alpha_{ij} = \frac{q_{ij}}{\sum_k q_{kj}}, \qquad q_{ij}^* = \max\left(0, q_{ij} + s_i\alpha_{ij}(h_j^*-h_j)\right)
-$$
+The earlier contribution-weighted inverse remains available as the `inverse`
+experimental baseline. It reconstructs a desired source activation by dividing
+the desired edge output plus bias by its weight. That makes deep correction
+sensitive to small or poorly initialized downstream weights.
 
-Each active edge then requests
-
-$$
-h_{i \leftarrow j}^* = \frac{q_{ij}^* + b_{ij}}{w_{ij}}
-$$
-
-Requests reaching the same source neuron from several downstream neurons are
-combined by an allocation-weighted average rather than a sum. A connection
-whose updated weight is at or below the configured minimum cannot be inverted.
-When every sign is positive, the implementation retains the original
-$q_{ij}^_=\alpha\_{ij}h_j^_$ calculation exactly, avoiding an otherwise
-equivalent floating-point rearrangement that changes this discontinuous
-training trajectory.
-The backward run sets its weight to zero immediately, reallocates its target
-share across the remaining positive active edges, and leaves physical removal
-and PI-state cleanup to the next pruning cycle.
-
-Given a desired state for hidden layer $L+1$, `backward(L, T_next)` stops at
-layer $L$ and returns its proposed state. This is still only a local
-approximate inverse:
-the summed ReLU layer is many-to-one, several source requests can conflict,
-and updating a weight changes both prediction and target generation. Whether
-this nonstationary process converges must be measured.
-
-The full reverse sweep need not run on every observation. A layer can retain
-the most recently received downstream target and update via
-`backward(L, T_next)` on a slower schedule. That amortizes reverse work but
-introduces stale targets; the compute–accuracy trade-off is deferred until the
-basic two-hidden-layer rule learns at all. For $E$ physically present edges,
-a full forward or reverse sweep is $O(E)$. PI adds one stored scalar and a
-small constant number of operations per active edge, but ranking negative
-connections and evaluating per-dendrite gates are additional costs. Pruning
-can reduce both forward and reverse work, but no efficiency claim is justified
-until operation counts, wall time, edge density, reverse frequency, and target
-staleness are measured together.
+For $E$ physically present edges, a full forward or replay sweep is $O(E)$.
+PI adds one stored scalar and a small constant number of operations per active
+edge. Pruning can reduce both costs, but no efficiency claim is justified
+without operation counts, wall time, edge density, and replay frequency.
 
 ## Proposed model
 
@@ -697,14 +703,153 @@ improves MSE further to `0.04818` after 10,000 observations while pruning
 
 ### Stage 0b: increase structural complexity
 
-Before real grayscale video, move beyond one-hot input in controlled steps:
+The intermediate benchmark uses two to six dots on a 16×16 grayscale canvas.
+Each dot has an integer velocity and intensity from 200 through 255. At least
+one dot reflects elastically from boundaries and one wraps to the opposite
+edge. Overlapping dots render the maximum intensity, creating temporary
+occlusion without additive brightness.
 
-1. predict a translating and bouncing multi-pixel T shape;
-2. predict two, five, and then ten independently moving dots, explicitly measuring failures at overlaps and collisions;
-3. replace the single hidden layer with at least three hidden layers; and
-4. rerun inactive-edge pruning and neuron-level merging as width and depth create more opportunities for redundancy.
+A predictive trunk learns next-frame residuals. It starts with two hidden
+layers; deeper models are introduced only after the preceding depth converges.
+Each hidden layer is divided into contiguous 16-neuron microcolumns. Fixed
+microcolumn maxima feed a fully connected ten-value side tap, and the taps feed
+a fixed 49-value embedding. Positive or negative tap correction is broadcast
+to every active neuron in its microcolumn in proportion to that neuron's
+activity relative to the maximum; pooling does not restrict correction to the
+winner or divide a fixed correction budget across eligible neurons:
 
-These tests preserve known dynamics while adding simultaneous active pixels, ambiguous overlaps, deeper credit assignment, and enough excess capacity for structural merging to become measurable.
+- normalized object count;
+- six object slots containing presence and opacity;
+- interleaved positive/negative row and column velocity in every slot; and
+- one-hot reflecting/wrapping boundary physics in every slot.
+
+Predicted slots are matched to dots by minimum-cost assignment before each
+correction. The target is therefore invariant to input object order. Frame
+correction occurs on every transition; embedding correction uses four evenly
+spaced states with a fixed per-clip budget. Dots pass through one another; an
+overlap occludes the dimmer dot for that frame but does not change either
+velocity. Per-field metrics are reported beside their calibrated, untrained
+baseline because assignment itself can make random slot outputs appear better
+than chance.
+
+In matched two-dot, speed-one depth-two runs, width 1,024 reaches `34.4%`
+held-out granule score at 14,000 observations and stops at 24,000 with `32.2%`
+on the larger final evaluation. Width 512 peaks at `30.4%` only after 35,000
+observations and stops at 45,000 with `25.0%`. Width therefore improves both
+sample efficiency and retained prediction quality, while reducing CPU
+throughput from `112` to `49` observations per second. Purkinje accuracy
+remains approximately `83%` at both widths, and velocity remains unlearned at
+`0%`.
+
+At width 512, plasticity replay raises the depth-two peak/final granule score
+to `32.8%/31.0%`. At depth three, inverse replay peaks at `18.4%` and becomes
+non-finite after 40,000 observations; plasticity replay remains finite through
+its 69,000-observation plateau, peaks at `25.3%`, and finishes at `23.8%`.
+On the simpler moving-dot task both strategies reach `99.4%` at 50,000
+observations, although plasticity replay converges more slowly. The result
+supports plasticity replay as the deep default, not as an exact gradient.
+
+Two headline scores remain separate. The **granule score** is one-step MSE
+reduction relative to persistence. The **Purkinje accuracy** is one minus the
+equally group-weighted, permutation-matched feature MAE. **Purkinje gain**
+reports improvement in that error relative to the calibrated untrained
+readout. Do not average these scores: prediction and feature extraction can
+improve at different rates, and a combined scalar would hide that tradeoff.
+Autoregressive rollout remains a separate generalization diagnostic.
+
+Run the two-layer benchmark with:
+
+```bash
+python -m experiments.moving_dot.multi_dot_embedding
+```
+
+Training reports granule score, Purkinje accuracy/gain, count, velocity, hidden
+activity, and effective throughput every 1,000 observations. Set
+`--progress-interval=0` to disable these held-out progress probes.
+The default 100,000 observations are a safety cap. Training stops earlier when
+the granule held-out score does not improve by at least `0.5` percentage points
+for ten consecutive probes. Runs with task correction enabled also require the
+Purkinje score to plateau. A low plateau is a failed learning configuration,
+not a reason to continue indefinitely.
+Pruning follows an automatic exuberance-to-maturity transition. Activity
+accumulates until granule score and Purkinje accuracy both exceed `90%` for
+three consecutive probes. One maturity pass then removes only connections
+that were never active during that complete history; one observed activation
+survives. There is no observation-delay or minimum-activity CLI setting. In
+the same periodic check, a slow homeostatic probe compares recent hidden-neuron
+activity with a balanced `50%` ReLU firing setpoint. It multiplicatively lowers
+excitatory weights and raises inhibitory weights for an overactive neuron, with
+the opposite scaling for an underactive neuron. Connection biases remain
+unchanged, preserving learned gates and relative weight history. The probe uses
+gain `0.001`, activity-EMA gain `0.1`, and a `2%` deadband; fast plasticity
+replay correction runs on every observation.
+At 5,000 observations, periodic gains `0`, `0.0001`, and `0.001` are
+effectively tied at `5.3%`, `5.5%`, and `5.3%` granule score, with middle-layer
+activity near `99%`. Periodic homeostasis is therefore deliberately weak and
+does not explain the observed saturation at this horizon.
+Matched initialization-only and multiplicative-homeostasis runs have
+evaluation edge-activity rates of `0.8%/38.0%/84.5%/7.8%` and
+`0.8%/37.9%/84.4%/7.8%`. The middle layer is not collapsing to inactivity:
+its incoming and outgoing paths become dense, and periodic homeostasis has no
+measurable effect at this horizon.
+Initialization also uses the same stochastic probes to equalize mean
+excitatory and inhibitory contribution at each signed hidden transition. With
+`10%` inhibitory neurons this produces `9.37×/8.59×` inhibitory scales, close
+to the expected 9:1 ratio, and raises the 5,000-observation granule score from
+`2.0%` to `5.2%`. It reduces initial middle-layer activity from nearly `100%`
+to `90%`, but activity returns to `99%`; changing the inhibitory fraction to
+`15%` gives the same `5.2%` score, while `20%` reaches `5.0%`; neither stops
+saturation. Contribution magnitude is therefore calibrated, while inhibitory
+gate frequency and the slow homeostatic gain remain unresolved.
+In the two-dot, speed-one granule-only control, pruning at 1,000 observations
+collapsed hidden activity from `34%/47%` to `19%/0.9%`; the final granule score
+was `0.3%`. Without premature pruning, activity remained `50%/65%` and the
+fixed-probe granule score rose steadily to `14.6%` at 10,000 observations.
+
+PI gains are calibrated separately for this denser task. A 3,000-observation
+screen at fixed width and seed found granule scores of `5.3%`, `4.4%`, `3.9%`,
+`2.5%`, `1.1%`, `0.6%`, and `0.4%` at `0.125×`, `0.25×`, `0.5×`, `1×`,
+`2×`, `4×`, and `8×` the previous gains. Zero PI reached only `0.1%`.
+The `0.125×` setting reached `18.5%` after 10,000 observations versus `13.0%`
+for the old default, so this experiment uses $K_P=0.0001875$ and
+$K_I=0.00001875$. Its rollout remains poor; the lower gains improve one-step
+fit but do not solve autoregressive stability.
+
+With those PI gains fixed, a weight-rate screen reached `2.8%`, `5.3%`,
+`9.7%`, `15.0%`, and `19.3%` granule score after 3,000 observations at rates
+`0.025`, `0.05`, `0.10`, `0.20`, and `0.40`. Rate `0.80` diverged to NaN.
+Rate `0.20` reached `29.5%` after 10,000 observations and is the default.
+Rate `0.40` already drove `5.2%` of second-layer magnitudes nonpositive at
+3,000 observations under the discarded hard-zero update. The current update
+preserves each neuron's fixed excitatory or inhibitory sign while making
+depression approach the configured positive floor smoothly. Only the separate
+activity-dependent pruning process physically removes a path.
+
+Only after two layers learn both prediction and embedding above their controls,
+compare deeper models under the same width, observation budget, seed, and
+evaluation set:
+
+```bash
+for depth in 2 3 4; do
+  python -m experiments.moving_dot.multi_dot_embedding \
+    --hidden-layers="$depth"
+done
+```
+
+This is a deep credit-assignment and capacity-allocation test, not evidence
+that depth is required by the scene. Piecewise-linear trajectories have a
+shallow solution. Report bouncing and wrapping rollout errors separately:
+aggregate image MSE can hide failure on one boundary rule. Privileged count,
+velocity, and opacity targets test whether side supervision redirects hidden
+capacity; they do not demonstrate unsupervised object discovery.
+
+At width 512 and 10,000 observations, depth two outperforms depth one in the
+same seed: one-step persistence gain is `6.6%` versus `4.1%`, count accuracy is
+`52.2%` versus `46.9%`, opacity MAE is `0.238` versus `0.304`, and rollout MSE
+is `0.0414` versus `0.1687`. Hidden activity remains distributed across both
+layers (`50.0%/45.2%`). This supports depth two as the minimum baseline, but
+not convergence: velocity accuracy is only `0.6%`, and its rollout remains
+`82.6%` worse than persistence.
 
 ### Stage 1: predictive-trunk visual dynamics
 
@@ -799,7 +944,7 @@ The third version is closest to JEPA, but it is also the hardest. If both sides 
 
 ### Stage 3: Physion contact readout
 
-Train the Drop predictive trunk on RGB next-frame residuals and intersperse
+Train the Drop predictive trunk on grayscale next-frame residuals and intersperse
 the official contact/no-contact label through the Purkinje-like side taps.
 Compare a frozen-boundary control with the intended task-adapted trunk. The
 official benchmark test set remains untouched while model scale and correction
@@ -816,6 +961,44 @@ at persistence (`-0.01%` relative gain). A small eight-clip screen could not
 distinguish frozen from task-adapted correction. Width/depth selection and
 cloud scaling therefore remain premature until longer multi-seed runs show
 stable predictive and task learning.
+
+The richer side-readout experiment uses Physion's simulator state as a
+training signal rather than a model input:
+
+```bash
+python -m experiments.video.physion_data
+python -m experiments.video.physion_embedding
+```
+
+Each hidden layer feeds a ten-value side tap. Their concatenation predicts a
+fixed object-slot embedding containing camera-space depth, position, velocity,
+future displacement, forward orientation, collision state, object count, and
+the eventual contact outcome. Output slots are unordered. Minimum-cost
+assignment matches each labeled object to the closest predicted slot before
+correction; target and zone identity are features within a slot rather than
+fixed slot positions. Signed values use interleaved positive and negative
+dimensions. Missing objects and unavailable future horizons are masked from
+correction.
+
+Embedding correction replaces frame-prediction correction at four evenly
+spaced frames per clip by default, with a fixed per-clip correction budget.
+This gives the task signal dedicated updates while prediction remains the
+large majority of observations. `--joint-task-updates` restores both
+corrections on sampled frames for comparison, and `--task-samples=0` spreads
+the default budget of `10` across every eligible frame. Simulator metadata is never passed
+into the predictive trunk or used as an evaluation input. The experiment
+reports embedding errors, frame-prediction metrics, per-layer correction
+magnitude, and the activity of the most- versus least-corrected neuron
+quartiles.
+
+A matched 10,000-observation, width-512, depth-three pilot compared task
+correction entering the trunk against a frozen task boundary. Adaptation
+reduced held-out normalized trajectory MAE from `0.1873` to `0.1744`, state
+MAE from `0.2043` to `0.1946`, and normal MAE from `0.2448` to `0.2349`.
+Object-count MAE worsened from `0.4123` to `0.4408`; contact accuracy remained
+`50%`, motion F1 remained `11.2%`, and both frame predictors were far worse
+than persistence. This demonstrates limited transfer of embedding correction
+into the trunk, not successful task-directed attention.
 
 ### Stage 4: action readout
 
@@ -889,3 +1072,7 @@ The first version does not need to match backpropagation. Showing that local fee
 18. Foster, D. J. & Wilson, M. A. (2006). [_Reverse Replay of Behavioural Sequences in Hippocampal Place Cells During the Awake State_](https://doi.org/10.1038/nature04587).
 19. Gerstner, W. et al. (2018). [_Eligibility Traces and Plasticity on Behavioral Time Scales: Experimental Support of NeoHebbian Three-Factor Learning Rules_](https://doi.org/10.3389/fncir.2018.00053).
 20. Apps, R. & Garwicz, M. (2005). [_Anatomical and Physiological Foundations of Cerebellar Information Processing_](https://doi.org/10.1038/nrn1646).
+21. Pignatelli, M. & Bonci, A. (2015). [_Role of Dopamine Neurons in Reward and Aversion: A Synaptic Plasticity Perspective_](https://doi.org/10.1016/j.neuron.2015.04.015).
+22. Li, S. et al. (2017). [_Activity-Dependent Sulfhydration Signal Controls NMDA-Receptor-Dependent Synaptic Plasticity via Increasing d-Serine Availability_](https://doi.org/10.1089/ars.2016.6936).
+23. Schmidt, H. (2012). [_Three Functional Facets of Calbindin D-28k_](https://pmc.ncbi.nlm.nih.gov/articles/PMC3304297/).
+24. Giovinazzo, D. et al. (2021). [_Hydrogen Sulfide Is Neuroprotective in Alzheimer’s Disease by Sulfhydrating GSK3β and Inhibiting Tau Hyperphosphorylation_](https://doi.org/10.1073/pnas.2017225118).

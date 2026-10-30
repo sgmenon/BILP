@@ -13,7 +13,6 @@ def test_compression_prunes_silent_and_collapses_exact_cofirers() -> None:
         hidden_size=4,
         hidden_layer_count=1,
         inhibitory_fraction=0.0,
-        bottleneck_fraction=None,
         current_frame_input=True,
     )
     incoming = model.layers[0]
@@ -56,7 +55,6 @@ def test_sweep_records_one_hidden_mask_per_trainable_transition() -> None:
         hidden_size=4,
         hidden_layer_count=1,
         inhibitory_fraction=0.0,
-        bottleneck_fraction=None,
         pixel_residual_input=True,
     )
     clip = torch.zeros(5, 2, 2)

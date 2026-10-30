@@ -18,7 +18,6 @@ def _active_record() -> tuple[DeepMovingDotPredictor, object]:
         hidden_layer_count=2,
         inhibitory_fraction=0.0,
         local_connectivity_fraction=0.5,
-        bottleneck_fraction=None,
     )
     for layer in model.layers:
         layer.bias.zero_()
@@ -31,7 +30,7 @@ def _active_record() -> tuple[DeepMovingDotPredictor, object]:
 
 def test_task_readout_has_one_tap_per_hidden_layer() -> None:
     model, record = _active_record()
-    readout = LayerTapReadout(2, 8, tap_size=3)
+    readout = LayerTapReadout(2, 8, tap_size=3, microcolumn_size=1)
 
     task_record = readout.forward(record.hidden)
 
@@ -46,7 +45,7 @@ def test_task_readout_has_one_tap_per_hidden_layer() -> None:
 
 def test_frozen_task_boundary_does_not_update_trunk() -> None:
     model, record = _active_record()
-    readout = LayerTapReadout(2, 8, tap_size=3)
+    readout = LayerTapReadout(2, 8, tap_size=3, microcolumn_size=1)
     for layer in readout.layers:
         layer.bias.zero_()
     old_trunk = [layer.weight.clone() for layer in model.layers]
@@ -70,7 +69,7 @@ def test_frozen_task_boundary_does_not_update_trunk() -> None:
 
 def test_adapted_task_boundary_updates_predictive_hidden_path() -> None:
     model, record = _active_record()
-    readout = LayerTapReadout(2, 8, tap_size=3)
+    readout = LayerTapReadout(2, 8, tap_size=3, microcolumn_size=1)
     for layer in readout.layers:
         layer.bias.zero_()
     old_trunk = [layer.weight.clone() for layer in model.layers]
@@ -114,7 +113,7 @@ def test_bias_calibration_pairs_cover_multiple_clips() -> None:
 
 def test_progress_evaluation_is_balanced_and_preserves_temporal_state() -> None:
     model, _ = _active_record()
-    readout = LayerTapReadout(2, 8, tap_size=3)
+    readout = LayerTapReadout(2, 8, tap_size=3, microcolumn_size=1)
     clips = [
         (torch.rand(4, 2, 2, 3), contact) for contact in (True, True, False, False)
     ]
@@ -142,7 +141,13 @@ def test_balanced_subset_fills_an_odd_requested_count() -> None:
 
 
 def test_task_readout_learns_separable_hidden_states() -> None:
-    readout = LayerTapReadout(1, 8, tap_size=4, seed=3)
+    readout = LayerTapReadout(
+        1,
+        8,
+        tap_size=4,
+        microcolumn_size=1,
+        seed=3,
+    )
     contact = torch.tensor([1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
     no_contact = torch.tensor([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0])
 
@@ -153,3 +158,66 @@ def test_task_readout_learns_separable_hidden_states() -> None:
 
     assert readout.forward((contact,)).output.argmax().item() == 0
     assert readout.forward((no_contact,)).output.argmax().item() == 1
+
+
+def test_task_readout_corrects_masked_embedding_dimensions() -> None:
+    readout = LayerTapReadout(
+        1,
+        4,
+        tap_size=3,
+        output_size=5,
+        microcolumn_size=1,
+        seed=7,
+    )
+    for layer in readout.layers:
+        layer.bias.zero_()
+    hidden = (torch.ones(4),)
+    before = readout.forward(hidden)
+    old_output_weights = readout.output_layer.weight.clone()
+
+    readout.correct_target(
+        before,
+        hidden,
+        desired_output=torch.ones(5),
+        output_valid=torch.tensor([True, False, True, False, True]),
+        correction_gain=0.1,
+    )
+
+    changed_targets = readout.output_layer.target_index[
+        readout.output_layer.weight != old_output_weights
+    ]
+    assert set(changed_targets.tolist()) <= {0, 2, 4}
+    diagnostics = readout.correction_diagnostics()
+    assert diagnostics.corrected_neuron_fraction[0] > 0
+
+
+def test_microcolumn_maxima_feed_purkinje_taps() -> None:
+    readout = LayerTapReadout(
+        1,
+        8,
+        tap_size=2,
+        microcolumn_size=4,
+    )
+    hidden = (torch.tensor([1.0, 3.0, 2.0, 0.0, 4.0, 1.0, 2.0, 3.0]),)
+
+    record = readout.forward(hidden)
+
+    assert torch.equal(record.pooled_hidden[0], torch.tensor([3.0, 4.0]))
+    assert readout.tap_layers[0].source_count == 2
+
+
+def test_pool_feedback_rewards_all_active_voices_proportionally() -> None:
+    readout = LayerTapReadout(
+        1,
+        4,
+        tap_size=1,
+        microcolumn_size=4,
+    )
+    source = torch.tensor([1.0, 2.0, 0.0, 1.0])
+
+    desired = readout._broadcast_pool_correction(
+        source,
+        torch.tensor([0.8]),
+    )
+
+    assert torch.allclose(desired, torch.tensor([1.4, 2.8, 0.0, 1.4]))

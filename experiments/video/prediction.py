@@ -347,7 +347,6 @@ def main() -> None:
     parser.add_argument("--inhibitory-fraction", type=float, default=0.06)
     parser.add_argument("--local-connectivity", type=float, default=0.03)
     parser.add_argument("--local-connectivity-sigma", type=float, default=0.03)
-    parser.add_argument("--bottleneck-fraction", type=float, default=None)
     parser.add_argument("--pruning-interval", type=int, default=1000)
     parser.add_argument("--minimum-activity-rate", type=float, default=0.001)
     parser.add_argument("--minimum-weight", type=float, default=1e-3)
@@ -401,7 +400,6 @@ def main() -> None:
         local_connectivity_fraction=args.local_connectivity,
         local_connectivity_sigma=args.local_connectivity_sigma,
         local_connectivity_scope="all",
-        bottleneck_fraction=args.bottleneck_fraction,
         minimum_weight=args.minimum_weight,
         pixel_residual_input=True,
     ).to(device)

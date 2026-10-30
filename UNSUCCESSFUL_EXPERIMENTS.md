@@ -293,3 +293,91 @@ about `10.9%` active, while the first two remained about `79%` active.
 Depth four was not run. Additional depth is not justified until depth three
 avoids the near-zero residual solution; the next experiment must address the
 motion-imbalance objective or correction routing rather than add capacity.
+
+## Broader or weight-only inhibitory initialization
+
+The depth-three multi-dot model saturates its middle hidden layer. Two
+Golgi-inspired initialization changes tested whether stronger structural
+inhibition prevents that saturation while retaining `10%` inhibitory neurons.
+
+Increasing inhibitory outgoing fan-out to `2×`, `4×`, and `8×` reduced the
+3,000-observation granule score from `3.9%` at `1×` to `2.4%`, `0.9%`, and
+`1.0%`. Middle-layer activity still reached `99–100%`. Every additional
+outgoing edge also received its own local correction, increasing contradictory
+pressure on each inhibitory source.
+
+Scaling inhibitory weights alone from stochastic probes opened gates as well
+as increasing active contribution. It selected approximately `2.3×` weights,
+but after 5,000 observations middle-layer activity reached `99.9%`, granule
+score fell from `5.2%` to `3.7%`, and Purkinje accuracy fell from `79.1%` to
+`77.5%`. The active model therefore retains equal topology by sign and scales
+inhibitory weights and biases together, preserving gate probability while
+balancing sampled contribution magnitude.
+
+## Unnormalized downstream-correction sum
+
+The active rule combines corrections arriving at a hidden neuron using a
+recorded-contribution-weighted average. A tested variant removed the
+denominator and used
+
+$$
+C_i=\sum_j q_{ij}c_j.
+$$
+
+This mirrors the existence of multiple forward paths, but each $q_{ij}$
+already contains activation and edge-gain magnitude. The unnormalized rule
+therefore scaled correction by both active fan-out and total outgoing
+contribution.
+
+On the ordinary moving-dot task, width 200 and depth two were trained for
+10,000 observations across five matched seeds. The normalized rule reached
+`98.9%` mean one-step position accuracy, `0.009991` MSE, and `21.7%`
+eight-step rollout accuracy. The summed rule reached only `4.1%`, `0.044209`,
+and `7.4%`, respectively. Persistence rollout is approximately `7%`.
+
+The unnormalized variant was removed. Positive and negative corrections still
+cancel in the numerator of the retained weighted average; normalization keeps
+the correction in the scale of one downstream request as active fan-out and
+edge contribution change.
+
+A follow-up repeated the comparison after adding the fixed final spatial pool.
+At width 200, depth two, and seed 3, the normalized baseline reached `22.7%`
+one-step accuracy. Multiplying the summed correction by the `0.05` local
+connectivity fraction reached `0%`. Instead leaving summed bias correction
+unscaled while reducing hidden weight updates to `0.05×` also reached `0%`;
+joint hidden bias scales of `0.2×` and `0.05×` did not recover learning.
+Fixed summed-correction scales from `0.5×` through `10×` peaked at `1.8%`.
+The failure is therefore not explained only by an oversized weight update:
+the per-observation denominator adapts to changing active contribution in a
+way these fixed scales do not.
+
+## Max pooling before the residual output connections
+
+A depth-three variant inserted a 256-source signed max pool between the final
+1,024-neuron predictive hidden layer and the learned 512-channel residual
+output. Independent eligibility correction gave each pool winner the full
+request and smaller active neurons a proportional request.
+
+The bottleneck increased CPU throughput from about `44` to `75` observations
+per second, but reduced granule score from `10.2%` to `8.3%` at 20,000
+observations and from `12.5%` to about `9.7%` near 28,000 observations.
+Final-hidden activity was about `18%`, compared with roughly `34%` without
+the pool. The experiment was stopped because the learned hidden-to-output
+connections already constitute the final predictive stage; the pool inserted
+an additional bottleneck rather than compressing an otherwise unpooled 16×16
+granule output. Purkinje-side microcolumn pooling remains part of the model.
+
+## Four predictive hidden layers at reduced width
+
+A matched width-512 comparison tested whether an additional predictive hidden
+layer could replace width with depth. Depth three reached `4.8%` granule score
+at 6,000 observations and `7.6%` at 10,000. Depth four reached only `1.9%` at
+6,000, while its third hidden stage rose to `99.8%` activity; the model
+produced NaN task outputs shortly after 7,000 observations.
+
+The width-512 depth-three control initially learned faster than the earlier
+width-1,024 depth-three trajectory, peaking at `18.4%` near 39,000
+observations, but it also produced NaN task outputs after 40,000. Insufficient
+width therefore does not explain the early depth-four failure. Both outcomes
+expose unstable correction propagation or activation saturation with depth;
+neither configuration should be retried by widening alone.

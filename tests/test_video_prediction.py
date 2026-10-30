@@ -114,7 +114,6 @@ def test_one_step_prediction_preview_contains_each_transition(
         hidden_size=8,
         hidden_layer_count=1,
         inhibitory_fraction=0.0,
-        bottleneck_fraction=None,
         current_frame_input=True,
     )
     destination = tmp_path / "predictions.gif"
@@ -137,7 +136,6 @@ def test_video_harness_trains_and_reports_generic_metrics() -> None:
         hidden_layer_count=2,
         inhibitory_fraction=0.0,
         local_connectivity_fraction=0.5,
-        bottleneck_fraction=None,
     )
     for layer in model.layers:
         layer.bias.zero_()
@@ -174,7 +172,6 @@ def test_model_state_moves_to_requested_device() -> None:
     model = DeepMovingDotPredictor(
         grid_size=2,
         hidden_size=4,
-        bottleneck_fraction=None,
     ).to(resolve_device("cpu"))
 
     assert model.device == torch.device("cpu")
@@ -196,7 +193,6 @@ def test_cuda_model_runs_forward_and_correction() -> None:
         grid_size=2,
         hidden_size=4,
         hidden_layer_count=1,
-        bottleneck_fraction=None,
     ).to("cuda")
     frames = torch.zeros(3, 2, 2, device="cuda")
     frames[1, 0, 0] = 1
