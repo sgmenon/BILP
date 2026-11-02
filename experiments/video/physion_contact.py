@@ -11,7 +11,10 @@ from time import perf_counter
 import torch
 from torch import Tensor
 
-from experiments.moving_dot.deep import DeepMovingDotPredictor
+from experiments.moving_dot.deep import (
+    DeepMovingDotPredictor,
+    square_hidden_sides,
+)
 from experiments.video.data import load_clip
 from experiments.video.physion_cli import add_common_physion_arguments
 from experiments.video.physion_data import balanced_clip_subset, load_manifest
@@ -173,6 +176,8 @@ def train_interleaved(
                         correction_gain=task_correction_gain,
                         update_trunk=update_trunk_from_task,
                     )
+                else:
+                    readout.advance_learning_cycle()
                 model.correct(record, following - current)
                 observation += 1
                 if (
@@ -361,11 +366,13 @@ def main() -> None:
     if args.size % args.adapter_pool:
         raise ValueError("--size must be divisible by --adapter-pool")
     adapted_size = args.size // args.adapter_pool
+    hidden_sides = square_hidden_sides(args.hidden_size, args.hidden_layers)
     model = DeepMovingDotPredictor(
         grid_size=adapted_size,
         channels=args.channels,
         hidden_size=args.hidden_size,
         hidden_layer_count=args.hidden_layers,
+        hidden_spatial_sides=hidden_sides,
         seed=args.seed,
         bias_proportional_gain=args.bias_proportional_gain,
         bias_integral_gain=args.bias_integral_gain,
@@ -379,7 +386,8 @@ def main() -> None:
     ).to(device)
     readout = LayerTapReadout(
         args.hidden_layers,
-        args.hidden_size,
+        model.hidden_widths,
+        hidden_spatial_shapes=model.hidden_spatial_shapes,
         tap_size=args.tap_size,
         seed=args.seed + 10_000,
     ).to(device)

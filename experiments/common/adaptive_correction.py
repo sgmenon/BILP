@@ -31,9 +31,13 @@ class PICorrection:
         self.integral_limit = integral_limit
         self.integral = torch.zeros(connection_count)
 
+    def advance_cycle(self) -> None:
+        """Apply passive decay to every connection once per learning cycle."""
+        self.integral.mul_(self.integral_decay)
+
     def update(self, correction: Tensor) -> Tensor:
         active = correction != 0
-        accumulated = (self.integral_decay * self.integral + correction).clamp(
+        accumulated = (self.integral + correction).clamp(
             min=-self.integral_limit,
             max=self.integral_limit,
         )

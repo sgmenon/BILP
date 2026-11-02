@@ -183,6 +183,14 @@ class MultiDotEmbeddingSpec:
         # physics channels for every object slot.
         return 1 + 8 * self.max_dots
 
+    @property
+    def velocity_indices(self) -> tuple[int, ...]:
+        return tuple(
+            index
+            for slot in range(self.max_dots)
+            for index in range(1 + 8 * slot + 2, 1 + 8 * slot + 6)
+        )
+
     @staticmethod
     def _object_tensor(
         state: MultiDotState,

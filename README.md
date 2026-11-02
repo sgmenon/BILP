@@ -70,7 +70,12 @@ $$
 \Delta b_{ij}[t] = K_P c_{ij}[t] + K_I I_{ij}[t], \qquad b_{ij} \leftarrow b_{ij} - \Delta b_{ij}[t]
 $$
 
-The proportional term reacts to the current error. The integral term remembers a persistent error and adds a gradually increasing push in the same direction. Opposite errors unwind that memory instead of resetting it abruptly. The decay $\lambda<1$ and limit $I_{\max}$ prevent old errors from accumulating without bound. The trace is updated only when a nonzero correction actually passes through an active connection; an inactive connection receives neither correction nor reward.
+The proportional term reacts to the current error. The integral term remembers
+a persistent error and adds a gradually increasing push in the same direction.
+Opposite errors unwind that memory instead of resetting it abruptly. The decay
+$\lambda<1$ and limit $I_{\max}$ prevent old errors from accumulating without
+bound. Every connection trace decays once per learning cycle; only an active
+connection receiving a nonzero correction adds new integral state.
 
 This is still local: $c_{ij}$ is the correction already travelling through connection $i\rightarrow j$. It does not require a derivative, a replayed forward pass, or a separate feedback matrix. Unlike the earlier same-sign rule, it grows linearly with accumulated error rather than doubling exponentially. That earlier rule is retained in [Unsuccessful and inconclusive experiments](UNSUCCESSFUL_EXPERIMENTS.md).
 
@@ -170,14 +175,9 @@ $$
 
 Requests from eligible outgoing edges are averaged for each source neuron and
 added to its recorded activation, with the result clamped at zero. This
-plasticity replay is the default. It is a local credit heuristic rather than
+plasticity replay is the active strategy. It is a local credit heuristic rather than
 the gradient: downstream requests may conflict, averaging discards confidence,
 and a source with no eligible active edge receives no correction.
-
-The earlier contribution-weighted inverse remains available as the `inverse`
-experimental baseline. It reconstructs a desired source activation by dividing
-the desired edge output plus bias by its weight. That makes deep correction
-sensitive to small or poorly initialized downstream weights.
 
 For $E$ physically present edges, a full forward or replay sweep is $O(E)$.
 PI adds one stored scalar and a small constant number of operations per active
@@ -741,13 +741,20 @@ throughput from `112` to `49` observations per second. Purkinje accuracy
 remains approximately `83%` at both widths, and velocity remains unlearned at
 `0%`.
 
-At width 512, plasticity replay raises the depth-two peak/final granule score
-to `32.8%/31.0%`. At depth three, inverse replay peaks at `18.4%` and becomes
-non-finite after 40,000 observations; plasticity replay remains finite through
-its 69,000-observation plateau, peaks at `25.3%`, and finishes at `23.8%`.
-On the simpler moving-dot task both strategies reach `99.4%` at 50,000
-observations, although plasticity replay converges more slowly. The result
-supports plasticity replay as the deep default, not as an exact gradient.
+At width 512, plasticity replay reaches a depth-two peak/final granule score of
+`32.8%/31.0%`. At depth three it remains finite through its
+69,000-observation plateau, peaks at `25.3%`, and finishes at `23.8%`.
+The result supports stable deep local credit propagation, not an exact
+gradient.
+
+The task readout uses the same explicit temporal-difference operator as the
+first predictive layer. Current Purkinje taps feed count, appearance, and
+physics outputs; interleaved positive/negative differences between successive
+tap vectors feed only velocity outputs. With dense per-cycle PI decay, the
+depth-three temporal readout plateaus at 45,000 observations with `20.2%`
+granule score and `85.1%` Purkinje accuracy. Velocity remains unlearned (`0%`,
+MAE `0.750`), so the one-cycle signal is present but does not resolve object
+binding or velocity credit assignment.
 
 Two headline scores remain separate. The **granule score** is one-step MSE
 reduction relative to persistence. The **Purkinje accuracy** is one minus the
@@ -756,6 +763,25 @@ reports improvement in that error relative to the calibrated untrained
 readout. Do not average these scores: prediction and feature extraction can
 improve at different rates, and a combined scalar would hide that tradeoff.
 Autoregressive rollout remains a separate generalization diagnostic.
+
+A directly supervised ConvLSTM provides a downstream-task baseline rather than
+a learning-rule ablation. Its 22-channel recurrent trunk and embedding head
+contain 24,305 trainable parameters, close to the depth-three model's roughly
+25,000 active trunk connections per frame. With backpropagation and a direct
+embedding label on every transition, it reaches `77.6%`, `81.2%`, `82.4%`, and
+`82.9%` Purkinje accuracy after 5,000, 10,000, 20,000, and 45,000 observations.
+The depth-three local model reaches `83.2%` at 45,000 observations while
+receiving task correction on four of every ten transitions. Neither model
+learns velocity (`0%`, MAE `0.750`), so the aggregate score is dominated by
+count, appearance, and boundary physics. Parameter counts are only a capacity
+comparison: convolutional weight sharing gives the ConvLSTM substantially more
+multiply-add work per frame.
+
+Run the supervised baseline with:
+
+```bash
+python -m experiments.moving_dot.convlstm_baseline
+```
 
 Run the two-layer benchmark with:
 

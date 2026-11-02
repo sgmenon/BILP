@@ -50,3 +50,19 @@ def test_integral_is_clamped_to_prevent_windup() -> None:
         correction = controller.update(torch.tensor([1.0]))
 
     assert torch.equal(correction, torch.tensor([2.0]))
+
+
+def test_advance_cycle_decays_inactive_connections() -> None:
+    controller = PICorrection(
+        2,
+        proportional_gain=0.0,
+        integral_gain=1.0,
+        integral_decay=0.5,
+    )
+    controller.integral.copy_(torch.tensor([2.0, -4.0]))
+
+    controller.advance_cycle()
+    correction = controller.update(torch.zeros(2))
+
+    assert torch.equal(controller.integral, torch.tensor([1.0, -2.0]))
+    assert torch.equal(correction, torch.zeros(2))

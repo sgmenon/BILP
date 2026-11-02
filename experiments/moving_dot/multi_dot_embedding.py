@@ -17,7 +17,10 @@ from experiments.common.checkpoints import (
     load_experiment_checkpoint,
     save_experiment_checkpoint,
 )
-from experiments.moving_dot.deep import DeepMovingDotPredictor
+from experiments.moving_dot.deep import (
+    DeepMovingDotPredictor,
+    contracting_hidden_sides,
+)
 from experiments.moving_dot.multi_dot_data import (
     MultiDotClip,
     MultiDotEmbeddingSpec,
@@ -176,14 +179,18 @@ def train(
         frames = clip.frames.to(model.device)
         model.begin_scene()
         model.prime_state(frames[0])
+        readout.reset_state()
         indices = _task_indices(frame_count, task_samples)
         event_gain = task_correction_budget / max(len(indices), 1)
         for frame_index in range(1, frame_count - 1):
             current = frames[frame_index]
             following = frames[frame_index + 1]
             record = model.forward(current)
+            task_record = readout.forward(
+                record.hidden,
+                advance_learning_cycle=True,
+            )
             if frame_index in indices and task_correction_budget > 0:
-                task_record = readout.forward(record.hidden)
                 target, valid = spec.target(
                     clip.states[frame_index],
                     task_record.output,
@@ -312,6 +319,7 @@ def evaluate(
         )
         frames = clip.frames.to(model.device)
         model.prime_state(frames[0])
+        readout.reset_state()
         for frame_index in range(1, frame_count - 1):
             record = model.forward(frames[frame_index])
             target_delta = frames[frame_index + 1] - frames[frame_index]
@@ -411,11 +419,17 @@ def evaluate_preserving_state(
     """Evaluate without disturbing temporal state inside a training clip."""
     saved_first_raw = model.previous_first_raw.clone()
     saved_input_frame = model.previous_input_frame.clone()
+    saved_readout_state = getattr(
+        readout,
+        "previous_combined",
+        torch.zeros(readout.hidden_layer_count * readout.tap_size),
+    ).clone()
     try:
         return evaluate(model, readout, spec, **arguments)
     finally:
         model.previous_first_raw = saved_first_raw
         model.previous_input_frame = saved_input_frame
+        readout.previous_combined = saved_readout_state
 
 
 def save_task_focus_animation(
@@ -453,6 +467,7 @@ def save_task_focus_animation(
     feature_weight = spec.group_weights().to(model.device)
     panels: list[tuple[Tensor, ...]] = []
     model.prime_state(frames[0])
+    readout.reset_state()
     first_layer = model.layers[0]
     for frame_index in range(1, frame_count - 1):
         current = frames[frame_index]
@@ -565,7 +580,12 @@ def main() -> None:
     parser.add_argument("--maximum-dots", type=int, default=6)
     parser.add_argument("--maximum-speed", type=int, default=3)
     parser.add_argument("--frame-count", type=int, default=12)
-    parser.add_argument("--hidden-size", type=int, default=2048)
+    parser.add_argument(
+        "--hidden-size",
+        type=int,
+        default=32,
+        help="peak hidden-map side length, not total neuron count",
+    )
     parser.add_argument("--hidden-layers", type=int, default=2)
     parser.add_argument("--tap-size", type=int, default=10)
     parser.add_argument(
@@ -577,18 +597,13 @@ def main() -> None:
     parser.add_argument("--task-samples", type=int, default=4)
     parser.add_argument("--task-correction-budget", type=float, default=0.1)
     parser.add_argument("--frozen-task-boundary", action="store_true")
-    parser.add_argument("--local-connectivity", type=float, default=0.05)
-    parser.add_argument("--local-connectivity-sigma", type=float, default=0.05)
+    parser.add_argument("--local-connectivity", type=float, default=0.02)
+    parser.add_argument("--local-connectivity-sigma", type=float, default=0.1)
     parser.add_argument("--inhibitory-fraction", type=float, default=0.10)
     parser.add_argument("--weight-learning-rate", type=float, default=2e-1)
     parser.add_argument("--bias-proportional-gain", type=float, default=1.875e-4)
     parser.add_argument("--bias-integral-gain", type=float, default=1.875e-5)
     parser.add_argument("--minimum-weight", type=float, default=1e-3)
-    parser.add_argument(
-        "--replay-strategy",
-        choices=["inverse", "plasticity"],
-        default="plasticity",
-    )
     parser.add_argument("--homeostasis-gain", type=float, default=0.001)
     parser.add_argument("--evaluation-clips", type=int, default=64)
     parser.add_argument("--progress-interval", type=int, default=1000)
@@ -639,10 +654,16 @@ def main() -> None:
             max_dots=args.maximum_dots,
             maximum_speed=args.maximum_speed,
         )
+        hidden_sides = contracting_hidden_sides(
+            args.grid_size,
+            args.hidden_size,
+            args.hidden_layers,
+        )
         model = DeepMovingDotPredictor(
             grid_size=args.grid_size,
             hidden_size=args.hidden_size,
             hidden_layer_count=args.hidden_layers,
+            hidden_spatial_sides=hidden_sides,
             seed=args.seed,
             weight_learning_rate=args.weight_learning_rate,
             bias_proportional_gain=args.bias_proportional_gain,
@@ -650,15 +671,16 @@ def main() -> None:
             inhibitory_fraction=args.inhibitory_fraction,
             local_connectivity_fraction=args.local_connectivity,
             local_connectivity_sigma=args.local_connectivity_sigma,
-            local_connectivity_scope="hidden",
+            local_connectivity_scope="all",
             minimum_weight=args.minimum_weight,
-            replay_strategy=args.replay_strategy,
         )
         readout = LayerTapReadout(
             args.hidden_layers,
-            args.hidden_size,
+            model.hidden_widths,
+            hidden_spatial_shapes=model.hidden_spatial_shapes,
             tap_size=args.tap_size,
             output_size=spec.output_size,
+            temporal_output_indices=spec.velocity_indices,
             seed=args.seed + 10_000,
             minimum_weight=args.minimum_weight,
         )
@@ -696,6 +718,14 @@ def main() -> None:
         print(
             "Readout active fan-in: "
             + ", ".join(f"{value:.2f}" for value in task_fan_in)
+        )
+        print(
+            "Hidden sides:           "
+            + ", ".join(str(side) for side in model.hidden_spatial_sides or ())
+        )
+        print(
+            "Hidden neurons:         "
+            + ", ".join(str(width) for width in model.hidden_widths)
         )
         initial = evaluate_preserving_state(
             model,

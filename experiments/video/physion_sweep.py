@@ -9,7 +9,10 @@ from time import perf_counter
 
 import torch
 
-from experiments.moving_dot.deep import DeepMovingDotPredictor
+from experiments.moving_dot.deep import (
+    DeepMovingDotPredictor,
+    square_hidden_sides,
+)
 from experiments.video.physion_contact import (
     calibration_frame_pairs,
     evaluate_contact,
@@ -96,11 +99,13 @@ def main() -> None:
         for width in args.widths:
             for seed in args.seeds:
                 for adapted in (False, True):
+                    hidden_sides = square_hidden_sides(width, depth)
                     model = DeepMovingDotPredictor(
                         grid_size=adapted_size,
                         channels=args.channels,
                         hidden_size=width,
                         hidden_layer_count=depth,
+                        hidden_spatial_sides=hidden_sides,
                         seed=seed,
                         bias_proportional_gain=args.bias_proportional_gain,
                         bias_integral_gain=args.bias_integral_gain,
@@ -113,7 +118,8 @@ def main() -> None:
                     )
                     readout = LayerTapReadout(
                         depth,
-                        width,
+                        model.hidden_widths,
+                        hidden_spatial_shapes=model.hidden_spatial_shapes,
                         tap_size=args.tap_size,
                         seed=seed + 10_000,
                     )

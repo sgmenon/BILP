@@ -11,7 +11,10 @@ import numpy as np
 import torch
 from torch import Tensor
 
-from experiments.moving_dot.deep import DeepMovingDotPredictor
+from experiments.moving_dot.deep import (
+    DeepMovingDotPredictor,
+    square_hidden_sides,
+)
 from experiments.video.physion_contact import (
     LabeledTensor,
     calibration_frame_pairs,
@@ -38,11 +41,13 @@ def build_model(
     seed: int,
 ) -> DeepMovingDotPredictor:
     """Build the current one-layer grayscale Physion baseline."""
+    hidden_sides = square_hidden_sides(hidden_size, 1)
     return DeepMovingDotPredictor(
         grid_size=grid_size,
         channels=1,
         hidden_size=hidden_size,
         hidden_layer_count=1,
+        hidden_spatial_sides=hidden_sides,
         seed=seed,
         bias_proportional_gain=4.5e-3,
         bias_integral_gain=4.5e-4,

@@ -13,7 +13,10 @@ import torch
 from PIL import Image, ImageDraw
 from torch import Tensor
 
-from experiments.moving_dot.deep import DeepMovingDotPredictor
+from experiments.moving_dot.deep import (
+    DeepMovingDotPredictor,
+    square_hidden_sides,
+)
 from experiments.video.data import iter_clips
 
 
@@ -391,11 +394,13 @@ def main() -> None:
             max_clips=args.max_test_clips,
         )
     ]
+    hidden_sides = square_hidden_sides(args.hidden_size, args.hidden_layers)
     model = DeepMovingDotPredictor(
         grid_size=args.thumbnail_size,
         channels=args.channels,
         hidden_size=args.hidden_size,
         hidden_layer_count=args.hidden_layers,
+        hidden_spatial_sides=hidden_sides,
         inhibitory_fraction=args.inhibitory_fraction,
         local_connectivity_fraction=args.local_connectivity,
         local_connectivity_sigma=args.local_connectivity_sigma,

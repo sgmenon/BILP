@@ -61,6 +61,36 @@ all currently harmful dendrites before updating them. It may still be useful
 where fixed locality is inappropriate or a later task benefits substantially
 from online competitive rewiring.
 
+## Contribution-weighted inverse replay
+
+The earlier deep correction reconstructed a desired source activation by
+approximately inverting each active downstream edge. For recorded contribution
+$q_{ij}$ and allocation
+
+$$
+\alpha_{ij}=\frac{q_{ij}}{\sum_k q_{kj}},
+$$
+
+the edge received a desired contribution and requested
+
+$$
+x_{i\leftarrow j}^*=\frac{q_{ij}^*+b_{ij}}{w_{ij}}.
+$$
+
+Requests reaching the same source were combined by an allocation-weighted
+average. Edges at or below the minimum weight were excluded because they could
+not be inverted safely.
+
+This strategy remains useful as a conceptual target-propagation comparison,
+but it is not part of the active implementation. Its reconstructed correction
+depends on downstream weights that are initially poor, and division by small
+weights amplifies noise. In the matched width-512 two-dot experiment,
+depth-three inverse replay peaked at `18.4%` granule score and became
+non-finite after 40,000 observations. Plasticity replay remained finite,
+reached `25.3%`, and no longer required the inverse code path or CLI strategy
+switch. On the simpler moving-dot task, both reached `99.4%` at 50,000
+observations, with plasticity replay converging more slowly.
+
 ## Pacemaker drive
 
 A later experiment may add a small class of tonic or oscillatory source

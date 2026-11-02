@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from argparse import ArgumentParser
 from dataclasses import dataclass
-from math import ceil
+from math import ceil, isqrt
 from time import perf_counter
 
 import torch
@@ -25,6 +25,7 @@ from torch import Tensor
 
 from experiments.common.adaptive_correction import PICorrection
 from experiments.common.sparse_connections import SparseConnectionLayer
+from experiments.common.temporal import TemporalDifferenceLayer
 from experiments.moving_dot.shallow import (
     advance,
     frame_from_state,
@@ -47,6 +48,73 @@ def apply_soft_weight_update_(
         minimum_weight
     )
     weight.copy_(updated)
+
+
+def linear_hidden_widths(
+    input_width: int,
+    output_width: int,
+    peak_width: int,
+    layer_count: int,
+) -> tuple[int, ...]:
+    """Linearly expand to the middle layer(s), then contract to the output."""
+    if min(input_width, output_width, peak_width, layer_count) < 1:
+        raise ValueError("Widths and layer count must be positive")
+    if peak_width < max(input_width, output_width):
+        raise ValueError("Peak width must be at least the input and output widths")
+    if layer_count == 1:
+        return (peak_width,)
+    if layer_count == 2:
+        return (peak_width, peak_width)
+    left_peak = (layer_count - 1) // 2
+    right_peak = layer_count // 2
+    widths: list[int] = []
+    for index in range(layer_count):
+        if index <= left_peak:
+            fraction = index / max(left_peak, 1)
+            value = input_width + fraction * (peak_width - input_width)
+        else:
+            fraction = (index - right_peak) / max(
+                layer_count - 1 - right_peak,
+                1,
+            )
+            value = peak_width + fraction * (output_width - peak_width)
+        widths.append(max(2, 2 * round(value / 2)))
+    return tuple(widths)
+
+
+def contracting_hidden_sides(
+    output_side: int,
+    peak_side: int,
+    layer_count: int,
+) -> tuple[int, ...]:
+    """Start at peak spatial resolution and contract toward the output."""
+    if min(output_side, peak_side, layer_count) < 1:
+        raise ValueError("Sides and layer count must be positive")
+    if peak_side < output_side:
+        raise ValueError("Peak side must be at least the output side")
+    if layer_count == 1:
+        return (peak_side,)
+    return tuple(
+        round(peak_side + index / (layer_count - 1) * (output_side - peak_side))
+        for index in range(layer_count)
+    )
+
+
+def square_hidden_sides(
+    approximate_neurons: int,
+    layer_count: int,
+) -> tuple[int, ...]:
+    """Convert an approximate per-layer neuron count to constant square sides."""
+    if approximate_neurons < 1 or layer_count < 1:
+        raise ValueError("Neuron count and layer count must be positive")
+    lower = isqrt(approximate_neurons)
+    upper = lower + 1
+    side = (
+        upper
+        if upper**2 - approximate_neurons < approximate_neurons - lower**2
+        else lower
+    )
+    return (side,) * layer_count
 
 
 @dataclass(frozen=True)
@@ -101,6 +169,8 @@ class DeepMovingDotPredictor:
         channels: int = 1,
         hidden_size: int = 300,
         hidden_layer_count: int = 2,
+        hidden_widths: tuple[int, ...] | None = None,
+        hidden_spatial_sides: tuple[int, ...] | None = None,
         seed: int = 3,
         temporal_residual_gain: float = 1.0,
         weight_learning_rate: float = 5e-2,
@@ -114,7 +184,6 @@ class DeepMovingDotPredictor:
         local_connectivity_scope: str = "hidden",
         minimum_weight: float = 1e-4,
         update_hidden: bool = True,
-        replay_strategy: str = "plasticity",
         pixel_residual_input: bool = False,
         current_frame_input: bool = False,
     ) -> None:
@@ -124,8 +193,30 @@ class DeepMovingDotPredictor:
             raise ValueError("channels must be positive")
         if hidden_size < 1:
             raise ValueError("Hidden size must be positive")
-        if hidden_size % 2:
-            raise ValueError("Hidden size must be even for paired temporal features")
+        if hidden_widths is not None and hidden_spatial_sides is not None:
+            raise ValueError("Choose hidden widths or hidden spatial sides")
+        if hidden_spatial_sides is not None:
+            if len(hidden_spatial_sides) != hidden_layer_count:
+                raise ValueError("Need one spatial side for every hidden layer")
+            if min(hidden_spatial_sides) < 1:
+                raise ValueError("Hidden spatial sides must be positive")
+            first_multiplier = 1 if pixel_residual_input or current_frame_input else 2
+            hidden_widths = (
+                first_multiplier * hidden_spatial_sides[0] ** 2,
+                *(side**2 for side in hidden_spatial_sides[1:]),
+            )
+        elif hidden_widths is None:
+            hidden_widths = (hidden_size,) * hidden_layer_count
+        if len(hidden_widths) != hidden_layer_count:
+            raise ValueError("Need one width for every hidden layer")
+        if min(hidden_widths) < 1:
+            raise ValueError("Hidden widths must be positive")
+        if (
+            not pixel_residual_input
+            and not current_frame_input
+            and hidden_widths[0] % 2
+        ):
+            raise ValueError("First hidden width must be even for temporal pairs")
         if pixel_residual_input and current_frame_input:
             raise ValueError("Choose either pixel residual or current-frame input")
         if temporal_residual_gain <= 0:
@@ -141,8 +232,6 @@ class DeepMovingDotPredictor:
             raise ValueError("Local connectivity sigma must be positive")
         if local_connectivity_scope not in {"all", "hidden"}:
             raise ValueError("Local connectivity scope must be 'all' or 'hidden'")
-        if replay_strategy not in {"inverse", "plasticity"}:
-            raise ValueError("Unknown replay strategy")
         generator = torch.Generator().manual_seed(seed)
         self.grid_size = grid_size
         self.channels = channels
@@ -157,8 +246,26 @@ class DeepMovingDotPredictor:
         self.direct_first_hidden = pixel_residual_input or current_frame_input
         self.input_size = self.pixel_count * (2 if pixel_residual_input else 1)
         self.hidden_size = hidden_size
+        self.hidden_widths = tuple(hidden_widths)
+        self.hidden_spatial_sides = (
+            None if hidden_spatial_sides is None else tuple(hidden_spatial_sides)
+        )
+        self.hidden_spatial_shapes = (
+            None
+            if self.hidden_spatial_sides is None
+            else (
+                (
+                    self.hidden_spatial_sides[0],
+                    self.hidden_spatial_sides[0],
+                    1 if self.direct_first_hidden else 2,
+                ),
+                *((side, side, 1) for side in self.hidden_spatial_sides[1:]),
+            )
+        )
         self.first_raw_size = (
-            hidden_size if self.direct_first_hidden else hidden_size // 2
+            self.hidden_widths[0]
+            if self.direct_first_hidden
+            else self.hidden_widths[0] // 2
         )
         self.hidden_layer_count = hidden_layer_count
         self.output_size = 2 * self.pixel_count
@@ -178,7 +285,6 @@ class DeepMovingDotPredictor:
         self.local_connectivity_scope = local_connectivity_scope
         self.minimum_weight = minimum_weight
         self.update_hidden = update_hidden
-        self.replay_strategy = replay_strategy
         self.initial_active_fan_in: tuple[float, ...] = ()
 
         hidden_arguments = {
@@ -196,11 +302,11 @@ class DeepMovingDotPredictor:
             )
         ]
         self.hidden_layer_indices = [0]
-        for _ in range(1, hidden_layer_count):
+        for stage in range(1, hidden_layer_count):
             self.layers.append(
                 SparseConnectionLayer(
-                    hidden_size,
-                    hidden_size,
+                    self.hidden_widths[stage - 1],
+                    self.hidden_widths[stage],
                     generator=generator,
                     **hidden_arguments,
                 )
@@ -208,7 +314,7 @@ class DeepMovingDotPredictor:
             self.hidden_layer_indices.append(len(self.layers) - 1)
         self.layers.append(
             SparseConnectionLayer(
-                hidden_size,
+                self.hidden_widths[-1],
                 self.output_size,
                 generator=generator,
                 weight_low=0.08,
@@ -221,7 +327,7 @@ class DeepMovingDotPredictor:
         type_generator = torch.Generator().manual_seed(seed + 1_000_003)
         hidden_target_sizes = [
             self.first_raw_size,
-            *([hidden_size] * (hidden_layer_count - 1)),
+            *self.hidden_widths[1:],
         ]
         inhibitory_masks: list[Tensor] = []
         for neuron_count in hidden_target_sizes:
@@ -288,6 +394,7 @@ class DeepMovingDotPredictor:
             PICorrection(layer.edge_count, **controller_arguments)
             for layer in self.layers
         ]
+        self._integrals_advanced = False
         self.activity_counts = [
             torch.zeros(layer.edge_count, dtype=torch.int64) for layer in self.layers
         ]
@@ -322,6 +429,13 @@ class DeepMovingDotPredictor:
         generator: torch.Generator,
     ) -> Tensor:
         """Sample a fixed edge budget around proportional Gaussian centers."""
+        if self.hidden_spatial_sides is not None:
+            return self._spatial_connection_mask(
+                layer_index,
+                fraction,
+                sigma,
+                generator,
+            )
         layer = self.layers[layer_index]
         pair_mask = torch.zeros(
             layer.target_count,
@@ -386,6 +500,98 @@ class DeepMovingDotPredictor:
             for source in range(layer.source_count):
                 distance = (target_position - source_position[source]).abs()
                 probability = torch.exp(-(distance.square()) / (2 * sigma**2))
+                selected = torch.multinomial(
+                    probability,
+                    min(neighbor_count, layer.target_count),
+                    replacement=False,
+                    generator=generator,
+                )
+                pair_mask[selected, source] = True
+        return pair_mask[layer.target_index, layer.source_index]
+
+    @staticmethod
+    def _grid_coordinates(
+        height: int,
+        width: int,
+        channels: int,
+    ) -> Tensor:
+        """Return normalized Cartesian coordinates for channel-interleaved cells."""
+        spatial_index = torch.arange(height * width * channels) // channels
+        y = spatial_index // width
+        x = spatial_index % width
+        return torch.stack(
+            [
+                (y.to(torch.float32) + 0.5) / height,
+                (x.to(torch.float32) + 0.5) / width,
+            ],
+            dim=1,
+        )
+
+    def _spatial_connection_mask(
+        self,
+        layer_index: int,
+        fraction: float,
+        sigma: float,
+        generator: torch.Generator,
+    ) -> Tensor:
+        """Sample fixed-fan-out edges from a Cartesian Gaussian neighborhood."""
+        if self.hidden_spatial_sides is None or self.hidden_spatial_shapes is None:
+            raise RuntimeError("Spatial connectivity requires hidden spatial sides")
+        layer = self.layers[layer_index]
+        pair_mask = torch.zeros(
+            layer.target_count,
+            layer.source_count,
+            dtype=torch.bool,
+        )
+        if layer_index == 0:
+            input_channels = self.channels * (2 if self.pixel_residual_input else 1)
+            source_coordinates = self._grid_coordinates(
+                self.grid_size,
+                self.grid_size,
+                input_channels,
+            )
+        else:
+            source_coordinates = self._grid_coordinates(
+                *self.hidden_spatial_shapes[layer_index - 1],
+            )
+
+        if layer_index == self.output_layer_index:
+            base_target_coordinates = self._grid_coordinates(
+                self.grid_size,
+                self.grid_size,
+                self.channels,
+            )
+            total_neighbors = max(1, ceil(fraction * layer.target_count))
+            first_group = (total_neighbors + 1) // 2
+            neighbors_per_group = [first_group, total_neighbors - first_group]
+            for source in range(layer.source_count):
+                distance_squared = (
+                    (base_target_coordinates - source_coordinates[source])
+                    .square()
+                    .sum(dim=1)
+                )
+                probability = torch.exp(-distance_squared / (2 * sigma**2))
+                for group, neighbor_count in enumerate(neighbors_per_group):
+                    if neighbor_count == 0:
+                        continue
+                    selected = torch.multinomial(
+                        probability,
+                        min(neighbor_count, self.pixel_count),
+                        replacement=False,
+                        generator=generator,
+                    )
+                    pair_mask[2 * selected + group, source] = True
+        else:
+            side = self.hidden_spatial_sides[layer_index]
+            target_coordinates = self._grid_coordinates(side, side, 1)
+            neighbor_count = max(1, ceil(fraction * layer.target_count))
+            for source in range(layer.source_count):
+                distance_squared = (
+                    (target_coordinates - source_coordinates[source])
+                    .square()
+                    .sum(dim=1)
+                )
+                probability = torch.exp(-distance_squared / (2 * sigma**2))
                 selected = torch.multinomial(
                     probability,
                     min(neighbor_count, layer.target_count),
@@ -481,6 +687,7 @@ class DeepMovingDotPredictor:
         self.previous_first_raw = raw.clone()
 
     def forward(self, current_frame: Tensor) -> DeepVideoRecord:
+        self._integrals_advanced = False
         current_input = current_frame.flatten()
         if self.pixel_residual_input:
             input_change = current_input - self.previous_input_frame
@@ -514,16 +721,11 @@ class DeepMovingDotPredictor:
             edge_active.append(active)
             edge_contribution.append(contribution)
             if stage == 0 and not self.direct_first_hidden:
-                temporal_change = self.temporal_residual_gain * (
-                    raw - previous_first_raw
+                state = TemporalDifferenceLayer.forward(
+                    raw,
+                    previous_first_raw,
+                    gain=self.temporal_residual_gain,
                 )
-                state = torch.stack(
-                    [
-                        torch.relu(temporal_change),
-                        torch.relu(-temporal_change),
-                    ],
-                    dim=1,
-                ).flatten()
                 self.previous_first_raw = raw.clone()
             else:
                 state = raw
@@ -757,79 +959,6 @@ class DeepMovingDotPredictor:
             median_scales.append(float(target_scale.median().item()))
         return tuple(median_scales)
 
-    def backward(
-        self,
-        layer_index: int,
-        desired_target: Tensor,
-        recorded_contribution: Tensor,
-        recorded_source: Tensor | None = None,
-    ) -> Tensor:
-        """Approximate the source state that would produce desired_target."""
-        layer = self.layers[layer_index]
-        low_gain = layer.weight <= self.minimum_weight
-        invertible = (recorded_contribution > 0) & (~low_gain)
-        invertible_contribution = recorded_contribution * invertible
-        target_contribution = torch.zeros(
-            layer.target_count,
-            dtype=desired_target.dtype,
-            device=desired_target.device,
-        )
-        target_contribution.scatter_add_(
-            0,
-            layer.target_index,
-            invertible_contribution,
-        )
-        allocation = invertible_contribution / target_contribution[
-            layer.target_index
-        ].clamp_min(1e-12)
-        edge_sign = self._edge_sign(layer_index)
-        current_target = torch.zeros_like(desired_target)
-        current_target.scatter_add_(
-            0,
-            layer.target_index,
-            edge_sign * invertible_contribution,
-        )
-        current_target.relu_()
-        target_delta = desired_target - current_target
-        if torch.all(edge_sign > 0):
-            # Preserve the original positive-only calculation exactly.
-            desired_edge_contribution = allocation * desired_target[layer.target_index]
-        else:
-            desired_edge_contribution = (
-                invertible_contribution
-                + edge_sign * allocation * target_delta[layer.target_index]
-            )
-            desired_edge_contribution.clamp_(min=0.0)
-        source_request = torch.zeros_like(recorded_contribution)
-        source_request[invertible] = (
-            desired_edge_contribution[invertible] + layer.bias[invertible]
-        ) / layer.weight[invertible]
-
-        desired_source_sum = torch.zeros(
-            layer.source_count,
-            dtype=desired_target.dtype,
-            device=desired_target.device,
-        )
-        desired_source_weight = torch.zeros_like(desired_source_sum)
-        desired_source_sum.scatter_add_(
-            0,
-            layer.source_index,
-            source_request * allocation,
-        )
-        desired_source_weight.scatter_add_(
-            0,
-            layer.source_index,
-            allocation,
-        )
-        desired_source = desired_source_sum / desired_source_weight.clamp_min(1e-12)
-        if recorded_source is not None:
-            desired_source = torch.where(
-                desired_source_weight > 0,
-                desired_source,
-                recorded_source,
-            )
-        return desired_source
-
     def _source_request_from_plasticity(
         self,
         layer_index: int,
@@ -874,14 +1003,11 @@ class DeepMovingDotPredictor:
         desired_first_hidden: Tensor,
         previous_first_raw: Tensor,
     ) -> Tensor:
-        gain = self.temporal_residual_gain
-        desired_pairs = desired_first_hidden.reshape(
-            self.first_raw_size,
-            2,
-        )
-        positive = desired_pairs[:, 0]
-        negative = desired_pairs[:, 1]
-        return (previous_first_raw + (positive - negative) / gain).clamp_min(0.0)
+        return TemporalDifferenceLayer.inverse(
+            desired_first_hidden,
+            previous_first_raw,
+            gain=self.temporal_residual_gain,
+        ).clamp_min(0.0)
 
     def _update_layer(
         self,
@@ -921,12 +1047,19 @@ class DeepMovingDotPredictor:
         )
         return weight_update
 
+    def _ensure_integrals_advanced(self) -> None:
+        if not getattr(self, "_integrals_advanced", False):
+            for controller in self.bias_controllers:
+                controller.advance_cycle()
+            self._integrals_advanced = True
+
     def correct(
         self,
         record: DeepVideoRecord,
         target_delta: Tensor,
     ) -> Tensor:
         """Use direct output error, then invert only between hidden layers."""
+        self._ensure_integrals_advanced()
         flat_target = target_delta.flatten()
         error = flat_target - record.predicted_delta.flatten()
 
@@ -991,23 +1124,14 @@ class DeepMovingDotPredictor:
 
             if stage > 0:
                 recorded_source = self._recorded_source(record, layer_index)
-                if (
-                    getattr(self, "replay_strategy", "inverse") == "plasticity"
-                    and requested_weight_update is not None
-                ):
+                if requested_weight_update is not None:
                     desired_target = self._source_request_from_plasticity(
                         layer_index,
                         recorded_source,
                         requested_weight_update,
                     )
                 else:
-                    replay_contribution = record.edge_contribution[layer_index]
-                    desired_target = self.backward(
-                        layer_index,
-                        desired_hidden,
-                        replay_contribution,
-                        recorded_source,
-                    )
+                    desired_target = recorded_source
 
         for index, active in enumerate(record.edge_active):
             self.activity_counts[index] += active.to(torch.int64)
@@ -1092,6 +1216,7 @@ class DeepMovingDotPredictor:
         desired_hidden: tuple[Tensor, ...],
     ) -> None:
         """Apply side-readout requests through the predictive hidden stack."""
+        self._ensure_integrals_advanced()
         if len(desired_hidden) != self.hidden_layer_count:
             raise ValueError("Need one desired state for every predictive hidden layer")
         propagated: Tensor | None = None
@@ -1127,22 +1252,14 @@ class DeepMovingDotPredictor:
                 )
             if stage > 0:
                 recorded_source = self._recorded_source(record, layer_index)
-                if (
-                    getattr(self, "replay_strategy", "inverse") == "plasticity"
-                    and requested_weight_update is not None
-                ):
+                if requested_weight_update is not None:
                     propagated = self._source_request_from_plasticity(
                         layer_index,
                         recorded_source,
                         requested_weight_update,
                     )
                 else:
-                    propagated = self.backward(
-                        layer_index,
-                        combined_desired,
-                        record.edge_contribution[layer_index],
-                        recorded_source,
-                    )
+                    propagated = recorded_source
 
     def prune_inactive(
         self,
@@ -1404,11 +1521,10 @@ def run_online_experiment(
     observations: int = 10_000,
     hidden_size: int = 300,
     hidden_layer_count: int = 2,
-    inhibitory_fraction: float = 0.0,
+    inhibitory_fraction: float = 0.1,
     local_connectivity_fraction: float = 0.1,
     local_connectivity_sigma: float | None = None,
-    local_connectivity_scope: str = "all",
-    replay_strategy: str = "plasticity",
+    local_connectivity_scope: str = "hidden",
     update_hidden: bool = True,
     pruning_interval: int | None = None,
     minimum_activity_rate: float = 0.001,
@@ -1430,7 +1546,6 @@ def run_online_experiment(
         local_connectivity_fraction=local_connectivity_fraction,
         local_connectivity_sigma=local_connectivity_sigma,
         local_connectivity_scope=local_connectivity_scope,
-        replay_strategy=replay_strategy,
         minimum_weight=minimum_weight,
         update_hidden=update_hidden,
     )
@@ -1499,13 +1614,13 @@ def run_online_experiment(
 def main() -> None:
     parser = ArgumentParser()
     parser.add_argument("--observations", type=int, default=10_000)
-    parser.add_argument("--hidden-size", type=int, default=200)
+    parser.add_argument("--hidden-size", type=int, default=300)
     parser.add_argument("--hidden-layers", type=int, default=2)
     parser.add_argument("--inhibitory-fraction", type=float, default=0.06)
     parser.add_argument(
         "--local-connectivity",
         type=float,
-        default=0.05,
+        default=0.06,
         help="fraction of learned edges retained per source neuron",
     )
     parser.add_argument(
@@ -1523,11 +1638,6 @@ def main() -> None:
     parser.add_argument("--no-pruning", action="store_true")
     parser.add_argument("--minimum-activity-rate", type=float, default=0.001)
     parser.add_argument("--minimum-weight", type=float, default=1e-3)
-    parser.add_argument(
-        "--replay-strategy",
-        choices=["inverse", "plasticity"],
-        default="plasticity",
-    )
     parser.add_argument("--freeze-hidden", action="store_true")
     parser.add_argument(
         "--no-normalize-hidden-active-fan-in",
@@ -1545,7 +1655,6 @@ def main() -> None:
         local_connectivity_fraction=args.local_connectivity,
         local_connectivity_sigma=args.local_connectivity_sigma,
         local_connectivity_scope=args.local_connectivity_scope,
-        replay_strategy=args.replay_strategy,
         update_hidden=not args.freeze_hidden,
         pruning_interval=(None if args.no_pruning else args.pruning_interval),
         minimum_activity_rate=args.minimum_activity_rate,
@@ -1571,7 +1680,6 @@ def main() -> None:
         )
     )
     print(f"Hidden updates:        {model.update_hidden}")
-    print(f"Replay strategy:       {model.replay_strategy}")
     if model.initial_active_fan_in:
         print(
             "Initial active fan-in: "

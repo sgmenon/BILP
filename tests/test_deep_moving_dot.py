@@ -1,9 +1,11 @@
 import torch
 
-from experiments.common.sparse_connections import SparseConnectionLayer
 from experiments.moving_dot.deep import (
     DeepMovingDotPredictor,
     apply_soft_weight_update_,
+    contracting_hidden_sides,
+    linear_hidden_widths,
+    square_hidden_sides,
 )
 from experiments.moving_dot.shallow import (
     DotState,
@@ -21,6 +23,89 @@ def test_soft_weight_depression_preserves_trainable_positive_weight() -> None:
     assert torch.isclose(weight[0], 0.5 * torch.exp(torch.tensor(-0.02)))
     assert weight[1] >= 1e-4
     assert torch.isclose(weight[2], torch.tensor(0.7))
+
+
+def test_integrals_decay_once_when_two_corrections_share_a_cycle() -> None:
+    model = DeepMovingDotPredictor(
+        grid_size=2,
+        hidden_size=8,
+        hidden_layer_count=2,
+        bias_proportional_gain=0.0,
+        bias_integral_gain=0.0,
+        bias_integral_decay=0.5,
+    )
+    for controller in model.bias_controllers:
+        controller.integral.fill_(2.0)
+    previous = torch.zeros(2, 2)
+    current = torch.ones(2, 2)
+    model.prime_state(previous)
+    record = model.forward(current)
+
+    model.correct_hidden_requests(record, record.hidden)
+    model.correct(record, record.predicted_delta)
+
+    assert all(
+        torch.equal(controller.integral, torch.ones_like(controller.integral))
+        for controller in model.bias_controllers
+    )
+
+
+def test_linear_hidden_widths_peak_in_middle_layers() -> None:
+    assert linear_hidden_widths(256, 512, 1024, 5) == (
+        256,
+        640,
+        1024,
+        768,
+        512,
+    )
+    assert linear_hidden_widths(256, 512, 1024, 4) == (
+        256,
+        1024,
+        1024,
+        512,
+    )
+    assert linear_hidden_widths(256, 512, 1024, 2) == (1024, 1024)
+
+
+def test_contracting_hidden_sides_descend_from_peak_to_output() -> None:
+    assert contracting_hidden_sides(16, 32, 5) == (32, 28, 24, 20, 16)
+    assert contracting_hidden_sides(16, 31, 4) == (31, 26, 21, 16)
+    assert contracting_hidden_sides(16, 31, 2) == (31, 16)
+
+
+def test_square_hidden_sides_preserve_approximate_capacity() -> None:
+    assert square_hidden_sides(2_000, 3) == (45, 45, 45)
+    assert square_hidden_sides(1_024, 2) == (32, 32)
+
+
+def test_spatial_hidden_sides_derive_temporal_widths() -> None:
+    model = DeepMovingDotPredictor(
+        grid_size=4,
+        hidden_layer_count=3,
+        hidden_spatial_sides=(4, 5, 4),
+    )
+
+    assert model.hidden_widths == (32, 25, 16)
+    assert model.hidden_spatial_shapes == (
+        (4, 4, 2),
+        (5, 5, 1),
+        (4, 4, 1),
+    )
+    assert [layer.target_count for layer in model.layers] == [16, 25, 16, 32]
+
+
+def test_hidden_layers_accept_variable_widths() -> None:
+    widths = (16, 24, 32, 20)
+    model = DeepMovingDotPredictor(
+        grid_size=2,
+        hidden_size=32,
+        hidden_layer_count=len(widths),
+        hidden_widths=widths,
+    )
+
+    assert model.hidden_widths == widths
+    assert [layer.source_count for layer in model.layers] == [4, 16, 24, 32, 20]
+    assert [layer.target_count for layer in model.layers] == [8, 24, 32, 20, 8]
 
 
 def test_hidden_depth_is_configurable_and_layers_share_initial_ranges() -> None:
@@ -157,7 +242,7 @@ def test_optional_fan_in_scaling_preserves_gates_and_scales_deep_contributions()
     )
 
 
-def test_fan_in_scaling_does_not_scale_inverse_replay_updates() -> None:
+def test_fan_in_scaling_does_not_scale_weight_updates() -> None:
     model = DeepMovingDotPredictor(
         hidden_size=200,
         hidden_layer_count=2,
@@ -297,95 +382,11 @@ def test_bias_calibration_sets_thresholds_from_source_quantiles() -> None:
     )
 
 
-def test_backward_allocates_target_and_inverts_active_edges() -> None:
-    model = DeepMovingDotPredictor(
-        grid_size=1,
-        hidden_size=2,
-        hidden_layer_count=1,
-    )
-    model.layers[0] = SparseConnectionLayer(
-        2,
-        1,
-        generator=torch.Generator().manual_seed(2),
-        weight_low=1.0,
-        weight_high=1.0,
-        bias_low=0.0,
-        bias_high=0.0,
-    )
-    layer = model.layers[0]
-    layer.weight = torch.tensor([1.0, 2.0])
-    layer.bias = torch.tensor([0.5, 0.5])
-
-    desired_source = model.backward(
-        0,
-        torch.tensor([5.0]),
-        torch.tensor([1.0, 3.0]),
-    )
-    reconstructed, _ = layer.forward(desired_source)
-
-    assert torch.allclose(
-        desired_source,
-        torch.tensor([1.75, 2.125]),
-    )
-    assert torch.allclose(reconstructed, torch.tensor([5.0]))
-
-
-def test_backward_preserves_low_gain_and_reallocates_target() -> None:
-    model = DeepMovingDotPredictor(
-        grid_size=1,
-        hidden_size=2,
-        hidden_layer_count=1,
-    )
-    model.layers[0] = SparseConnectionLayer(
-        2,
-        1,
-        generator=torch.Generator().manual_seed(3),
-        weight_low=1.0,
-        weight_high=1.0,
-        bias_low=0.0,
-        bias_high=0.0,
-    )
-    layer = model.layers[0]
-    layer.weight = torch.tensor([1e-6, 2.0])
-    layer.bias = torch.tensor([0.5, 0.5])
-
-    desired_source = model.backward(
-        0,
-        torch.tensor([5.0]),
-        torch.tensor([1.0, 3.0]),
-    )
-    reconstructed, _ = layer.forward(desired_source)
-
-    assert torch.equal(desired_source[:1], torch.tensor([0.0]))
-    assert torch.allclose(desired_source[1:], torch.tensor([2.75]))
-    assert torch.isclose(layer.weight[0], torch.tensor(1e-6))
-    assert torch.allclose(reconstructed, torch.tensor([5.0]))
-
-
-def test_backward_preserves_unconstrained_recorded_sources() -> None:
-    model = DeepMovingDotPredictor(
-        grid_size=1,
-        hidden_size=2,
-        hidden_layer_count=1,
-    )
-    recorded_source = torch.tensor([2.0, 3.0])
-
-    desired_source = model.backward(
-        0,
-        torch.tensor([5.0]),
-        torch.zeros(model.layers[0].edge_count),
-        recorded_source,
-    )
-
-    assert torch.equal(desired_source, recorded_source)
-
-
 def test_plasticity_replay_recovers_pre_learning_rate_signal() -> None:
     model = DeepMovingDotPredictor(
         grid_size=1,
         hidden_size=2,
         hidden_layer_count=2,
-        replay_strategy="plasticity",
     )
     desired_source = model._source_request_from_plasticity(
         1,
@@ -457,23 +458,6 @@ def test_scene_homeostasis_moves_neurons_toward_target_activity() -> None:
     )
     assert first.weight[0] < first_weight[0]
     assert first.weight[1] > first_weight[1]
-
-
-def test_one_hidden_layer_does_not_use_inverse_replay() -> None:
-    model = DeepMovingDotPredictor(
-        hidden_layer_count=1,
-    )
-    generator = torch.Generator().manual_seed(37)
-    previous, current, next_frame = sample_transition(generator, 6)
-
-    def fail_if_called(*args: object, **kwargs: object) -> torch.Tensor:
-        raise AssertionError("one hidden layer must not replay an inverse")
-
-    model.backward = fail_if_called  # type: ignore[method-assign]
-    model.correct(
-        model.record_from_pair(previous, current),
-        next_frame - current,
-    )
 
 
 def test_frozen_hidden_control_updates_only_output_layer() -> None:
@@ -663,6 +647,50 @@ def test_gaussian_local_topology_has_fixed_sparse_edge_budget() -> None:
         targets = output.target_index[output.source_index == source]
         assert torch.count_nonzero(targets % 2 == 0) == 4
         assert torch.count_nonzero(targets % 2 == 1) == 4
+
+
+def test_cartesian_local_topology_has_fixed_sparse_edge_budget() -> None:
+    model = DeepMovingDotPredictor(
+        grid_size=4,
+        hidden_layer_count=2,
+        hidden_spatial_sides=(4, 5),
+        local_connectivity_fraction=0.2,
+        local_connectivity_sigma=0.1,
+        local_connectivity_scope="all",
+    )
+
+    assert [layer.edge_count for layer in model.layers] == [64, 160, 175]
+    for layer, expected_fan_out in zip(model.layers, [4, 5, 7]):
+        fan_out = torch.bincount(
+            layer.source_index,
+            minlength=layer.source_count,
+        )
+        assert torch.all(fan_out == expected_fan_out)
+
+
+def test_cartesian_coordinates_keep_channels_at_same_location() -> None:
+    coordinates = DeepMovingDotPredictor._grid_coordinates(2, 3, 2)
+
+    assert coordinates.shape == (12, 2)
+    assert torch.equal(coordinates[0], coordinates[1])
+    assert torch.equal(coordinates[2], coordinates[3])
+    assert not torch.equal(coordinates[1], coordinates[2])
+
+
+def test_cartesian_locality_selects_same_pixel_at_narrow_sigma() -> None:
+    model = DeepMovingDotPredictor(
+        grid_size=4,
+        hidden_layer_count=1,
+        hidden_spatial_sides=(4,),
+        local_connectivity_fraction=1 / 16,
+        local_connectivity_sigma=1e-3,
+        local_connectivity_scope="all",
+    )
+    first = model.layers[0]
+
+    for source in range(first.source_count):
+        targets = first.target_index[first.source_index == source]
+        assert targets.tolist() == [source]
 
 
 def test_gaussian_local_topology_is_seeded_but_not_fixed() -> None:

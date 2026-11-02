@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from math import isqrt
 
 import torch
 from torch import Tensor
 
 from experiments.common.adaptive_correction import PICorrection
 from experiments.common.sparse_connections import SparseConnectionLayer
+from experiments.common.temporal import TemporalDifferenceLayer
 from experiments.moving_dot.deep import (
     DeepMovingDotPredictor,
     DeepVideoRecord,
@@ -23,6 +25,9 @@ class TaskReadoutRecord:
     tap_active: tuple[Tensor, ...]
     tap_contribution: tuple[Tensor, ...]
     combined: Tensor
+    previous_combined: Tensor
+    temporal_combined: Tensor
+    output_source: Tensor
     output: Tensor
     output_active: Tensor
     output_contribution: Tensor
@@ -40,11 +45,13 @@ class LayerTapReadout:
     def __init__(
         self,
         hidden_layer_count: int,
-        hidden_size: int,
+        hidden_size: int | tuple[int, ...],
         *,
         tap_size: int = 10,
         output_size: int = 2,
         microcolumn_size: int = 16,
+        hidden_spatial_shapes: tuple[tuple[int, int, int], ...] | None = None,
+        temporal_output_indices: tuple[int, ...] = (),
         seed: int = 101,
         weight_learning_rate: float = 5e-2,
         bias_proportional_gain: float = 1.5e-3,
@@ -53,10 +60,17 @@ class LayerTapReadout:
         bias_integral_limit: float = 20.0,
         minimum_weight: float = 1e-4,
     ) -> None:
+        hidden_sizes = (
+            (hidden_size,) * hidden_layer_count
+            if isinstance(hidden_size, int)
+            else tuple(hidden_size)
+        )
+        if len(hidden_sizes) != hidden_layer_count:
+            raise ValueError("Need one readout width for every hidden layer")
         if (
             min(
                 hidden_layer_count,
-                hidden_size,
+                *hidden_sizes,
                 tap_size,
                 output_size,
                 microcolumn_size,
@@ -66,18 +80,52 @@ class LayerTapReadout:
             raise ValueError("layer, hidden, tap, and output sizes must be positive")
         if minimum_weight < 0:
             raise ValueError("minimum_weight must be nonnegative")
+        if any(index < 0 or index >= output_size for index in temporal_output_indices):
+            raise ValueError("Temporal output index is outside the embedding")
+        if hidden_spatial_shapes is not None:
+            if len(hidden_spatial_shapes) != hidden_layer_count:
+                raise ValueError("Need one spatial shape for every task tap")
+            if any(
+                height * width * channels != hidden_width
+                for (height, width, channels), hidden_width in zip(
+                    hidden_spatial_shapes,
+                    hidden_sizes,
+                )
+            ):
+                raise ValueError("Spatial shapes must match hidden widths")
+            tile_side = isqrt(microcolumn_size)
+            if tile_side**2 != microcolumn_size:
+                raise ValueError("Spatial microcolumn size must be a square tile area")
+        else:
+            tile_side = 0
         generator = torch.Generator().manual_seed(seed)
         self.hidden_layer_count = hidden_layer_count
-        self.hidden_size = hidden_size
+        self.hidden_sizes = hidden_sizes
+        self.hidden_size = hidden_sizes[0]
         self.tap_size = tap_size
         self.output_size = output_size
         self.microcolumn_size = microcolumn_size
-        self.pooled_size = (hidden_size + microcolumn_size - 1) // microcolumn_size
+        self.hidden_spatial_shapes = hidden_spatial_shapes
+        self.spatial_tile_side = tile_side
+        self.temporal_output_indices = tuple(sorted(set(temporal_output_indices)))
+        if hidden_spatial_shapes is None:
+            self.pooled_sizes = tuple(
+                (width + microcolumn_size - 1) // microcolumn_size
+                for width in hidden_sizes
+            )
+        else:
+            self.pooled_sizes = tuple(
+                ((height + tile_side - 1) // tile_side)
+                * ((width + tile_side - 1) // tile_side)
+                * channels
+                for height, width, channels in hidden_spatial_shapes
+            )
+        self.pooled_size = self.pooled_sizes[0]
         self.weight_learning_rate = weight_learning_rate
         self.minimum_weight = minimum_weight
         self.tap_layers = [
             SparseConnectionLayer(
-                self.pooled_size,
+                pooled_size,
                 tap_size,
                 generator=generator,
                 weight_low=0.08,
@@ -85,10 +133,14 @@ class LayerTapReadout:
                 bias_low=0.005,
                 bias_high=0.02,
             )
-            for _ in range(hidden_layer_count)
+            for pooled_size in self.pooled_sizes
         ]
+        combined_size = hidden_layer_count * tap_size
+        output_source_size = (
+            3 * combined_size if self.temporal_output_indices else combined_size
+        )
         self.output_layer = SparseConnectionLayer(
-            hidden_layer_count * tap_size,
+            output_source_size,
             output_size,
             generator=generator,
             weight_low=0.08,
@@ -96,6 +148,12 @@ class LayerTapReadout:
             bias_low=0.0,
             bias_high=1e-4,
         )
+        if self.temporal_output_indices:
+            temporal_targets = torch.zeros(output_size, dtype=torch.bool)
+            temporal_targets[list(self.temporal_output_indices)] = True
+            temporal_sources = self.output_layer.source_index >= combined_size
+            keep = temporal_targets[self.output_layer.target_index] == temporal_sources
+            self.output_layer.filter_edges(keep)
         self.layers = [*self.tap_layers, self.output_layer]
         self.controllers = [
             PICorrection(
@@ -112,11 +170,11 @@ class LayerTapReadout:
         ]
         self.activity_observations = 0
         self.total_pruned = 0
-        self.hidden_correction_sum = [
-            torch.zeros(hidden_size) for _ in range(hidden_layer_count)
-        ]
+        self.hidden_correction_sum = [torch.zeros(width) for width in hidden_sizes]
         self.hidden_correction_events = 0
         self.device = torch.device("cpu")
+        self.previous_combined = torch.zeros(combined_size)
+        self._integrals_advanced = False
 
     def to(self, device: torch.device | str) -> LayerTapReadout:
         self.device = torch.device(device)
@@ -130,12 +188,45 @@ class LayerTapReadout:
         self.hidden_correction_sum = [
             correction.to(self.device) for correction in self.hidden_correction_sum
         ]
+        self.previous_combined = getattr(
+            self,
+            "previous_combined",
+            torch.zeros(self.hidden_layer_count * self.tap_size),
+        ).to(self.device)
         return self
 
-    def forward(self, hidden: tuple[Tensor, ...]) -> TaskReadoutRecord:
+    def reset_state(self) -> None:
+        self.previous_combined = torch.zeros(
+            self.hidden_layer_count * self.tap_size,
+            device=self.device,
+        )
+
+    def _temporal_output_indices(self) -> tuple[int, ...]:
+        return tuple(getattr(self, "temporal_output_indices", ()))
+
+    def advance_learning_cycle(self) -> None:
+        for controller in self.controllers:
+            controller.advance_cycle()
+        self._integrals_advanced = True
+
+    def _ensure_integrals_advanced(self) -> None:
+        if not getattr(self, "_integrals_advanced", False):
+            self.advance_learning_cycle()
+
+    def forward(
+        self,
+        hidden: tuple[Tensor, ...],
+        *,
+        advance_learning_cycle: bool = False,
+    ) -> TaskReadoutRecord:
         if len(hidden) != self.hidden_layer_count:
             raise ValueError("Need one hidden state per task tap")
-        pooled_hidden = tuple(self._pool(source) for source in hidden)
+        self._integrals_advanced = False
+        if advance_learning_cycle:
+            self.advance_learning_cycle()
+        pooled_hidden = tuple(
+            self._pool(source, layer_index) for layer_index, source in enumerate(hidden)
+        )
         tap_output: list[Tensor] = []
         tap_active: list[Tensor] = []
         tap_contribution: list[Tensor] = []
@@ -145,25 +236,55 @@ class LayerTapReadout:
             tap_active.append(active)
             tap_contribution.append(layer.edge_contribution(source))
         combined = torch.cat(tap_output)
-        output, output_active = self.output_layer.forward(combined)
+        previous_combined = getattr(
+            self,
+            "previous_combined",
+            torch.zeros_like(combined),
+        ).clone()
+        if self._temporal_output_indices():
+            temporal_combined = TemporalDifferenceLayer.forward(
+                combined,
+                previous_combined,
+            )
+            output_source = torch.cat([combined, temporal_combined])
+            self.previous_combined = combined.clone()
+        else:
+            temporal_combined = combined.new_empty(0)
+            output_source = combined
+        output, output_active = self.output_layer.forward(output_source)
         return TaskReadoutRecord(
             pooled_hidden=pooled_hidden,
             tap_output=tuple(tap_output),
             tap_active=tuple(tap_active),
             tap_contribution=tuple(tap_contribution),
             combined=combined,
+            previous_combined=previous_combined,
+            temporal_combined=temporal_combined,
+            output_source=output_source,
             output=output,
             output_active=output_active,
-            output_contribution=self.output_layer.edge_contribution(combined),
+            output_contribution=self.output_layer.edge_contribution(output_source),
         )
 
-    def _pool(self, source: Tensor) -> Tensor:
-        """Take one fixed maximum from each contiguous microcolumn."""
+    def _pool(self, source: Tensor, layer_index: int = 0) -> Tensor:
+        """Take one maximum from each contiguous or Cartesian microcolumn."""
+        spatial_shapes = getattr(self, "hidden_spatial_shapes", None)
+        if spatial_shapes is not None:
+            height, width, channels = spatial_shapes[layer_index]
+            tile_side = self.spatial_tile_side
+            view = source.reshape(height, width, channels)
+            pooled = [
+                view[y : y + tile_side, x : x + tile_side, channel].max()
+                for y in range(0, height, tile_side)
+                for x in range(0, width, tile_side)
+                for channel in range(channels)
+            ]
+            return torch.stack(pooled)
         column_size = getattr(self, "microcolumn_size", 1)
         return torch.stack(
             [
                 source[start : start + column_size].max()
-                for start in range(0, self.hidden_size, column_size)
+                for start in range(0, source.numel(), column_size)
             ]
         )
 
@@ -171,12 +292,39 @@ class LayerTapReadout:
         self,
         source: Tensor,
         pool_correction: Tensor,
+        layer_index: int = 0,
     ) -> Tensor:
         """Broadcast correction independently by activity relative to the winner."""
+        spatial_shapes = getattr(self, "hidden_spatial_shapes", None)
+        if spatial_shapes is not None:
+            height, width, channels = spatial_shapes[layer_index]
+            tile_side = self.spatial_tile_side
+            source_view = source.reshape(height, width, channels)
+            desired_view = source_view.clone()
+            pool_index = 0
+            for y in range(0, height, tile_side):
+                for x in range(0, width, tile_side):
+                    for channel in range(channels):
+                        activity = source_view[
+                            y : y + tile_side,
+                            x : x + tile_side,
+                            channel,
+                        ].clamp_min(0.0)
+                        maximum = activity.max()
+                        if maximum > 0:
+                            desired_view[
+                                y : y + tile_side,
+                                x : x + tile_side,
+                                channel,
+                            ] += (
+                                pool_correction[pool_index] * activity / maximum
+                            )
+                        pool_index += 1
+            return desired_view.flatten().clamp_min(0.0)
         desired = source.clone()
         column_size = getattr(self, "microcolumn_size", 1)
-        for pool_index, start in enumerate(range(0, self.hidden_size, column_size)):
-            stop = min(start + column_size, self.hidden_size)
+        for pool_index, start in enumerate(range(0, source.numel(), column_size)):
+            stop = min(start + column_size, source.numel())
             activity = source[start:stop].clamp_min(0.0)
             maximum = activity.max()
             if maximum > 0:
@@ -202,21 +350,26 @@ class LayerTapReadout:
         mean_active_fan_in: list[float] = []
         for layer_index, layer in enumerate(self.tap_layers):
             sources = torch.stack(
-                [self._pool(sample[layer_index]) for sample in device_samples]
+                [
+                    self._pool(sample[layer_index], layer_index)
+                    for sample in device_samples
+                ]
             )
             source_threshold = torch.quantile(sources, quantile, dim=0)
             layer.bias.copy_(layer.weight * source_threshold[layer.source_index])
             mean_active_fan_in.append(self._scale_active_fan_in(layer, sources))
-        combined = torch.stack(
-            [self.forward(sample).combined for sample in device_samples]
+        self.reset_state()
+        output_sources = torch.stack(
+            [self.forward(sample).output_source for sample in device_samples]
         )
-        source_threshold = torch.quantile(combined, quantile, dim=0)
+        source_threshold = torch.quantile(output_sources, quantile, dim=0)
         self.output_layer.bias.copy_(
             self.output_layer.weight * source_threshold[self.output_layer.source_index]
         )
         mean_active_fan_in.append(
-            self._scale_active_fan_in(self.output_layer, combined)
+            self._scale_active_fan_in(self.output_layer, output_sources)
         )
+        self.reset_state()
         return tuple(mean_active_fan_in)
 
     @staticmethod
@@ -306,6 +459,7 @@ class LayerTapReadout:
         correction_gain: float = 1.0,
     ) -> tuple[Tensor, ...]:
         """Correct an embedding target and return desired trunk hidden states."""
+        self._ensure_integrals_advanced()
         if correction_gain < 0:
             raise ValueError("correction_gain must be nonnegative")
         desired_output = desired_output.to(
@@ -328,17 +482,30 @@ class LayerTapReadout:
         output_index = self.hidden_layer_count
         self._update_layer(
             output_index,
-            record.combined,
+            record.output_source,
             output_correction,
             record.output_active,
         )
-        desired_combined = self._desired_source(
+        desired_output_source = self._desired_source(
             self.output_layer,
-            record.combined,
+            record.output_source,
             output_correction,
             record.output_active,
             record.output_contribution,
         )
+        combined_size = record.combined.numel()
+        desired_combined = desired_output_source[:combined_size]
+        if self._temporal_output_indices():
+            desired_temporal = desired_output_source[combined_size:]
+            desired_from_temporal = TemporalDifferenceLayer.inverse(
+                desired_temporal,
+                record.previous_combined,
+            ).clamp_min(0.0)
+            desired_combined = (
+                record.combined
+                + (desired_combined - record.combined)
+                + (desired_from_temporal - record.combined)
+            ).clamp_min(0.0)
 
         desired_hidden: list[Tensor] = []
         for index, (layer, source, pooled) in enumerate(
@@ -363,6 +530,7 @@ class LayerTapReadout:
             desired_hidden_source = self._broadcast_pool_correction(
                 source,
                 desired_source - pooled,
+                index,
             )
             desired_hidden.append(desired_hidden_source)
             self.hidden_correction_sum[index] += (desired_hidden_source - source).abs()

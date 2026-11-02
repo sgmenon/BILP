@@ -2,9 +2,17 @@ import torch
 
 from experiments.moving_dot.deep import DeepMovingDotPredictor
 from experiments.video.clip_sweep_compression import (
+    build_model,
     compress_last_sweep,
     train_one_sweep,
 )
+
+
+def test_physion_baseline_uses_cartesian_hidden_map() -> None:
+    model = build_model(grid_size=8, hidden_size=2_000, seed=3)
+
+    assert model.hidden_spatial_sides == (45,)
+    assert model.hidden_widths == (2_025,)
 
 
 def test_compression_prunes_silent_and_collapses_exact_cofirers() -> None:

@@ -9,7 +9,10 @@ from time import perf_counter
 
 import torch
 
-from experiments.moving_dot.deep import DeepMovingDotPredictor
+from experiments.moving_dot.deep import (
+    DeepMovingDotPredictor,
+    square_hidden_sides,
+)
 from experiments.video.physion_contact import (
     LabeledTensor,
     calibration_frame_pairs,
@@ -197,11 +200,13 @@ def main() -> None:
                     )
                     base = result_cache.get(cache_key)
                     if base is None:
+                        hidden_sides = square_hidden_sides(hidden_size, depth)
                         model = DeepMovingDotPredictor(
                             grid_size=grid_size,
                             channels=1,
                             hidden_size=hidden_size,
                             hidden_layer_count=depth,
+                            hidden_spatial_sides=hidden_sides,
                             seed=args.seed,
                             bias_proportional_gain=4.5e-3,
                             bias_integral_gain=4.5e-4,

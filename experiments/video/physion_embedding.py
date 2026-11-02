@@ -10,7 +10,10 @@ from time import perf_counter
 import torch
 from torch import Tensor
 
-from experiments.moving_dot.deep import DeepMovingDotPredictor
+from experiments.moving_dot.deep import (
+    DeepMovingDotPredictor,
+    square_hidden_sides,
+)
 from experiments.video.data import load_clip
 from experiments.video.physics_embedding import PhysicsEmbeddingSpec
 from experiments.video.physion_cli import add_common_physion_arguments
@@ -165,7 +168,10 @@ def train_embedding(
                 record = model.forward(current)
                 task_update = frame_index in indices and task_correction_budget > 0
                 if task_update:
-                    task_record = readout.forward(record.hidden)
+                    task_record = readout.forward(
+                        record.hidden,
+                        advance_learning_cycle=True,
+                    )
                     target = spec.target(
                         video.physics,
                         frame_index,
@@ -182,6 +188,8 @@ def train_embedding(
                     )
                     if update_trunk:
                         model.correct_hidden_requests(record, desired_hidden)
+                else:
+                    readout.advance_learning_cycle()
                 if not task_update or joint_task_updates:
                     model.correct(record, following - current)
                 observation += 1
@@ -359,11 +367,13 @@ def main() -> None:
         horizons=tuple(args.trajectory_horizons),
     )
     adapted_size = args.size // args.adapter_pool
+    hidden_sides = square_hidden_sides(args.hidden_size, args.hidden_layers)
     model = DeepMovingDotPredictor(
         grid_size=adapted_size,
         channels=args.channels,
         hidden_size=args.hidden_size,
         hidden_layer_count=args.hidden_layers,
+        hidden_spatial_sides=hidden_sides,
         seed=args.seed,
         inhibitory_fraction=args.inhibitory_fraction,
         local_connectivity_fraction=args.local_connectivity,
@@ -374,7 +384,8 @@ def main() -> None:
     ).to(device)
     readout = LayerTapReadout(
         args.hidden_layers,
-        args.hidden_size,
+        model.hidden_widths,
+        hidden_spatial_shapes=model.hidden_spatial_shapes,
         tap_size=args.tap_size,
         output_size=spec.output_size,
         seed=args.seed + 10_000,

@@ -232,6 +232,8 @@ class MovingDotPredictor:
         return record
 
     def correct(self, record: VideoRecord, target_delta: Tensor) -> Tensor:
+        self.hidden_bias_controller.advance_cycle()
+        self.output_bias_controller.advance_cycle()
         self._record_pruning_history(record)
         flat_target_delta = target_delta.flatten()
         error = flat_target_delta - record.predicted_delta.flatten()
