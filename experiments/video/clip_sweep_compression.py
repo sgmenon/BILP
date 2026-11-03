@@ -57,17 +57,13 @@ def build_model(
         local_connectivity_scope="all",
         minimum_weight=1e-3,
         pixel_residual_input=True,
+        adaptive_weight_homeostasis=True,
     )
 
 
 def train_one_sweep(
     model: DeepMovingDotPredictor,
     clip: Tensor,
-    *,
-    homeostasis_window: int,
-    homeostasis_gain: float,
-    homeostasis_deadband: float,
-    homeostasis_ema_gain: float,
 ) -> Tensor:
     """Train once through a clip and return hidden firing masks by frame."""
     device_clip = clip.to(model.device)
@@ -80,18 +76,6 @@ def train_one_sweep(
         record = model.forward(current)
         activity.append(record.hidden[0] > 0)
         model.correct(record, following - current)
-    if homeostasis_window > 0:
-        first_probe = max(1, clip.shape[0] - 1 - homeostasis_window)
-        frame_pairs = [
-            (device_clip[index - 1], device_clip[index])
-            for index in range(first_probe, device_clip.shape[0] - 1)
-        ]
-        model.apply_homeostatic_probe(
-            frame_pairs,
-            adjustment_gain=homeostasis_gain,
-            deadband=homeostasis_deadband,
-            ema_gain=homeostasis_ema_gain,
-        )
     if not activity:
         raise ValueError("A sweep needs at least three clip frames")
     return torch.stack(activity)
@@ -179,17 +163,16 @@ def _aggregate_layer(
     model.bias_controllers[layer_index].integral = weighted_integral / denominator
     model.corrected_edges[layer_index] = corrected > 0
     model.scene_active_edges[layer_index] = scene_active > 0
-    if layer_index < model.output_layer_index:
-        model.homeostatic_target_activity[layer_index] = torch.zeros(
-            target_count,
-            dtype=layer.weight.dtype,
-            device=model.device,
-        )
-        model.homeostatic_activity_ema[layer_index] = torch.zeros(
-            target_count,
-            dtype=layer.weight.dtype,
-            device=model.device,
-        )
+    model.sliding_activity_threshold[layer_index] = torch.zeros(
+        target_count,
+        dtype=layer.weight.dtype,
+        device=model.device,
+    )
+    model.recent_squared_activity[layer_index] = torch.zeros(
+        target_count,
+        dtype=layer.weight.dtype,
+        device=model.device,
+    )
     model.activity_counts[layer_index] = torch.zeros(
         edge_count,
         dtype=torch.int64,
@@ -366,10 +349,6 @@ def main() -> None:
     parser.add_argument("--adapter-pool", type=int, default=4)
     parser.add_argument("--hidden-size", type=int, default=2000)
     parser.add_argument("--calibration-observations", type=int, default=256)
-    parser.add_argument("--homeostasis-window", type=int, default=32)
-    parser.add_argument("--homeostasis-gain", type=float, default=0.001)
-    parser.add_argument("--homeostasis-deadband", type=float, default=0.02)
-    parser.add_argument("--homeostasis-ema-gain", type=float, default=0.1)
     parser.add_argument("--threads", type=int, default=1)
     parser.add_argument("--seed", type=int, default=3)
     parser.add_argument(
@@ -427,18 +406,10 @@ def main() -> None:
             compressed_activity = train_one_sweep(
                 compressed,
                 clip,
-                homeostasis_window=args.homeostasis_window,
-                homeostasis_gain=args.homeostasis_gain,
-                homeostasis_deadband=args.homeostasis_deadband,
-                homeostasis_ema_gain=args.homeostasis_ema_gain,
             )
             control_activity = train_one_sweep(
                 control,
                 clip,
-                homeostasis_window=args.homeostasis_window,
-                homeostasis_gain=args.homeostasis_gain,
-                homeostasis_deadband=args.homeostasis_deadband,
-                homeostasis_ema_gain=args.homeostasis_ema_gain,
             )
             before = _metric_columns(
                 "train",

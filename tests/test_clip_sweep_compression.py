@@ -69,14 +69,7 @@ def test_sweep_records_one_hidden_mask_per_trainable_transition() -> None:
     clip[1, 0, 0] = 1
     clip[2, 0, 1] = 1
 
-    activity = train_one_sweep(
-        model,
-        clip,
-        homeostasis_window=2,
-        homeostasis_gain=0.001,
-        homeostasis_deadband=0.02,
-        homeostasis_ema_gain=0.1,
-    )
+    activity = train_one_sweep(model, clip)
 
     assert activity.shape == (3, 4)
     assert activity.dtype == torch.bool

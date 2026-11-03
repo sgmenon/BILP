@@ -381,3 +381,36 @@ observations, but it also produced NaN task outputs after 40,000. Insufficient
 width therefore does not explain the early depth-four failure. Both outcomes
 expose unstable correction propagation or activation saturation with depth;
 neither configuration should be retried by widening alone.
+
+## Per-connection BCM activity windows
+
+One ablation moved the fast activity average and slower sliding threshold from
+each target neuron onto every physical incoming connection. The connection's
+own squared contribution drove a multiplier shared by its weight update and
+bias proportional correction.
+
+The mechanism remained finite, but the matched depth-three, peak-side-42 run
+fell from `29.7%` to `22.7%` final granule gain and from `31.2%` to `23.7%`
+rollout gain at 50,000 observations. The final two hidden activity rates rose
+from roughly `58%/50%` to `69%/65%`. It also replaced two state values per
+neuron with two values per edge.
+
+The ablation removed the shared postsynaptic activity signal that constrained
+aggregate incoming activity. It was also less faithful to canonical BCM,
+whose sliding threshold is based on time-averaged postsynaptic activity.
+Connection-specific weights, biases, PI traces, corrections, and eligibility
+remain in the active model; only the BCM activity windows returned to the
+target neuron.
+
+## Related references
+
+- Evci, U. et al. (2020). [Rigging the Lottery: Making All Tickets
+  Winners](https://proceedings.mlr.press/v119/evci20a.html).
+- Tadros, T. et al. (2022). [Sleep-Like Unsupervised Replay Reduces
+  Catastrophic Forgetting](https://www.nature.com/articles/s41467-022-34938-7).
+- Hsieh, J.-T. et al. (2018). [Learning to Decompose and Disentangle
+  Representations for Video Prediction](https://arxiv.org/abs/1806.04166).
+- Karl, M. et al. (2019). [On the Difficulty of Learning and Predicting the
+  Long-Term Dynamics of Bouncing Objects](https://arxiv.org/abs/1907.13494).
+- Neftci, E. O., Mostafa, H. & Zenke, F. (2019). [Surrogate Gradient Learning
+  in Spiking Neural Networks](https://arxiv.org/abs/1901.09948).

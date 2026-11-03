@@ -91,6 +91,12 @@ reached `25.3%`, and no longer required the inverse code path or CLI strategy
 switch. On the simpler moving-dot task, both reached `99.4%` at 50,000
 observations, with plasticity replay converging more slowly.
 
+The name “inverse replay” describes the implementation: correction traverses
+the recorded graph while approximately inverting active forward connections.
+It is not a claim that hippocampal reverse replay performs this calculation.
+Biological reverse replay remains relevant inspiration for temporally ordered
+credit assignment.
+
 ## Pacemaker drive
 
 A later experiment may add a small class of tonic or oscillatory source
@@ -103,3 +109,21 @@ biases and can create always-on shortcuts. Oscillatory sources can additionally
 leak an artificial clock signal. The experiment must keep pacemaker output
 small, track its accumulated contribution, and ablate it during evaluation to
 show that sensory pathways rather than tonic drive learned the prediction.
+
+## Related references
+
+- Nøkland, A. (2016). [Direct Feedback Alignment Provides
+  Learning](https://proceedings.neurips.cc/paper/2016/hash/d490d7b4576290fa60eb31b5fc9171-Abstract.html).
+- Scellier, B. & Bengio, Y. (2017). [Equilibrium
+  Propagation](https://doi.org/10.3389/fncom.2017.00024).
+- Bellec, G. et al. (2020). [A Solution to the Learning Dilemma for Recurrent
+  Networks of Spiking Neurons](https://www.nature.com/articles/s41467-020-17236-y).
+- Hinton, G. (2022). [The Forward-Forward
+  Algorithm](https://arxiv.org/abs/2212.13345).
+- Ba, J. L. et al. (2016). [Using Fast Weights to Attend to the Recent
+  Past](https://papers.nips.cc/paper/2016/hash/9f44e956e3a2b7b5598c625fcc802c36-Abstract.html).
+- Miconi, T., Stanley, K. & Clune, J. (2018). [Differentiable
+  Plasticity](https://proceedings.mlr.press/v80/miconi18a.html).
+- Foster, D. J. & Wilson, M. A. (2006). [Reverse Replay of Behavioural
+  Sequences in Hippocampal Place
+  Cells](https://doi.org/10.1038/nature04587).

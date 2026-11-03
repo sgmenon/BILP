@@ -9,8 +9,9 @@ Learning uses no autograd:
 2. allocate that correction directly to the final hidden layer;
 3. invert through updated active connections only for earlier hidden layers.
 
-Each active connection receives ordinary local PI bias correction. Structural
-Gaussian locality replaces the removed ranked negative-feedback competition.
+Each active connection receives local PI bias correction whose proportional
+gain adapts to its target neuron's recent activity. Structural Gaussian
+locality replaces the removed ranked negative-feedback competition.
 """
 
 from __future__ import annotations
@@ -40,6 +41,7 @@ def apply_soft_weight_update_(
     update: Tensor,
     *,
     minimum_weight: float,
+    maximum_weight: float | None = None,
 ) -> None:
     """Apply an additive local update without making depression irreversible."""
     denominator = weight.clamp_min(max(minimum_weight, torch.finfo(weight.dtype).eps))
@@ -47,6 +49,8 @@ def apply_soft_weight_update_(
     updated = torch.where(update < 0, depressed, weight + update).clamp_min(
         minimum_weight
     )
+    if maximum_weight is not None:
+        updated.clamp_max_(maximum_weight)
     weight.copy_(updated)
 
 
@@ -183,9 +187,11 @@ class DeepMovingDotPredictor:
         local_connectivity_sigma: float | None = None,
         local_connectivity_scope: str = "hidden",
         minimum_weight: float = 1e-4,
+        maximum_weight: float = 1.0,
         update_hidden: bool = True,
         pixel_residual_input: bool = False,
         current_frame_input: bool = False,
+        adaptive_weight_homeostasis: bool = False,
     ) -> None:
         if hidden_layer_count < 1:
             raise ValueError("At least one hidden layer is required")
@@ -232,6 +238,14 @@ class DeepMovingDotPredictor:
             raise ValueError("Local connectivity sigma must be positive")
         if local_connectivity_scope not in {"all", "hidden"}:
             raise ValueError("Local connectivity scope must be 'all' or 'hidden'")
+        if maximum_weight <= minimum_weight:
+            raise ValueError("Maximum weight must exceed minimum weight")
+        if (
+            hidden_spatial_sides is not None
+            and local_connectivity_fraction is not None
+            and local_connectivity_scope != "all"
+        ):
+            raise ValueError("Cartesian hidden layers require locality on all layers")
         generator = torch.Generator().manual_seed(seed)
         self.grid_size = grid_size
         self.channels = channels
@@ -284,7 +298,13 @@ class DeepMovingDotPredictor:
         )
         self.local_connectivity_scope = local_connectivity_scope
         self.minimum_weight = minimum_weight
+        self.maximum_weight = maximum_weight
         self.update_hidden = update_hidden
+        self.adaptive_weight_homeostasis = adaptive_weight_homeostasis
+        self.recent_activity_gain = 1e-3
+        self.sliding_threshold_gain = 1e-4
+        self.minimum_adaptive_weight_gain = 0.25
+        self.maximum_adaptive_weight_gain = 4.0
         self.initial_active_fan_in: tuple[float, ...] = ()
 
         hidden_arguments = {
@@ -405,13 +425,12 @@ class DeepMovingDotPredictor:
         self.scene_active_edges = [
             torch.zeros(layer.edge_count, dtype=torch.bool) for layer in self.layers
         ]
-        self.homeostatic_target_activity = [
-            torch.zeros(layer.target_count) for layer in self.layers[:-1]
+        self.sliding_activity_threshold = [
+            torch.zeros(layer.target_count) for layer in self.layers
         ]
-        self.homeostatic_activity_ema = [
-            torch.zeros(layer.target_count) for layer in self.layers[:-1]
+        self.recent_squared_activity = [
+            torch.zeros(layer.target_count) for layer in self.layers
         ]
-        self.total_homeostatic_adjustments = 0
         self.total_pruned = 0
         self.device = torch.device("cpu")
         self.previous_first_raw = torch.zeros(self.first_raw_size)
@@ -611,11 +630,47 @@ class DeepMovingDotPredictor:
             device=self.device,
         )
 
+    def _ensure_bcm_state(self) -> None:
+        """Migrate old checkpoint names and validate neuron-owned BCM state."""
+        recent = getattr(
+            self,
+            "recent_squared_activity",
+            getattr(self, "weight_activity_ema", None),
+        )
+        threshold = getattr(
+            self,
+            "sliding_activity_threshold",
+            getattr(self, "weight_activity_target", None),
+        )
+        if recent is None or len(recent) != len(self.layers):
+            recent = [torch.zeros(layer.target_count) for layer in self.layers]
+        if threshold is None or len(threshold) != len(self.layers):
+            threshold = [torch.zeros(layer.target_count) for layer in self.layers]
+        self.recent_squared_activity = [
+            (
+                value
+                if value.numel() == layer.target_count
+                else layer.weight.new_zeros(layer.target_count)
+            )
+            for value, layer in zip(recent, self.layers)
+        ]
+        self.sliding_activity_threshold = [
+            (
+                value
+                if value.numel() == layer.target_count
+                else layer.weight.new_zeros(layer.target_count)
+            )
+            for value, layer in zip(threshold, self.layers)
+        ]
+        self.__dict__.pop("weight_activity_ema", None)
+        self.__dict__.pop("weight_activity_target", None)
+
     def to(
         self,
         device: torch.device | str,
     ) -> DeepMovingDotPredictor:
         """Move all forward and learning state to one compute device."""
+        self._ensure_bcm_state()
         self.device = torch.device(device)
         for layer in self.layers:
             layer.to(self.device)
@@ -630,11 +685,11 @@ class DeepMovingDotPredictor:
         self.scene_active_edges = [
             active.to(self.device) for active in self.scene_active_edges
         ]
-        self.homeostatic_target_activity = [
-            activity.to(self.device) for activity in self.homeostatic_target_activity
+        self.sliding_activity_threshold = [
+            activity.to(self.device) for activity in self.sliding_activity_threshold
         ]
-        self.homeostatic_activity_ema = [
-            activity.to(self.device) for activity in self.homeostatic_activity_ema
+        self.recent_squared_activity = [
+            activity.to(self.device) for activity in self.recent_squared_activity
         ]
         self.hidden_inhibitory = tuple(
             mask.to(self.device) for mask in self.hidden_inhibitory
@@ -770,26 +825,25 @@ class DeepMovingDotPredictor:
         self.previous_input_frame = saved_input_frame
         return record
 
-    def _calibrate_homeostatic_target(
+    def _calibrate_bcm_activity(
         self,
         layer_index: int,
         source_samples: Tensor,
     ) -> None:
-        """Store each hidden neuron's healthy stochastic firing-rate setpoint."""
-        if layer_index >= self.output_layer_index:
-            return
+        """Initialize recent activity and its sliding threshold equally."""
+        self._ensure_bcm_state()
         layer = self.layers[layer_index]
-        active = torch.zeros(
+        squared_activity = torch.zeros(
             layer.target_count,
             dtype=layer.weight.dtype,
             device=self.device,
         )
         for source in source_samples:
             target, _, _ = self._forward_layer(layer_index, source)
-            active += (target > 0).to(layer.weight.dtype)
-        target_activity = active / source_samples.shape[0]
-        self.homeostatic_target_activity[layer_index].copy_(target_activity)
-        self.homeostatic_activity_ema[layer_index].copy_(target_activity)
+            squared_activity += target.square()
+        target_squared_activity = squared_activity / source_samples.shape[0]
+        self.sliding_activity_threshold[layer_index].copy_(target_squared_activity)
+        self.recent_squared_activity[layer_index].copy_(target_squared_activity)
 
     def calibrate_biases(
         self,
@@ -824,7 +878,7 @@ class DeepMovingDotPredictor:
             )
             layer.bias.copy_(layer.weight * source_threshold[layer.source_index])
             self.initial_bias[layer_index] = layer.bias.clone()
-            self._calibrate_homeostatic_target(
+            self._calibrate_bcm_activity(
                 layer_index,
                 source_samples,
             )
@@ -887,7 +941,7 @@ class DeepMovingDotPredictor:
             layer.bias.mul_(edge_scale)
             self.initial_weight[layer_index] = layer.weight.clone()
             self.initial_bias[layer_index] = layer.bias.clone()
-            self._calibrate_homeostatic_target(
+            self._calibrate_bcm_activity(
                 layer_index,
                 source_samples,
             )
@@ -955,7 +1009,7 @@ class DeepMovingDotPredictor:
             layer.bias[inhibitory_edge] *= edge_scale
             self.initial_weight[layer_index] = layer.weight.clone()
             self.initial_bias[layer_index] = layer.bias.clone()
-            self._calibrate_homeostatic_target(layer_index, source_samples)
+            self._calibrate_bcm_activity(layer_index, source_samples)
             median_scales.append(float(target_scale.median().item()))
         return tuple(median_scales)
 
@@ -1009,6 +1063,61 @@ class DeepMovingDotPredictor:
             gain=self.temporal_residual_gain,
         ).clamp_min(0.0)
 
+    def _update_bcm_activity(self, record: DeepVideoRecord) -> None:
+        """Track recent activity and a slower sliding BCM-like threshold."""
+        if not getattr(self, "adaptive_weight_homeostasis", False):
+            return
+        self._ensure_bcm_state()
+        ema_gain = getattr(
+            self,
+            "recent_activity_gain",
+            getattr(self, "weight_activity_ema_gain", 1e-3),
+        )
+        threshold_gain = getattr(
+            self,
+            "sliding_threshold_gain",
+            getattr(self, "weight_activity_threshold_gain", 1e-4),
+        )
+        for activity_ema, activity_threshold, recorded_target in zip(
+            self.recent_squared_activity,
+            self.sliding_activity_threshold,
+            record.layer_target,
+        ):
+            activity_ema.lerp_(recorded_target.square(), ema_gain)
+            activity_threshold.lerp_(activity_ema, threshold_gain)
+
+    def _adaptive_weight_gain(
+        self,
+        layer_index: int,
+        target_correction: Tensor,
+    ) -> Tensor:
+        """Favor opening/potentiation below and closing/depression above activity."""
+        if not getattr(self, "adaptive_weight_homeostasis", False):
+            return torch.ones_like(target_correction)
+        self._ensure_bcm_state()
+        target_activity = self.sliding_activity_threshold[layer_index]
+        recent_activity = self.recent_squared_activity[layer_index]
+        activity_floor = (0.01 * target_activity.mean()).clamp_min(1e-6)
+        relative_activity = (recent_activity + activity_floor) / (
+            target_activity + activity_floor
+        )
+        activation_ratio = relative_activity.sqrt()
+        gain = torch.where(
+            target_correction >= 0,
+            activation_ratio.reciprocal(),
+            activation_ratio,
+        )
+        gain = gain.clamp_min(getattr(self, "minimum_adaptive_weight_gain", 0.25))
+        maximum_gain = torch.where(
+            target_correction >= 0,
+            torch.ones_like(gain),
+            gain.new_full(
+                gain.shape,
+                getattr(self, "maximum_adaptive_weight_gain", 4.0),
+            ),
+        )
+        return torch.minimum(gain, maximum_gain)
+
     def _update_layer(
         self,
         layer_index: int,
@@ -1025,27 +1134,41 @@ class DeepMovingDotPredictor:
         edge_correction = (
             edge_sign * target_correction[layer.target_index] * recorded_active
         )
+        neuron_plasticity_gain = self._adaptive_weight_gain(
+            layer_index,
+            target_correction,
+        )
         ordinary_bias_update = self.bias_controllers[layer_index].update(
-            edge_correction
+            edge_correction,
+            proportional_scale=neuron_plasticity_gain[layer.target_index],
         )
 
         layer.bias.sub_(ordinary_bias_update)
         layer.bias.clamp_(min=0.0)
 
         final_active = (layer.edge_contribution(source) > 0) & recorded_active
-        weight_update = (
+        requested_weight_update = (
             self.weight_learning_rate
+            * neuron_plasticity_gain[layer.target_index]
             * edge_sign
             * target_correction[layer.target_index]
             * source[layer.source_index]
             * final_active
         )
+        maximum_weight = getattr(self, "maximum_weight", 1.0)
+        requested_weight_update = torch.where(
+            (layer.weight >= maximum_weight) & (requested_weight_update > 0),
+            torch.zeros_like(requested_weight_update),
+            requested_weight_update,
+        )
+        previous_weight = layer.weight.clone()
         apply_soft_weight_update_(
             layer.weight,
-            weight_update,
+            requested_weight_update,
             minimum_weight=self.minimum_weight,
+            maximum_weight=maximum_weight,
         )
-        return weight_update
+        return layer.weight - previous_weight
 
     def _ensure_integrals_advanced(self) -> None:
         if not getattr(self, "_integrals_advanced", False):
@@ -1060,6 +1183,7 @@ class DeepMovingDotPredictor:
     ) -> Tensor:
         """Use direct output error, then invert only between hidden layers."""
         self._ensure_integrals_advanced()
+        self._update_bcm_activity(record)
         flat_target = target_delta.flatten()
         error = flat_target - record.predicted_delta.flatten()
 
@@ -1142,73 +1266,6 @@ class DeepMovingDotPredictor:
         """Start a new scene-local activity record."""
         for active in self.scene_active_edges:
             active.zero_()
-
-    def set_homeostatic_target_activity(self, target_activity: float) -> None:
-        """Set a shared hidden-neuron firing setpoint for slow homeostasis."""
-        if not 0 < target_activity < 1:
-            raise ValueError("target_activity must be between zero and one")
-        for target in self.homeostatic_target_activity:
-            target.fill_(target_activity)
-
-    def apply_homeostatic_probe(
-        self,
-        frame_pairs: list[tuple[Tensor, Tensor]],
-        *,
-        adjustment_gain: float,
-        deadband: float,
-        ema_gain: float = 0.1,
-    ) -> int:
-        """Apply one slow homeostatic update from representative frame probes."""
-        if not frame_pairs:
-            return 0
-        if adjustment_gain <= 0:
-            raise ValueError("adjustment_gain must be positive")
-        if not 0 <= deadband < 1:
-            raise ValueError("deadband must be in [0, 1)")
-        if not 0 < ema_gain <= 1:
-            raise ValueError("ema_gain must be in (0, 1]")
-
-        observed_activity = [
-            torch.zeros_like(activity) for activity in self.homeostatic_activity_ema
-        ]
-        for previous, current in frame_pairs:
-            record = self.record_from_pair(
-                previous.to(self.device),
-                current.to(self.device),
-            )
-            for layer_index, observed in enumerate(observed_activity):
-                observed += (record.layer_target[layer_index] > 0).to(observed.dtype)
-
-        adjusted = 0
-        for layer_index, (activity_ema, observed) in enumerate(
-            zip(self.homeostatic_activity_ema, observed_activity)
-        ):
-            activity_ema.lerp_(observed / len(frame_pairs), ema_gain)
-            layer = self.layers[layer_index]
-            target_activity = self.homeostatic_target_activity[layer_index]
-            error = activity_ema - target_activity
-            outside_deadband = error.abs() > deadband
-            positive_scale = (1.0 - target_activity).clamp_min(0.05)
-            negative_scale = target_activity.clamp_min(0.05)
-            normalized_error = torch.where(
-                error >= 0,
-                error / positive_scale,
-                error / negative_scale,
-            )
-            normalized_error = torch.where(
-                outside_deadband,
-                normalized_error,
-                torch.zeros_like(normalized_error),
-            ).clamp(min=-1.0, max=1.0)
-            log_weight_scale = (
-                -adjustment_gain
-                * normalized_error[layer.target_index]
-                * self._edge_sign(layer_index)
-            )
-            layer.weight.mul_(torch.exp(log_weight_scale))
-            adjusted += int(outside_deadband.sum().item())
-        self.total_homeostatic_adjustments += adjusted
-        return adjusted
 
     def correct_hidden_requests(
         self,
@@ -1548,6 +1605,7 @@ def run_online_experiment(
         local_connectivity_scope=local_connectivity_scope,
         minimum_weight=minimum_weight,
         update_hidden=update_hidden,
+        adaptive_weight_homeostasis=True,
     )
     generator = torch.Generator().manual_seed(seed + 1)
     if normalize_hidden_active_fan_in:

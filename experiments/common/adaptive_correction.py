@@ -35,7 +35,12 @@ class PICorrection:
         """Apply passive decay to every connection once per learning cycle."""
         self.integral.mul_(self.integral_decay)
 
-    def update(self, correction: Tensor) -> Tensor:
+    def update(
+        self,
+        correction: Tensor,
+        *,
+        proportional_scale: Tensor | float = 1.0,
+    ) -> Tensor:
         active = correction != 0
         accumulated = (self.integral + correction).clamp(
             min=-self.integral_limit,
@@ -43,7 +48,8 @@ class PICorrection:
         )
         self.integral = torch.where(active, accumulated, self.integral)
         pi_correction = (
-            self.proportional_gain * correction + self.integral_gain * self.integral
+            self.proportional_gain * proportional_scale * correction
+            + self.integral_gain * self.integral
         )
         return torch.where(active, pi_correction, 0.0)
 

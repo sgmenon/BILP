@@ -216,6 +216,7 @@ def main() -> None:
                             local_connectivity_scope="all",
                             minimum_weight=1e-3,
                             pixel_residual_input=True,
+                            adaptive_weight_homeostasis=True,
                         )
                         pairs = calibration_frame_pairs(
                             training,
@@ -252,9 +253,6 @@ def main() -> None:
                             ),
                             minimum_activity_rate=0.001,
                             minimum_weight=1e-3,
-                            homeostasis_window=32,
-                            homeostasis_gain=0.001,
-                            homeostasis_deadband=0.02,
                             cumulative_activity_pruning=True,
                             seed=args.seed + 20_000,
                         )
@@ -264,9 +262,6 @@ def main() -> None:
                             "initial_connections": initial_connections,
                             "connections": model.present_connection_count(),
                             "pruned": model.total_pruned,
-                            "homeostatic_adjustments": (
-                                model.total_homeostatic_adjustments
-                            ),
                         }
                         base.update(_metric_columns("train", model, training))
                         base.update(_metric_columns("holdout", model, holdout))

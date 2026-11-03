@@ -158,10 +158,7 @@ def train(
     progress_callback: Callable[[int], None] | None = None,
     pruning_ready: Callable[[], bool] | None = None,
     stop_ready: Callable[[], bool] | None = None,
-    homeostasis_gain: float = 0.001,
 ) -> int:
-    if homeostasis_gain < 0:
-        raise ValueError("homeostasis_gain must be nonnegative")
     if generator is None:
         generator = torch.Generator().manual_seed(seed)
     observation = start_observation
@@ -213,17 +210,6 @@ def train(
                 and observation % progress_interval == 0
             ):
                 progress_callback(observation)
-                first_probe = max(1, frame_index - 4)
-                if homeostasis_gain > 0:
-                    model.apply_homeostatic_probe(
-                        [
-                            (frames[index - 1], frames[index])
-                            for index in range(first_probe, frame_index + 1)
-                        ],
-                        adjustment_gain=homeostasis_gain,
-                        deadband=0.02,
-                        ema_gain=0.1,
-                    )
                 if (
                     not maturity_pruned
                     and pruning_ready is not None
@@ -600,11 +586,10 @@ def main() -> None:
     parser.add_argument("--local-connectivity", type=float, default=0.02)
     parser.add_argument("--local-connectivity-sigma", type=float, default=0.1)
     parser.add_argument("--inhibitory-fraction", type=float, default=0.10)
-    parser.add_argument("--weight-learning-rate", type=float, default=2e-1)
+    parser.add_argument("--weight-learning-rate", type=float, default=0.4)
     parser.add_argument("--bias-proportional-gain", type=float, default=1.875e-4)
     parser.add_argument("--bias-integral-gain", type=float, default=1.875e-5)
     parser.add_argument("--minimum-weight", type=float, default=1e-3)
-    parser.add_argument("--homeostasis-gain", type=float, default=0.001)
     parser.add_argument("--evaluation-clips", type=int, default=64)
     parser.add_argument("--progress-interval", type=int, default=1000)
     parser.add_argument("--progress-evaluation-clips", type=int, default=8)
@@ -641,7 +626,6 @@ def main() -> None:
             "task_samples",
             "task_correction_budget",
             "frozen_task_boundary",
-            "homeostasis_gain",
         ):
             if name in saved_arguments:
                 setattr(args, name, saved_arguments[name])
@@ -673,6 +657,7 @@ def main() -> None:
             local_connectivity_sigma=args.local_connectivity_sigma,
             local_connectivity_scope="all",
             minimum_weight=args.minimum_weight,
+            adaptive_weight_homeostasis=True,
         )
         readout = LayerTapReadout(
             args.hidden_layers,
@@ -702,7 +687,6 @@ def main() -> None:
             target_activity=0.10,
         )
         inhibitory_scales = model.normalize_initial_inhibitory_balance(pairs)
-        model.set_homeostatic_target_activity(0.50)
         task_fan_in = readout.normalize_initial_active_fan_in(
             hidden_samples(model, pairs[:64]),
             target_activity=0.10,
@@ -827,7 +811,6 @@ def main() -> None:
             stop_ready=lambda: plateau.plateaued(
                 require_purkinje=args.task_correction_budget > 0
             ),
-            homeostasis_gain=args.homeostasis_gain,
         )
         save_checkpoint(trained_observations)
     elapsed = perf_counter() - started

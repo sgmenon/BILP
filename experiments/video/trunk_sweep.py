@@ -153,6 +153,7 @@ def main() -> None:
                             minimum_weight=1e-3,
                             pixel_residual_input=mode == "residual",
                             current_frame_input=mode == "current",
+                            adaptive_weight_homeostasis=True,
                         )
                         if args.no_normalize_hidden_active_fan_in:
                             model.calibrate_biases(
@@ -181,7 +182,6 @@ def main() -> None:
                             pruning_warmup=1000,
                             minimum_activity_rate=0.0,
                             minimum_weight=1e-3,
-                            homeostasis_window=32,
                             cumulative_activity_pruning=True,
                             seed=args.seed + 20_000,
                         )

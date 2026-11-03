@@ -378,9 +378,10 @@ def main() -> None:
         inhibitory_fraction=args.inhibitory_fraction,
         local_connectivity_fraction=args.local_connectivity,
         local_connectivity_sigma=args.local_connectivity_sigma,
-        local_connectivity_scope="hidden",
+        local_connectivity_scope="all",
         minimum_weight=args.minimum_weight,
         pixel_residual_input=True,
+        adaptive_weight_homeostasis=True,
     ).to(device)
     readout = LayerTapReadout(
         args.hidden_layers,

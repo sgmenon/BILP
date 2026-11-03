@@ -37,6 +37,23 @@ def test_opposite_error_unwinds_integral_and_zero_does_not_update() -> None:
     assert torch.equal(controller.integral, integral_before_zero)
 
 
+def test_proportional_scale_does_not_scale_integral_term() -> None:
+    controller = PICorrection(
+        2,
+        proportional_gain=0.1,
+        integral_gain=0.01,
+        integral_decay=1.0,
+    )
+
+    correction = controller.update(
+        torch.tensor([1.0, 1.0]),
+        proportional_scale=torch.tensor([0.5, 2.0]),
+    )
+
+    assert torch.allclose(correction, torch.tensor([0.06, 0.21]))
+    assert torch.equal(controller.integral, torch.ones(2))
+
+
 def test_integral_is_clamped_to_prevent_windup() -> None:
     controller = PICorrection(
         1,

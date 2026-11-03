@@ -136,10 +136,6 @@ def train_interleaved(
     pruning_warmup: int = 0,
     minimum_activity_rate: float = 0.0,
     minimum_weight: float = 0.0,
-    homeostasis_window: int = 0,
-    homeostasis_gain: float = 0.001,
-    homeostasis_deadband: float = 0.02,
-    homeostasis_ema_gain: float = 0.1,
     cumulative_activity_pruning: bool = False,
     seed: int = 17,
     progress_interval: int | None = None,
@@ -185,24 +181,6 @@ def train_interleaved(
                     and observation >= pruning_warmup
                     and observation % pruning_interval == 0
                 ):
-                    if homeostasis_window > 0:
-                        first_probe = max(
-                            1,
-                            frame_index - homeostasis_window + 1,
-                        )
-                        frame_pairs = [
-                            (clip[index - 1], clip[index])
-                            for index in range(
-                                first_probe,
-                                frame_index + 1,
-                            )
-                        ]
-                        model.apply_homeostatic_probe(
-                            frame_pairs,
-                            adjustment_gain=homeostasis_gain,
-                            deadband=homeostasis_deadband,
-                            ema_gain=homeostasis_ema_gain,
-                        )
                     model.prune_inactive(
                         minimum_activity_rate=minimum_activity_rate,
                         minimum_weight=minimum_weight,
@@ -301,16 +279,7 @@ def main() -> None:
     parser.add_argument("--task-samples", type=int, default=4)
     parser.add_argument("--task-correction-gain", type=float, default=0.0)
     parser.add_argument("--update-trunk-from-task", action="store_true")
-    parser.add_argument(
-        "--local-connectivity-scope",
-        choices=("all", "hidden"),
-        default="all",
-    )
     parser.add_argument("--pruning-warmup", type=int, default=1000)
-    parser.add_argument("--homeostasis-window", type=int, default=32)
-    parser.add_argument("--homeostasis-gain", type=float, default=0.001)
-    parser.add_argument("--homeostasis-deadband", type=float, default=0.02)
-    parser.add_argument("--homeostasis-ema-gain", type=float, default=0.1)
     parser.add_argument("--rollout-horizon", type=int, default=8)
     parser.add_argument("--progress-interval", type=int, default=1000)
     parser.add_argument("--progress-validation-clips", type=int, default=8)
@@ -379,10 +348,11 @@ def main() -> None:
         inhibitory_fraction=args.inhibitory_fraction,
         local_connectivity_fraction=args.local_connectivity,
         local_connectivity_sigma=args.local_connectivity_sigma,
-        local_connectivity_scope=args.local_connectivity_scope,
+        local_connectivity_scope="all",
         minimum_weight=args.minimum_weight,
         pixel_residual_input=args.input_representation == "residual",
         current_frame_input=args.input_representation == "current",
+        adaptive_weight_homeostasis=True,
     ).to(device)
     readout = LayerTapReadout(
         args.hidden_layers,
@@ -482,7 +452,6 @@ def main() -> None:
             f"trunk={model.present_connection_count()} "
             f"trunk-zero={model.zero_weight_connection_count()} "
             f"trunk-pruned={model.total_pruned} "
-            f"homeostatic={model.total_homeostatic_adjustments}"
             f"{task_connections}",
             flush=True,
         )
@@ -504,10 +473,6 @@ def main() -> None:
         pruning_warmup=args.pruning_warmup,
         minimum_activity_rate=args.minimum_activity_rate,
         minimum_weight=args.minimum_weight,
-        homeostasis_window=args.homeostasis_window,
-        homeostasis_gain=args.homeostasis_gain,
-        homeostasis_deadband=args.homeostasis_deadband,
-        homeostasis_ema_gain=args.homeostasis_ema_gain,
         cumulative_activity_pruning=True,
         seed=args.seed + 20_000,
         progress_interval=(

@@ -1,1104 +1,786 @@
 # Backout Backprop
 
-This repository asks a simple question: can a neural network learn to predict what happens next without using backpropagation?
+Backout Backprop is a computational hypothesis for how a cerebellum-inspired
+network could learn continuously from local biological mechanisms. It is a
+different neural-network paradigm rather than an argument that
+backpropagation should be discarded. The implementation asks whether sparse
+prediction can be learned without automatic differentiation, a separate
+feedback network, or backpropagation through time.
+
+The current model predicts the next-frame residual and exposes side readouts
+for task features. Learning uses recorded activity on the forward path and a
+signed correction that travels through the same sparse graph.
+
+This repository is research code. Its biological correspondences are explicit
+hypotheses, not claims that the brain implements these equations.
+
+## Research thesis and biological motivation
+
+The project begins from a biological constraint rather than from a desire to
+approximate backpropagation: a physical synapse can observe activity on its two
+sides, retain local chemical state, and respond to broader modulatory signals,
+but it cannot inspect an arbitrary global computation graph. Animals also learn
+continuously without separating inference into a forward phase and a
+derivative-based training phase. Three-factor plasticity and eligibility-trace
+research show that local coincidence can interact with delayed neuromodulation
+over useful timescales [[4](#references), [5](#references)].
+
+The working hypothesis is that prediction can provide the dense teaching
+signal needed to organize such a network. Predicting the next-frame residual is
+not claimed to be the cerebellum's literal objective. It is a controlled way to
+ask whether locally corrected connections can discover a predictive basis from
+which a smaller task-sensitive pathway can read object count, appearance,
+motion, and physical behavior. This follows the broad motivation of predictive
+representation learning while testing a very different learning rule
+[[1](#references), [2](#references), [11](#references)].
+
+The names used in the code describe computational inspiration:
+
+- **Granule-like predictive trunk.** A large, sparse, spatially local
+  population expands sensory input into many candidate features. The analogy
+  is sparse expansion and local processing, not a detailed model of cerebellar
+  granule-cell anatomy.
+- **Golgi-like inhibition.** Some neurons have fixed inhibitory output signs.
+  They participate in the same learned graph rather than suppressing winners
+  through an external operation. Cerebellar inhibition motivates this design,
+  but the implemented connectivity is an abstraction.
+- **Purkinje-like side pathway.** Local maxima from predictive microcolumns
+  feed a much smaller task-sensitive readout. Its broad convergence and
+  learned interpretation are Purkinje-inspired; it is not an anatomical
+  Purkinje cell, and the learned embedding is not asserted to live in the
+  cerebellum [[12](#references)].
+- **Deep-nuclear/output pathway.** The predictive trunk emits a signed
+  next-frame residual. Positive and negative channels permit a nonnegative
+  connection graph to represent signed change.
+
+The central engineering claim under test is therefore narrower than
+“biological intelligence”: useful deep prediction may emerge from recorded
+active paths, connection-local state, neuron-local activity regulation, and a
+broad teaching signal, without automatic differentiation or a learned
+feedback network.
+
+### Synaptic-control hypothesis
+
+The model deliberately separates several forms of connection state because
+they represent different control timescales:
+
+- Connection weight is the forward efficacy of a pathway. AMPA-receptor
+  trafficking is the closest biological analogy, although the scalar model
+  omits receptor kinetics and synapse morphology.
+- Connection bias is a local activation threshold. NMDA-dependent coincidence
+  and dendritic excitability motivate a gate that records whether a pathway
+  actually participated.
+- The proportional correction is a fast signed teaching action. Phasic
+  dopamine and reward-prediction error motivate a spatially broad signal that
+  acts only where local eligibility exists [[6](#references)]. The mapping
+  from dopamine to \(K_P\) is an original hypothesis, not an established
+  equivalence.
+- The integral trace is slow connection-local memory. Activity-dependent H2S
+  signaling and protein persulfidation can facilitate NMDA-dependent
+  plasticity [[7](#references), [14](#references)]. The project hypothesizes
+  that accumulated maintenance and its withdrawal can play a control role
+  analogous to a leaky integral. Evidence linking reduced H2S/persulfidation
+  with Alzheimer pathology motivates the maintenance interpretation
+  [[8](#references)]; it does not prove a signed neural \(K_I\).
+- The neuron-owned sliding activity threshold is a BCM-inspired
+  metaplasticity signal [[13](#references)]. NMDA-receptor state and subunit
+  composition are possible biological substrates for a changing plasticity
+  threshold. The implementation is only BCM-like because it modulates a local
+  correction rule rather than reproducing the canonical BCM equation.
+- Calcium buffering, including calbindin dynamics in Purkinje cells, motivates
+  the possibility of derivative-like damping [[9](#references)]. This remains
+  a weak hypothesis because calcium follows membrane and spike dynamics, not
+  the derivative of prediction error. The active model has no \(K_D\) term.
+
+For an overactive neuron, the current BCM-like multiplier is sign-sensitive.
+It reduces effective proportional and weight gain when correction requests
+further strengthening, while increasing those gains when correction requests
+weakening. For an underactive neuron it does the converse. This is the active
+homeostatic mechanism: it changes plasticity, not activation directly, and it
+does not impose a fixed firing-rate target.
+
+## Current architecture
+
+### Connection and neuron equations
 
-[Critical architecture review canvas](./backout-backprop-critical-review.canvas.tsx)
+Every physical connection from source neuron \(i\) to target neuron \(j\)
+stores a weight \(w_{ij}\), bias \(b_{ij}\), and PI integral \(I_{ij}\).
+Every target neuron stores two activity averages used by BCM-like plasticity.
 
-The experiment is motivated by two observations:
+The connection contribution is
 
-1. Animals learn continuously. Each biological connection changes using signals available nearby, and there is no known evidence that the brain performs exact backpropagation.
-2. Predicting every pixel in the next video frame wastes effort on details that may not matter. Joint-Embedding Predictive Architectures (JEPAs) instead try to predict a smaller internal description of what will happen [[1](#references), [2](#references), [3](#references)].
+\[
+q_{ij}=\operatorname{ReLU}(w_{ij}x_i-b_{ij}),
+\]
 
-This does not mean that the brain is a JEPA or that it cannot use learning signals that resemble backpropagation. Several existing methods already explore more biologically plausible ways to train neural networks [[4](#references), [5](#references), [6](#references), [7](#references)].
+where:
 
-## Central question
+- \(x_i\) is the recorded output of source neuron \(i\);
+- \(w_{ij}\) is the learned strength of connection \(i\rightarrow j\);
+- \(b_{ij}\) is that connection's learned activation threshold;
+- \(q_{ij}\) is the nonnegative contribution sent over the connection.
 
-Can a network learn to predict the next video frame when each connection updates itself using only:
+The target neuron computes
 
-- the recent activity around that connection; and
-- a feedback signal saying how wrong the prediction was?
+\[
+y_j=\operatorname{ReLU}\left(\sum_i s_iq_{ij}\right),
+\]
 
-The first goal is to see whether this local learning rule reaches a useful solution at all. A smaller version trained with backpropagation will show us what the architecture can learn under a strong conventional training method, but the local method does not need to match it in the first experiment.
+where \(s_i\) is the source neuron's fixed outgoing sign: \(+1\) for
+excitatory neurons and \(-1\) for inhibitory neurons. There is no learned
+neuron-wide gain and no output clamp. Weight values are bounded above by
+`1.0`; connection biases are currently clamped at zero.
 
-The engineering goal is to remove the expensive backward pass used during training. For many common layers, training with backpropagation costs roughly three times as much as one forward prediction. Training a recurrent network is even more demanding because the system must save or recompute its earlier activity.
+Frame residuals can be positive or negative, so each output pixel has a
+positive and negative channel:
 
-Our local method will also have costs: neurons store input histories, and corrections must travel over the active graph. We therefore need to measure the real speed and memory use instead of assuming it will be cheaper.
+\[
+\widehat{\Delta x}
+=\widehat{\Delta x}^{+}-\widehat{\Delta x}^{-}.
+\]
 
-Later experiments will test larger networks and longer videos. Pruning should also make prediction cheaper over time by removing connections that the network does not need. A failed experiment can still teach us whether the problem was assigning feedback, remembering older events, keeping the network stable, or finding a useful set of connections.
+The predicted next frame is the current frame plus this residual.
 
-## Deciding which connection deserves credit
+### Spatial and temporal organization
 
-Knowing that the final prediction is wrong does not tell us which hidden connection caused the mistake. This is called the **credit-assignment problem**. A single score can say whether the whole network did well, but it cannot say which connection helped or hurt.
+Hidden layers preserve two-dimensional Cartesian topology. In the multi-dot
+benchmark, the hidden maps contract linearly from a configured peak side
+length to the 16×16 output side. For example, depth three and peak side 42 use
+hidden sides `42 → 29 → 16`.
 
-The first version follows a simpler rule:
+Connections are sampled with two-dimensional Gaussian locality. Cartesian
+models apply locality to input, hidden, and output projections; a
+hidden-only locality scope would break the spatial interpretation.
 
-1. For each prediction, every neuron records **each input value it received**, which connection supplied it, the connection's weight and bias at that time, and the neuron's output.
-2. When the real next frame arrives, every output neuron receives a signed correction. The correction is positive if its prediction was too low and negative if its prediction was too high. Its size is proportional to the error.
-3. Correction travels backward over the **same connections** used for the forward prediction. There is no separate random feedback matrix. Only connections and neurons that were active during that prediction take part.
-4. As each correction arrives over a connection, that connection's bias is corrected immediately. Because bias is subtracted in the forward equation, a positive “prediction too low” correction decreases bias.
-5. The neuron waits until it has received the expected corrections from all active downstream connections for that prediction. It combines them into one aggregate correction.
-6. The neuron then updates the weights of its active incoming connections using the aggregate correction and the exact input values stored for those connections.
-7. The aggregate correction is passed backward over those same active incoming connections, and the process continues toward the input.
+The first hidden stage stores its previous raw output and emits interleaved
+positive and negative one-cycle differences. Ordinary later hidden layers are
+stateless between frames. This explicit delay is a model component, not a
+claim that an ordinary biological neuron is an LSTM.
 
-For a correction $c_{j \leftarrow k}$ arriving at neuron $j$ over connection $j \rightarrow k$, first update that connection's bias:
+### Purkinje-like side readout
 
-$$
-b_{jk} \leftarrow b_{jk} - \eta_b c_{j \leftarrow k}
-$$
+Each predictive hidden layer is divided into spatial microcolumns. A maximum
+from each microcolumn feeds a small side tap; taps from all depths are
+concatenated and mapped to a task embedding.
 
-After all expected corrections arrive, combine them using the recorded nonnegative contribution $q_{jk}$ of each active outgoing connection:
-
-$$
-C_j = \frac{\sum_k q_{jk}\,c_{j \leftarrow k}}{\sum_k q_{jk} + \epsilon}
-$$
-
-This normalization prevents a high-fanout neuron from receiving a correction merely because it has many downstream connections. Strongly active paths have more influence than barely open paths, while positive and negative corrections still cancel. Then update the incoming weights:
-
-$$
-w_{ij} \leftarrow w_{ij} + \eta_w C_j x_i
-$$
-
-Here $x_i$ is the exact input that neuron $j$ recorded from connection $i \rightarrow j$ during that prediction. If $x_i$ was zero or the ReLU connection did not activate, that connection is not updated. This is intentionally simpler than backpropagation: it does not calculate a chain of derivatives or use a separate feedback network.
-
-Weight correction keeps a fixed scale and is therefore proportional to the recorded source activation. Connection bias uses a bounded proportional-integral (PI) correction. Each connection keeps a small integral trace of the corrections that have reached it:
-
-$$
-I_{ij}[t] = \mathrm{clip}\left(\lambda I_{ij}[t-1] + c_{ij}[t], -I_{\max}, I_{\max}\right)
-$$
-
-$$
-\Delta b_{ij}[t] = K_P c_{ij}[t] + K_I I_{ij}[t], \qquad b_{ij} \leftarrow b_{ij} - \Delta b_{ij}[t]
-$$
-
-The proportional term reacts to the current error. The integral term remembers
-a persistent error and adds a gradually increasing push in the same direction.
-Opposite errors unwind that memory instead of resetting it abruptly. The decay
-$\lambda<1$ and limit $I_{\max}$ prevent old errors from accumulating without
-bound. Every connection trace decays once per learning cycle; only an active
-connection receiving a nonzero correction adds new integral state.
-
-This is still local: $c_{ij}$ is the correction already travelling through connection $i\rightarrow j$. It does not require a derivative, a replayed forward pass, or a separate feedback matrix. Unlike the earlier same-sign rule, it grows linearly with accumulated error rather than doubling exponentially. That earlier rule is retained in [Unsuccessful and inconclusive experiments](UNSUCCESSFUL_EXPERIMENTS.md).
-
-### Ideas removed from the active rule
-
-Positive-only reinforcement, centered reinforcement, signed pruning votes, and connection-pair merging were implemented but did not show useful improvements. They remain documented with equations and measurements in [Unsuccessful and inconclusive experiments](UNSUCCESSFUL_EXPERIMENTS.md), rather than being presented as parts of the current proposal.
-
-This simplicity is also the main risk. The same correction may not be appropriate for every active connection, especially when weights can be negative or several paths cancel each other. The purpose of the first experiment is to find out whether this rough active-path correction is still enough to reach a useful solution. If it fails, later versions can test weight signs, local slopes, eligibility traces, or random feedback one at a time instead of assuming them from the start.
-
-Hinton's Forward-Forward algorithm is another useful comparison. It trains each layer using examples of “good” and “bad” data instead of sending an error backward through the whole network [[9](#references)]. We can test it later, after understanding the simpler rule above.
-
-### Deep correction: plasticity replay
-
-The successful one-hidden-layer rule does not tell a deeper neuron which of
-its active incoming connections was responsible for a poor desired state.
-Deep correction retains ordinary active-connection PI correction while using
-the local weight update requested by each eligible edge to propagate a signal
-to the preceding layer.
-The source neuron's fixed outgoing sign $s_i\in\{-1,+1\}$ reverses local
-correction for inhibitory paths. Inactive connections receive no correction
-and can later be physically removed.
-
-This resembles a neo-Hebbian three-factor learning rule, but only
-approximately. In that literature, correlated presynaptic and postsynaptic
-activity creates a temporary eligibility trace, and a distinct third signal
-such as reward, novelty, or a neuromodulator determines whether plasticity
-occurs [[8](#references), [19](#references)]. Here the recorded edge
-contribution plays the role of local eligibility, the desired-state correction
-plays the modulatory role, and the PI value supplies temporal memory. It is not
-an implementation of spike-timing-dependent plasticity, and the PI value is
-not an independent biological neuromodulator.
-
-#### Biological control analogy
-
-The PI terms have a plausible but explicitly hypothetical biological analogy:
-
-- Phasic dopamine can encode reward-prediction error and modulate
-  NMDA-dependent plasticity and AMPA-receptor trafficking
-  [[21](#references)]. This resembles a fast proportional teaching signal, but
-  dopamine is neither a universal scalar error nor literally $K_P$.
-- Activity-dependent H2S signaling and protein S-persulfidation can facilitate
-  NMDA-dependent long-term potentiation, including through serine racemase and
-  d-serine availability [[22](#references)]. The original hypothesis here is
-  that repeated activity accumulates a slower H2S/S-persulfidation state,
-  inactivity or opposing signals let it decay, and that state modulates
-  synaptic strength. This has the same accumulate, retain, and unwind structure
-  as the bounded $K_I$ trace. The chemical signal need not be signed:
-  H2S-dependent maintenance or potentiation can oppose constitutive receptor
-  turnover and synaptic decay, so withdrawal of H2S unwinds strength. Reduced
-  CSE and protein persulfidation in human Alzheimer disease, together with
-  partial rescue by an H2S donor in a mouse model, support this maintenance
-  interpretation [[24](#references)].
-- Calbindin shapes the amplitude and time course of calcium transients in
-  Purkinje cells [[23](#references)]. The weaker hypothesis is that calcium
-  buffering supplies derivative-like damping indirectly through rapid changes
-  in membrane voltage and intracellular calcium. Unlike a true $K_D$ term, it
-  responds to neuronal dynamics rather than the derivative of prediction
-  error.
-
-The current learner implements PI, not PID. A $K_D$ term is justified only if
-measured corrections oscillate or overshoot, because temporal differencing can
-also amplify frame-level noise.
-
-An earlier design added a second PI trace and ranked harmful incoming edges
-within every neuron. It learned, but Gaussian structural locality now matches
-or exceeds it with less state and correction-time work. Its equations and
-measurements are retained in [Alternative designs](ALTERNATIVE_DESIGNS.md).
-
-The output target is the externally observed signed pixel error
-$e=\Delta_{\text{true}}-\Delta_{\text{predicted}}$. The positive and
-negative output channels receive corrections $[e,-e]$. After those output
-connections are updated, their recorded contributions $q_{ij}$ assign a
-local correction to each neuron in the last hidden layer:
-
-$$
-C_i = \frac{\sum_j s_i q_{ij} c_j}{\sum_j q_{ij} + \epsilon}, \qquad h_i^* = h_i + C_i
-$$
-
-The incoming connections of that hidden layer are then updated toward $h^*$.
-With one hidden layer, correction stops there: no replay is needed because the
-real next frame supplied the error. Below the final hidden layer, an eligible
-edge from source $i$ to target $j$ requests
-
-$$
-\Delta w_{ij}^{\mathrm{request}}
-  = \eta s_i c_j x_i .
-$$
-
-The source correction implied by that local plasticity request is recovered
-without dividing by the current weight:
-
-$$
-r_{ij} =
-\frac{\Delta w_{ij}^{\mathrm{request}}}{\eta x_i}
-=s_i c_j .
-$$
-
-Requests from eligible outgoing edges are averaged for each source neuron and
-added to its recorded activation, with the result clamped at zero. This
-plasticity replay is the active strategy. It is a local credit heuristic rather than
-the gradient: downstream requests may conflict, averaging discards confidence,
-and a source with no eligible active edge receives no correction.
-
-For $E$ physically present edges, a full forward or replay sweep is $O(E)$.
-PI adds one stored scalar and a small constant number of operations per active
-edge. Pruning can reduce both costs, but no efficiency claim is justified
-without operation counts, wall time, edge density, and replay frequency.
-
-## Proposed model
-
-### State and connectivity
-
-- Start with a small network in which only some possible connections are active.
-- For the current prediction, every neuron keeps the exact input and active path needed when its matching correction arrives. Between pruning events, the implementation keeps only activity counts and pruning votes; it does not keep old activation signatures whose meaning would become stale as weights and biases change.
-- Ordinary hidden neurons are stateless between video frames. Remembering an input briefly until its matching correction arrives is training bookkeeping, not temporal neuron state.
-- Keep stateful memory neurons as a separate future class. An NMDA-inspired memory neuron may eventually retain and amplify selected activity, but ordinary hidden neurons should not acquire that behavior implicitly.
-- The current experiment uses a simple one-frame input delay so it can observe motion before introducing learned memory neurons. It supplies the current and previous frames to the first hidden layer with independent connections.
-- Include ordinary forward connections, shortcuts, and a limited number of sideways or backward connections.
-- A connection carries its current weight, connection-specific bias, and one bounded PI integral trace. Bias is updated when an individual correction passes through; weight is updated from the receiving neuron's aggregate correction multiplied by the connection's recorded input. Ordinary pruning preserves the traces of surviving connections, discards removed traces, and initializes newly created connections at zero.
-- Predict how the next frame will differ from the current frame instead of generating the whole next frame from scratch.
-
-At time $k$, the input delay constructs
-
-$$
-z[k] = [x[k], x[k-1]]
-$$
-
-Each connection into an ordinary hidden neuron then produces
-
-$$
-q_{ij}[k] = \mathrm{ReLU}(z_i[k] w_{ij}[k] - b_{ij}[k])
-$$
-
-and the neuron sums its incoming contributions:
-
-$$
-h_j[k] = \sum_i q_{ij}[k]
-$$
-
-The first frame of a clip initializes the input delay, and prediction training begins with the second frame. No hidden activation is carried into the next time step. Current-frame and delayed-frame connections have independent weights and gates, so the model can learn how much each source matters instead of being forced to use a fixed temporal difference.
-
-Each connection output is nonnegative. A negative weight or a large positive bias suppresses a connection rather than sending a negative contribution directly. If active inhibition is needed later, it must be represented by a different connection equation; the initial experiment treats inhibition as connection-level suppression. Because a frame delta can be positive or negative, the output uses separate positive and negative channels and subtracts them: $\widehat{\Delta x}=\widehat{\Delta x}^{+}-\widehat{\Delta x}^{-}$.
-
-The whole system is discrete-time by construction:
-
-$$
-z[k] = [x[k], x[k-1]], \qquad h[k] = F(z[k]; w[k], b[k])
-$$
-
-Future memory, recurrent, or sideways neurons will read explicitly stored state from time $k$ to produce time $k+1$; they will not propagate continuously inside one time step. When the real frame at $k+1$ arrives, its correction is matched with the recorded active paths from prediction $k$. The resulting parameter changes are used for later predictions.
-
-Activity counters grow between pruning events. After pruning has used them to find weak connections, they are cleared and a new window begins. Neuron merging instead re-evaluates the current network on a fixed probe set at pruning time.
-
-Purkinje and granule cells are useful inspiration, but looking biologically similar does not prove that two systems learn in the same way. Any biological analogy should lead to a specific idea we can test.
-
-### Removing and creating connections
-
-After a short warm-up that collects enough history for the first decision, prune small groups of connections frequently. Early pruning keeps both forward activity and correction routing manageable. During this exploration period, activate roughly as many new connections as are removed so that an early mistake can be reversed.
-
-Later, it will enter a cleanup phase and remove more connections than it creates. This should make the final network smaller and cheaper to run.
-
-A connection has its own bias, which acts like a gate on that connection. If correction repeatedly pushes the bias so far that the connection almost never activates, the connection serves little purpose and is a pruning candidate. The cleaned deep experiment also removes a connection whose positive weight has fallen below a configurable minimum: an edge with negligible gain can remain nominally active while contributing almost nothing. Removing either kind of weak edge eliminates its lookup, routing, and PI-state overhead.
-
-The larger computational savings may come from merging redundant neurons rather than individual connections. At each merge attempt, the moving-dot experiment re-runs all 288 position-and-direction states through the current network. This avoids deciding from an old path that may have changed since it was recorded. Merging is directional: remove neuron A only when its behavior is contained by survivor B.
-
-- Incoming containment is $|A_{\mathrm{in}}\cap B_{\mathrm{in}}|/|A_{\mathrm{in}}|$; B is allowed to respond to additional inputs.
-- Outgoing containment is measured in the same direction; B is allowed to affect additional targets.
-- Where A is active, its output must be approximately proportional to B's output. Matching binary activation alone is insufficient.
-- Fit B's incoming weights and biases to reconstruct the combined hidden output $A+B$, then fit its outgoing weights and biases to reconstruct both neurons' former contributions.
-- Accept the merge only when every affected outgoing target remains within a chosen reconstruction-error tolerance; then remove all incoming and outgoing edges belonging to the redundant neuron.
-
-Bias adjustment alone cannot generally absorb A: changing a bias adds a constant offset while A's contribution varies with its input and weight. Fitting both weight and bias is the smallest affine correction that can represent a varying contribution. The exhaustive reconstruction check decides whether that approximation is actually safe.
-
-If two hidden outputs are proportional, $h_b\approx\alpha h_a$, their outgoing weights can be folded as
-
-$$
-w' = \frac{w_a + \alpha w_b}{1 + \alpha}, \qquad b' = b_a + b_b
-$$
-
-The code does not assume these approximations are safe: it reconstructs the merged hidden output and every affected outgoing contribution on all 288 states, then rejects the merge if the relative error is too large. This is stricter than matching Jaccard signatures alone.
-
-Pruning is also responsible for exploration. At every pruning event, randomly reactivate a small fraction of inactive connections when nearby neurons have been active and firing. Reset their bias so they can open, give them a small weight, and protect them from immediate re-pruning for one history period. This gives mistakenly suppressed paths a chance to become useful again.
-
-Completely new connections can be chosen randomly at first. Later, we can test whether choosing endpoints near active neurons works better.
-
-Other research has shown that changing a network's wiring during training can help, although strong methods such as RigL use gradients to choose new connections [[10](#references)]. We want to learn whether local signals are enough.
-
-The moving-dot pruning experiment removes connections that were never active during the preceding 1,000-observation window and randomly reactivates `5%` of the removed count near endpoints that were active. Training uses overlapping transitions from continuous ten-frame trajectories. On the old explicit two-frame architecture, across five seeds after 10,000 observations:
-
-- no pruning reaches `74.7%` mean one-step accuracy and `15.9%` rollout accuracy;
-- periodic inactive-edge pruning keeps `54.6%` of connections and reaches `72.2%` one-step and `15.9%` rollout accuracy; and
-- mean MSE remains nearly identical: `0.01994` without pruning and `0.01992` with pruning.
-
-Pruning therefore compressed that architecture substantially with a modest one-step accuracy cost. A later controlled five-seed test at width 86 exposed an implementation error specific to PI: rebuilding the edge lists reset the integral traces of every surviving connection. At 10,000 observations, matched proportional-only correction reached `89.4%` without pruning and `90.0%` with pruning; PI reached `92.0%` without pruning but only `89.3%` when its traces were reset every 1,000 observations. Preserving surviving traces, deleting only removed traces, and giving reactivated edges zero-valued traces raises pruned PI to `93.6%`. Pruning can therefore coexist with PI; the integral memory must follow the stable identity of each surviving edge.
-
-Changing aggregation to the current activation-weighted rule alters that interaction. At width 86 across five seeds, it reaches `92.1%` without pruning and `91.1%` with pruning while retaining `64.4%` of connections. Weighting does not improve this wider model's one-step score, and its pruning schedule now needs to be recalibrated rather than inheriting the unweighted result.
-
-The neuron-level merge implementation still correctly collapses deliberately duplicated ReLU neurons while preserving their historical outgoing contribution. A successful merge reconstructs several edges rather than preserving their identity, so it still initializes the affected PI traces again; naturally learned merges have not yet occurred in this model.
-
-Directional containment is a better candidate test than symmetric Jaccard similarity, but it does not change the result on this small model. Across five seeds, containment thresholds `0.95`, `0.80`, `0.60`, `0.40`, and `0.30` all produce zero merges at `10%` reconstruction tolerance. In one representative seed, the strongest directed candidate has incoming containment `0.656`, outgoing containment `0.415`, and conditional output cosine similarity `0.716`. Its outgoing behavior is not close to being a subset, and reconstruction rejects it. The safe interpretation remains that this model contains no behavior-preserving neuron redundancy. A larger and deeper model will provide a more meaningful test. Earlier misleading or ineffective pruning and merging attempts are recorded in [Unsuccessful and inconclusive experiments](UNSUCCESSFUL_EXPERIMENTS.md).
-
-Connections are now stored as physical edge lists containing source index, target index, weight, and bias. Pruning consumes and clears the current history, then removes entries from these arrays; reactivation appends only source-target pairs that do not already exist. Forward and correction propagation therefore visit present connections rather than multiplying a dense matrix by a presence mask.
-
-Having fewer connections still does not automatically make a program faster. Scatter operations can lose to highly optimized dense matrix multiplication on a tiny network, even when they perform fewer conceptual operations. We will therefore report both the number of present and active connections and measured running time as the model grows.
-
-### Awake and sleep phases
-
-While “awake,” the network receives real video, predicts the next frame, and saves a small number of recent sequences. During a later “sleep” phase, it receives no new video. It replays saved or imagined sequences while adjusting connections. Earlier work suggests that replay can reduce forgetting [[11](#references)].
-
-An LSTM is probably the wrong memory primitive for this system: its gates are learned, normally by backpropagation through time, whereas this experiment needs storage that works before anything is trained. Start with an untrained, dimension-preserving memory block. For an $n$-value input, it has an $n$-value output and acts as a one-step delay:
-
-$$
-y[k] = m[k], \qquad m[k+1] = x[k]
-$$
-
-A longer block is a bounded FIFO or ring buffer containing $L$ such vectors. It introduces no learned weights or gates; its explicit cost is $O(Ln)$ memory. This gives the network access to an earlier signal without asking a neuron to discover how to preserve it.
-
-During ordinary forward operation, the block receives a signal from upstream, stores it, and transmits the preceding signal downstream. During replay, it emits the stored sequence in reverse temporal order, from newest to oldest. Biological reverse replay is observed in hippocampal place-cell sequences, although that observation does not establish that the same mechanism will help this learner [[18](#references)].
-
-Reversing time and reversing network direction are different experiments. The first version should reverse only temporal order while using the ordinary forward path. A later bidirectional version can replay toward the neurons that originally produced the signal, but it will need explicit ports and a rule preventing a replayed value from being immediately written back into the same buffer.
-
-This memory block does not solve credit assignment or compress its contents; it simply makes recent state available. Compare no memory, one-step delay, short FIFO, forward replay, and reverse replay. Add sleep only after the awake-only network has learned something useful.
-
-### Weights as temporal memory
-
-Because weights change while the system is running, they may store recent experience as well as long-term structure. This idea is related to **fast weights**, where quickly changing synaptic values act as temporary memory [[16](#references), [17](#references)].
-
-Using one value for both temporary memory and permanent knowledge risks overwriting useful behavior. A later experiment can split each effective weight into slow and fast parts:
-
-$$
-w_{ij}[k] = s_{ij}[k] + m_{ij}[k]
-$$
-
-$$
-m_{ij}[k+1] = \lambda_m m_{ij}[k] + \gamma\,\Delta w_{ij}[k]
-$$
-
-The fast part $m$ stores and amplifies recent corrections, then fades according to $\lambda_m$. The slow part $s$ changes only after corrections repeat or are consolidated during sleep. This is computationally similar to giving a synapse a temporary chemical state. The comparison should test whether fast weights improve temporal prediction or merely make the network unstable and forgetful.
-
-### Attention or focus
-
-A separate network could select the important part of each image. However, training that network with backpropagation would mean that the complete system is not backpropagation-free. Begin with images small enough that this focus system is unnecessary. Test focus later as a separate addition.
-
-## First PyTorch test
-
-The smallest implementation is a chain with one input, one hidden neuron, and one output neuron. It uses the connection equation and active-path correction above, but no automatic differentiation, `loss.backward()`, or optimizer.
-
-Create the environment and run it:
-
-```bash
-conda env create -f environment.yml
-conda activate backout-backprop
-python -m experiments.toy.scalar_chain
-python -m experiments.toy.two_head_fork
-python -m pytest -q
-```
-
-The test learns the simple mapping $y=0.8x$. This is not the final video experiment. It checks four basic pieces first:
-
-1. a positive correction increases an active weight;
-2. because bias is subtracted, the same correction decreases bias and opens the gate;
-3. inactive connections receive no correction; and
-4. the full two-connection chain reduces error without PyTorch autograd.
-
-If this test fails, adding images or recurrence will not repair the learning rule.
-
-The second implementation connects the hidden neuron to two output heads. Head 1 learns $y_1=0.8x$ and head 2 learns $y_2=0.2x$. Each head updates independently, while the hidden connection receives their average correction. An explicit test gives the heads equal and opposite corrections and verifies that:
-
-- the head weights move in opposite directions; and
-- their corrections cancel exactly at the shared hidden connection.
-
-This tests the intended consensus behavior before replacing scalar input with moving-dot video.
-
-## Minimal experimental ladder
-
-### Stage 0: verify credit assignment
-
-Start with fixed-rate grayscale video containing one object moving at constant velocity and bouncing elastically from the frame boundaries. A one-frame input delay supplies the current and previous frames to the first hidden layer; every hidden layer itself remains stateless. Each later training step follows the intended operating loop:
-
-1. present the current frame $x_t$;
-2. predict the frame delta $\widehat{\Delta x_t}$;
-3. form the next-frame prediction $\hat{x}_{t+1}=x_t+\widehat{\Delta x_t}$;
-4. reveal the real next frame $x_{t+1}$;
-5. compute the signed prediction error; and
-6. send the correction through the active path and update each active connection from its exact stored input, without automatic differentiation or replaying the forward computation.
-
-Training uses ten consecutive frames from one trajectory, giving eight overlapping prediction-and-correction steps, before restarting the dot from a new random state. This makes history inside each clip temporal while still exposing the model to varied positions and velocities.
-
-First, check whether prediction error goes down during training and eventually levels off. It should not grow without limit or swing wildly.
-
-Next, give the network movement paths that it did not see during training. Test both:
-
-- one-step prediction, where every input frame is real; and
-- long prediction, where the network must use its own predicted frame to predict the following frame.
-
-Measure image error, the error in the object's predicted position, the number of active connections, update time, and results across several random starting networks.
-
-The frozen-hidden ablation tests whether backward correction actually teaches the hidden layer or whether the output layer merely learns over fixed random features. Across five seeds after 10,000 observations, the full local learner reaches `74.7%` mean one-step accuracy and residual MSE `0.01994`. Freezing all hidden weights and connection biases while continuing to train the output layer reaches only `0.08%` accuracy and MSE `0.03973`; its rollout is effectively persistence (`7.0%`). A longer single-seed frozen run improves slowly to only `27.1%` one-step accuracy after 100,000 observations, compared with roughly `99%` for the full learner. Hidden correction is therefore essential in this experiment.
-
-Run the current Stage 0 implementation with:
-
-```bash
-python -m experiments.moving_dot.shallow
-```
-
-After 10,000 online observations on continuous ten-frame clips of 6×6 bouncing-dot video, the deterministic PI test run without pruning achieves:
-
-- delta MSE of `0.017459`, compared with `0.055556` for persistence;
-- `84.6%` correct next positions; and
-- `14.5%` correct positions over an eight-step autoregressive rollout, compared with `7.0%` for persistence.
-
-Across five seeds, activation-weighted correction reaches `82.2%` mean one-step accuracy, `16.4%` rollout, and `0.017671` MSE. The earlier unweighted mean reached `80.0%`, `17.1%`, and `0.018335`. Weighting therefore improves one-step position and image error but slightly reduces rollout and increases one-step variation from `2.66` to `4.17` percentage points.
-
-The abandoned all-hidden residual-state experiment and its PI comparison are retained in [Unsuccessful and inconclusive experiments](UNSUCCESSFUL_EXPERIMENTS.md). It was not equivalent to input memory: it forced fixed temporal coefficients after nonlinear transformations and added temporal state to every hidden stage.
-
-The saved `moving_dot_final_prediction.png` compares a one-step prediction with the real next frame after advancing through eight real frames. Every prediction uses the real current frame and the input delay retains its predecessor; it does not feed predicted pixels back into the model. Autoregressive rollout remains a separate stress test.
-
-The current defaults are weight correction `0.05`, $K_P=0.0015$, $K_I=0.00015$, $\lambda=0.99$, and $I_{\max}=20$. These values are experimental settings, not yet a general rule for choosing PI gains.
-
-A controlled width sweep on the old explicit two-frame baseline shows that the 48-neuron hidden layer was capacity-limited. Across five seeds after 10,000 observations with ten-frame clips:
-
-- 48 hidden neurons: `79.4%` one-step accuracy, `15.8%` rollout accuracy, `0.01839` MSE, and 13,824 learned parameters;
-- 96 hidden neurons: `92.4%`, `18.8%`, `0.01389`, and 27,648 parameters; and
-- 192 hidden neurons: `98.2%`, `21.3%`, `0.01065`, and 55,296 parameters.
-
-Mean training time in this small CPU experiment rises from `1.85` to `2.57` and `4.01` seconds respectively. Width strongly improves one-step learning and reduces variation between seeds, but rollout improves much less. More capacity therefore does not solve error accumulation when predictions are fed back into the model.
-
-The input-to-output shortcut experiment was removed after it traded a large loss in one-step accuracy for a smaller rollout improvement. Its results are preserved in [Unsuccessful and inconclusive experiments](UNSUCCESSFUL_EXPERIMENTS.md).
-
-### Stage 0a: active-path inverse targets through depth
-
-The cleaned deep experiment uses two hidden layers by default, with depth as a
-parameter. It has no broadcasters, long-range shortcuts, active-fan-in
-normalization, hidden-layer homeostasis, learned inverse, or automatic
-differentiation. Hidden layer one alone carries temporal state; later layers
-are stateless. The default hidden size of 96 learns 48 raw features from the
-current frame and exposes both directions of change as 96 nonnegative values,
-matching the established moving-dot model's 48 learned first-layer feature
-detectors:
-
-$$
-h_1[k] = \left[\mathrm{ReLU}(u[k] - u[k-1]), \mathrm{ReLU}(u[k-1] - u[k])\right]
-$$
-
-The two directions are interleaved by feature rather than stored in separate
-positive and negative blocks. Output delta channels use the same per-pixel
-interleaving. This preserves spatial adjacency for Gaussian local
-connectivity: the positive and negative forms of one feature or pixel occupy
-neighboring positions.
-
-Every raw feature is connected to every input pixel. The true output is
-allocated over the recorded active contributions and inverted through
-already-updated connections to generate each preceding desired state. The
-ordinary PI rule corrects only active incoming connections.
-
-Before this correction, an initial tied-decoder implementation multiplied by
-the forward weights instead of dividing by them. Its five-seed baseline used
-48 neurons per hidden layer and 10,000 online observations. It reached:
-
-- mean residual MSE `0.05408`, only slightly better than persistence
-  (`0.05556`);
-- mean one-step position accuracy `0.23%`; and
-- mean eight-step rollout accuracy `2.89%`, below the `7.0%` persistence
-  position baseline.
-
-That result is consistent across seeds and is not useful convergence. Hidden
-updates are doing something—a single-seed frozen-hidden control remains at
-`0%` position accuracy—but they do not assign enough position-specific credit.
-A no-competition control reaches lower MSE (`0.05077`) and `1.6%` position
-accuracy in the same seed, so the initial competition gains do not explain the
-entire failure and do not improve it.
-
-Replacing the tied decoder with contribution-allocated inversion improves the
-single-seed residual MSE monotonically from `0.05757` to `0.04600` after
-10,000 observations without pruning. However, one-step position accuracy
-remains `0%` and rollout reaches only `4.88%`. This is a better image-error
-trajectory, but it is not yet useful motion prediction and still requires a
-multi-seed evaluation.
-
-With contribution-allocated inversion, simple inactivity pruning every 1,000
-observations removes 4,797 of 7,488 connections (`64.1%`) and reaches
-`0.04466` MSE, while position accuracy remains `0%`. This supports the
-engineering claim that the graph can be compressed without causing this
-failure, but it is not yet evidence of useful prediction. Competition-gain
-sweeps from `K_P=0` through `0.05`, with
-`K_I=K_P/10`, all remain at `1.6%` after 4,000 observations in the discarded
-tied-decoder version. The inverse-target and connection-ranking hypotheses
-therefore remain unproven.
-
-An initial 48-channel paired trial used 24 raw features. Its one-hidden-layer
-result was invalidated by unnecessarily inverting the output layer. After
-replacing that inversion with direct contribution-weighted correction, the
-current 96-channel model reaches `0.015159` residual MSE, `94.5%` one-step
-position accuracy, and `16.6%` eight-step rollout accuracy after 10,000
-observations in one seed. It prunes 821 of 8,640 connections (`9.5%`). The
-trajectory rises from `31.6%` at 2,000 observations to `78.7%` at 4,000 and
-`95.7%` at 8,000 before ending at `94.5%`. This is a large correction of an
-implementation mismatch, not yet a multi-seed result or evidence that inverse
-targets work through depth.
-
-The first fixed-inhibition experiment follows Dale's principle: a hidden
-neuron is assigned a permanent excitatory or inhibitory output sign, rather
-than learning independent signs for each outgoing connection. Purkinje cells
-provide a relevant but incomplete biological analogy because they combine
-very high input convergence with inhibitory output; granule and basket cells
-have different connectivity patterns, so “inhibitory means highly connected”
-is not a general cerebellar rule [[20](#references)].
-
-The initial inhibition sweeps were entangled with the now-removed ranked
-negative-feedback mechanism. Those measurements and the separate
-high-connectivity inhibitory-neuron variant are preserved in
-[Alternative designs](ALTERNATIVE_DESIGNS.md).
-
-The first structural-locality ablation replaces the complete bipartite layers
-with a fixed edge budget sampled without replacement from a Gaussian around
-each source neuron's proportionally mapped position:
-
-$$
-P(i\rightarrow j) \propto \exp\left(-\frac{(p_j-c_i)^2}{2\sigma^2}\right)
-$$
-
-This gives mostly short connections with occasional long-range tails rather
-than a hard neighborhood boundary. With 10% connectivity and $\sigma=0.1$,
-the two-hidden-layer graph starts with 1,908 connections instead of 17,856.
-To isolate topology, this first test uses no inhibitory neurons and no ranked
-negative-feedback competition.
-
-After 10,000 observations in the same seed, the dense $N=6$ control reaches
-`66.8%` one-step accuracy, `10.5%` rollout, and `0.021179` MSE in 48.8
-seconds. The local model reaches `28.1%`, `9.8%`, and `0.026590` in 18.2
-seconds. It retains 1,355 connections after ordinary inactivity pruning,
-versus 13,566 for the dense model. Its one-step accuracy is still rising at
-10,000 observations, so sparse locality has not prevented learning, but it
-has not preserved the dense model's immediate accuracy. A later hard local
-winner approximation of basket-cell inhibition failed and was removed; its
-results are recorded in
-[Unsuccessful and inconclusive experiments](UNSUCCESSFUL_EXPERIMENTS.md).
-
-Holding $\sigma=0.1$ fixed while sweeping connectivity from 10% to 100%
-finds a single-seed optimum at 50%. That model starts with 8,928 connections
-and retains 7,661 after pruning. It reaches `67.6%` one-step accuracy, `16.4%`
-rollout, and `0.019925` MSE. After the ranked mechanism and its second per-edge
-PI trace are physically removed, an isolated rerun takes 4.77 seconds and
-stores one PI scalar per surviving edge. This slightly exceeds the dense
-$N=6$ model on every measured accuracy metric while using 56.5% as many
-surviving connections and avoiding its per-neuron negative-feedback ranking.
-The nearby results are lower: 40% reaches `59.8%` one-step, 60% reaches
-`64.3%`, and 70% reaches `62.5%`. The 50% result is therefore the best tested
-trade-off for this seed, not yet a seed-independent optimum.
-
-Remeasuring fixed inhibition after removing ranked negative tolerance produces
-the strongest deep result so far. With 50% Gaussian locality and 6% inhibitory
-neurons, the model reaches `81.2%` one-step accuracy, `20.1%` rollout, and
-`0.017959` MSE while retaining 8,003 connections and training in 4.83 seconds.
-The matched dense 6%-inhibitory model reaches `75.6%`, `15.6%`, and `0.017844`
-with 14,540 connections in 6.82 seconds. The local positive-only model reaches
-`67.6%`, `16.4%`, and `0.019925`. In this seed, structural locality and
-fixed-sign inhibition therefore provide complementary gains; multi-seed
-verification is still required.
-
-### Task-modulated predictive trunk
-
-The new direction combines a self-supervised predictive signal with a sparse
-labeled task signal.
-
-The **predictive trunk** is the wide, deep, structurally sparse network studied
-above. It receives continuous sensory frames and learns a next-frame residual
-from self-supervised error. Its hidden state is treated as a large distributed
-feature map: useful structure may be present without any individual neuron
-having an immediately interpretable task meaning.
-
-The **task readout** receives taps from selected predictive hidden layers, but
-is not inserted between those layers:
-
-$$
-x_t \rightarrow H_1 \rightarrow H_2 \rightarrow \cdots
-\rightarrow \widehat{x}_{t+1},
-$$
-
-$$
-[T_1(H_1),T_2(H_2),\ldots] \rightarrow R
-\rightarrow \widehat{z}.
-$$
-
-Each $T_i$ is a small fully connected Purkinje-like side bottleneck. The taps
-do not interrupt the predictive path, but their correction does continue into
-the hidden layers. Consequently, labeled learning is intentionally allowed to
-reduce pixel-prediction fidelity if it reallocates predictive capacity toward
-task-relevant objects and dynamics. A matched frozen-boundary condition trains
-the same taps and readout without changing the trunk; it is a control, not the
-intended final architecture.
-
-For the first experiment, $\widehat{z}$ has two nonnegative outputs:
-`contact` and `no contact` for Physion Drop. The official Boolean outcome is
-converted to `[1,0]` or `[0,1]`. This is supervised task correction rather
-than sequential reinforcement learning, even though it plays the proposed
-role of a sparse terminal teaching signal.
-
-This is cerebellum-inspired rather than a literal circuit claim. Granule cells
-and parallel fibers provide a very large basis to Purkinje cells; basket and
-stellate cells provide feed-forward inhibition that regulates Purkinje
-activity; climbing fibers provide a distinct teaching signal; and Purkinje
-cells influence extracerebellar targets through the deep cerebellar nuclei
-[[20](#references)].
-The proposed taps correspond computationally to access to the predictive
-basis. They should not be identified anatomically with basket cells, nor is
-next-frame prediction an established description of granule-cell learning.
-
-Alternating bottlenecks inside the predictive path tested a different idea:
-they compressed or added depth to the world model itself and consistently
-hurt convergence. Those measurements and the abandoned max/leak variants are
-now recorded only in
-[Unsuccessful and inconclusive experiments](UNSUCCESSFUL_EXPERIMENTS.md).
-
-The CPU pilot uses ten task neurons per predictive hidden layer. It
-concatenates those tap states into the binary head. Every observed transition
-receives ordinary RGB next-frame correction; four evenly spaced states in the
-complete observed trajectory also receive the clip's contact correction.
-Task-head correction is inverted into every tap, combined with correction
-arriving from deeper taps, and applied once to each predictive hidden layer.
-The count of ten is a small-task starting point, not a general embedding-size
-claim.
-
-For this video pilot, a fixed 4×4 average-pooling adapter first converts each
-128×128 frame into a spatially organized 32×32 frame. The first predictive
-layer then receives the frame difference directly. Every adapted scalar is
-represented by adjacent nonnegative channels
-
-$$
-\left[\max(x_t-x_{t-1},0),\ \max(x_{t-1}-x_t,0)\right].
-$$
-
-The grayscale baseline therefore produces 1,024 held values and 2,048
-first-layer residual inputs. Its matched RGB condition produces 3,072 and
-6,144 respectively. The adapter has no learned weights, biases, or correction
-state. Residual-only input removes unchanged scene content, so a later matched
-experiment may need to add a held-frame pathway if the stationary target cannot
-be recovered from motion alone.
-
-Before correction begins, 256 unlabeled frame pairs calibrate each layer's
-connection biases sequentially. For source activation quantile
-$q=1-\rho$, where the default target activity is $\rho=0.10$, each edge starts
-with $b_{ij}=w_{ij}q_i$. This leaves random weights unchanged while ensuring
-that the observed sensor stream can open a small fraction of gates. Configure
-this with `--calibration-observations` and `--initial-edge-activity`.
-
-Calibration controls aggregate edge activity but does not guarantee sparse,
-stable neuron firing. During training, each hidden neuron therefore tracks its
-firing rate with a slow exponential average. Its target is the healthy rate
-measured during stochastic initialization, not a shared population percentage.
-Incoming excitatory and inhibitory thresholds change only outside a deadband
-around that setpoint. Homeostasis is evaluated only at the pruning cadence,
-using a small recent-frame probe rather than adding work to every correction.
-Configure it with `--homeostasis-window`, `--homeostasis-gain`,
-`--homeostasis-deadband`, and `--homeostasis-ema-gain`; setting the window to
-zero disables it.
-
-The predictive trunk now has three central empirical results:
-
-- A one-layer width-2,000 model trained on one clip reaches `60.8%` motion F1,
-  `47.4%` one-step MSE gain, and `37.0%` eight-step rollout gain.
-- With sixteen training clips and equal exposure per clip, one layer reaches
-  `+10.8%` same-scenario holdout gain and `+3.4%` cross-scenario validation
-  gain—the first transfer result better than persistence.
-- Three fan-in-normalized hidden layers improve eight-step rollout as active
-  capacity grows. Width 8,000 reaches `42.7%` rollout gain at 10,000
-  observations and `63.0%` at 20,000, using about 1.64 million active
-  inference scalars. One-step convergence is slower and unseen-clip output is
-  still unstable.
-
-The model is edge-sparse but neuron-dense: roughly 10% of connections and 90%
-of neurons activate per frame. Binary co-firing is not sufficient for safe
-neuron folding. Calibration, homeostatic bootstrap, PI sweeps, scene/depth
-curves, active-parameter accounting, fan-in normalization, and comparisons to
-KAN and dendritic models are documented in
-[Model deep dives](MODEL_DEEP_DIVES.md). Rejected structural interpretations
-remain in
-[Unsuccessful and inconclusive experiments](UNSUCCESSFUL_EXPERIMENTS.md).
-
-Reproduce controlled sweeps with:
-
-```bash
-python -m experiments.video.trunk_sweep
-python -m experiments.video.depth_scale_sweep
-```
-
-These results motivate a V1-like front end, but not an unmeasured segmentation
-stack. The next controlled architecture should train or freeze a spatial
-encoder against an explicit objective—segmentation labels, temporal region
-consistency, or a pretrained visual representation—then expose its
-spatially aligned object/edge features to the residual-prediction trunk.
-Encoder correction and predictive correction must be measured separately so
-that a stronger front end cannot conceal failure of the local trunk rule.
-
-Averaging does not by itself represent temporal order, but each predictive
-state already depends on an ordered frame transition. If that is insufficient,
-temporal memory belongs in the readout and should be tested separately rather
-than silently added to the trunk. Excitatory taps are also not mathematically
-equivalent to basket-cell inhibition: that analogy requires a represented
-subtractive or competitive effect in the readout.
-
-Locality scope is configurable because shallow networks may need global
-input/output access for nonlocal tasks. In the current moving-dot seed,
-however, restricting only the hidden-to-hidden layer performs worse than
-applying 50% locality everywhere: hidden-only locality reaches `64.3%`
-one-step accuracy, `10.5%` rollout, and `0.021387` MSE while retaining 11,089
-connections. The all-layer model reaches `67.6%`, `16.4%`, and `0.019925`
-with 7,661 connections. For this spatially local motion task, local input
-receptive fields and local output projections are useful biases. Hidden-only
-scope remains available for future tasks where distant inputs must directly
-influence arbitrary outputs.
-
-With two hidden layers, the earlier small-weight initialization produced no
-active edges in hidden layer two or the output layer. Pruning removed all
-5,760 of those edges and left only the 864 input-to-raw-feature connections;
-the model remained exactly at persistence. Increasing every hidden and output weight
-initialization to the one-hidden-layer range (`0.08–0.20`) prevents that
-collapse. After 10,000 observations, hidden-layer-two and output edge activity
-remain `8.2%` and `16.0%`; MSE falls to `0.05050` while 3,434 of 6,624 edges
-are pruned. Position accuracy nevertheless remains `0%`. Initialization was
-therefore one failure, but fixing it has not yet produced useful inverse target
-propagation. Matching 48 raw feature detectors with the 96-channel default
-improves MSE further to `0.04818` after 10,000 observations while pruning
-11,572 of 17,856 edges. Position accuracy still remains `0%`.
-
-### Stage 0b: increase structural complexity
-
-The intermediate benchmark uses two to six dots on a 16×16 grayscale canvas.
-Each dot has an integer velocity and intensity from 200 through 255. At least
-one dot reflects elastically from boundaries and one wraps to the opposite
-edge. Overlapping dots render the maximum intensity, creating temporary
-occlusion without additive brightness.
-
-A predictive trunk learns next-frame residuals. It starts with two hidden
-layers; deeper models are introduced only after the preceding depth converges.
-Each hidden layer is divided into contiguous 16-neuron microcolumns. Fixed
-microcolumn maxima feed a fully connected ten-value side tap, and the taps feed
-a fixed 49-value embedding. Positive or negative tap correction is broadcast
-to every active neuron in its microcolumn in proportion to that neuron's
-activity relative to the maximum; pooling does not restrict correction to the
-winner or divide a fixed correction budget across eligible neurons:
+The multi-dot embedding contains:
 
 - normalized object count;
-- six object slots containing presence and opacity;
-- interleaved positive/negative row and column velocity in every slot; and
-- one-hot reflecting/wrapping boundary physics in every slot.
+- object presence and opacity;
+- signed row and column velocity;
+- reflecting or wrapping boundary behavior.
 
-Predicted slots are matched to dots by minimum-cost assignment before each
-correction. The target is therefore invariant to input object order. Frame
-correction occurs on every transition; embedding correction uses four evenly
-spaced states with a fixed per-clip budget. Dots pass through one another; an
-overlap occludes the dimmer dot for that frame but does not change either
-velocity. Per-field metrics are reported beside their calibrated, untrained
-baseline because assignment itself can make random slot outputs appear better
-than chance.
+Object slots are unordered. Minimum-cost assignment matches predicted slots
+to target dots before correction. The readout is called Purkinje-like because
+it is a broad task-sensitive projection from predictive features. It is not
+an anatomical model of a Purkinje cell or cerebellar circuit.
 
-In matched two-dot, speed-one depth-two runs, width 1,024 reaches `34.4%`
-held-out granule score at 14,000 observations and stops at 24,000 with `32.2%`
-on the larger final evaluation. Width 512 peaks at `30.4%` only after 35,000
-observations and stops at 45,000 with `25.0%`. Width therefore improves both
-sample efficiency and retained prediction quality, while reducing CPU
-throughput from `112` to `49` observations per second. Purkinje accuracy
-remains approximately `83%` at both widths, and velocity remains unlearned at
-`0%`.
+## Local learning rule
 
-At width 512, plasticity replay reaches a depth-two peak/final granule score of
-`32.8%/31.0%`. At depth three it remains finite through its
-69,000-observation plateau, peaks at `25.3%`, and finishes at `23.8%`.
-The result supports stable deep local credit propagation, not an exact
-gradient.
+### Output correction
 
-The task readout uses the same explicit temporal-difference operator as the
-first predictive layer. Current Purkinje taps feed count, appearance, and
-physics outputs; interleaved positive/negative differences between successive
-tap vectors feed only velocity outputs. With dense per-cycle PI decay, the
-depth-three temporal readout plateaus at 45,000 observations with `20.2%`
-granule score and `85.1%` Purkinje accuracy. Velocity remains unlearned (`0%`,
-MAE `0.750`), so the one-cycle signal is present but does not resolve object
-binding or velocity credit assignment.
+For a true residual \(\Delta_{\mathrm{true}}\) and predicted residual
+\(\Delta_{\mathrm{predicted}}\), the pixel error is
 
-Two headline scores remain separate. The **granule score** is one-step MSE
-reduction relative to persistence. The **Purkinje accuracy** is one minus the
-equally group-weighted, permutation-matched feature MAE. **Purkinje gain**
-reports improvement in that error relative to the calibrated untrained
-readout. Do not average these scores: prediction and feature extraction can
-improve at different rates, and a combined scalar would hide that tradeoff.
-Autoregressive rollout remains a separate generalization diagnostic.
+\[
+e=\Delta_{\mathrm{true}}-\Delta_{\mathrm{predicted}}.
+\]
 
-A directly supervised ConvLSTM provides a downstream-task baseline rather than
-a learning-rule ablation. Its 22-channel recurrent trunk and embedding head
-contain 24,305 trainable parameters, close to the depth-three model's roughly
-25,000 active trunk connections per frame. With backpropagation and a direct
-embedding label on every transition, it reaches `77.6%`, `81.2%`, `82.4%`, and
-`82.9%` Purkinje accuracy after 5,000, 10,000, 20,000, and 45,000 observations.
-The depth-three local model reaches `83.2%` at 45,000 observations while
-receiving task correction on four of every ten transitions. Neither model
-learns velocity (`0%`, MAE `0.750`), so the aggregate score is dominated by
-count, appearance, and boundary physics. Parameter counts are only a capacity
-comparison: convolutional weight sharing gives the ConvLSTM substantially more
-multiply-add work per frame.
+The positive and negative output channels receive corrections \([e,-e]\).
+Only connections active during the recorded prediction are eligible for an
+update.
 
-Run the supervised baseline with:
+### Bias PI controller
+
+Each connection owns one bounded integral trace:
+
+\[
+I_{ij}[t]
+=\operatorname{clip}
+\left(
+\lambda I_{ij}[t-1]+c_{ij}[t],
+-I_{\max},
+I_{\max}
+\right),
+\]
+
+where:
+
+- \(t\) is the learning cycle;
+- \(c_{ij}[t]\) is the signed correction reaching connection \(i\rightarrow j\);
+- \(\lambda\) is the passive integral-decay factor;
+- \(I_{\max}\) is the anti-windup limit.
+
+The connection bias update is
+
+\[
+\Delta b_{ij}
+=g_jK_Pc_{ij}+K_II_{ij},
+\qquad
+b_{ij}\leftarrow\max(0,b_{ij}-\Delta b_{ij}),
+\]
+
+where:
+
+- \(K_P\) is the base proportional gain;
+- \(K_I\) is the fixed integral gain;
+- \(g_j\) is target neuron \(j\)'s BCM-like adaptive multiplier.
+
+The proportional term reacts immediately. The integral term accumulates
+persistent correction, decays during inactivity, and unwinds when correction
+changes sign. The integral is per connection; \(K_I\) itself is not adaptive.
+
+### Neuron-shared BCM-like adaptation
+
+Every target neuron tracks two activity timescales from its output \(y_j\):
+
+\[
+A_j[t]
+=(1-\alpha)A_j[t-1]+\alpha y_j[t]^2,
+\]
+
+\[
+\Theta_j[t]
+=(1-\beta)\Theta_j[t-1]+\beta A_j[t],
+\]
+
+where:
+
+- \(A_j\) is the fast exponential moving average of recent squared neuron
+  output;
+- \(\Theta_j\) is the slower moving baseline;
+- \(\alpha=0.001\) is the fast averaging gain;
+- \(\beta=0.0001\) is the slow averaging gain.
+
+The activity ratio is
+
+\[
+r_j
+=\sqrt{
+\frac{A_j+\epsilon_A}
+{\Theta_j+\epsilon_A}
+},
+\]
+
+where \(\epsilon_A\) is a small layer-relative floor that prevents division by
+zero.
+
+The same ratio is computed once and reused for bias proportional correction
+and weight correction. For a positive target correction, the multiplier is
+the bounded reciprocal of \(r_j\), with a maximum of `1×`. For a negative
+target correction, it is bounded \(r_j\), with a maximum of `4×`. Both
+directions have a minimum multiplier of `0.25×`. The resulting \(g_j\) is
+shared by every incoming connection of neuron \(j\); each connection still
+has its own correction, eligibility, weight, bias, and PI integral.
+These limits saturate the plasticity gain, not \(y_j\). The active model has no
+separate fixed firing-rate setpoint, periodic probe, or direct homeostatic
+weight rescaling.
+
+This is BCM-like rather than canonical BCM. The original
+Bienenstock-Cooper-Munro rule combines instantaneous pre- and postsynaptic
+activity with a slowly varying postsynaptic activity average. This
+implementation similarly owns the sliding activity state at the postsynaptic
+neuron, but uses its ratio to modulate the project's local correction rule
+rather than the original BCM synaptic evolution equation.
+
+### Weight correction
+
+For an eligible active connection, the requested update is
+
+\[
+\Delta w_{ij}^{\mathrm{request}}
+=\eta_w g_js_i c_j x_i,
+\]
+
+where:
+
+- \(\eta_w\) is the fixed base weight-learning rate;
+- \(g_j\) is the target neuron's shared BCM multiplier;
+- \(s_i\) is the source neuron's fixed outgoing sign;
+- \(c_j\) is the correction requested at target neuron \(j\);
+- \(x_i\) is the exact source activation recorded during the forward pass.
+
+Positive updates are additive until the weight reaches `1.0`. Depression is
+multiplicative, so a connection approaches the configured positive floor
+without crossing sign or dying irreversibly. A saturated outward update is
+discarded, and only the weight change actually applied is available to deeper
+credit propagation.
+
+### Credit propagation through depth
+
+The final hidden layer receives a correction formed from the output error and
+the recorded contributions of its active outgoing edges. Earlier hidden
+layers use plasticity replay: the local weight change requested by the next
+layer is converted into a desired source-signal change and averaged across
+eligible outgoing edges.
+
+This is a local credit-assignment heuristic. It is not the gradient:
+
+- no derivative chain is evaluated;
+- no backward forward-pass with inverted weights is run;
+- conflicting downstream requests are averaged;
+- an inactive edge receives no update;
+- a source with no eligible outgoing edge receives no correction.
+
+Forward and correction work are linear in the number of physically present
+edges, apart from evaluation and task-slot assignment.
+
+## BCM state ownership
+
+BCM activity state belongs to the postsynaptic neuron, while learned efficacy,
+threshold, eligibility, and PI memory remain connection-specific. This is
+still a local rule: every incoming dendrite can respond to the same
+postsynaptic voltage/calcium environment without sharing its own synaptic
+state with neighboring connections.
+
+This ownership also gives the neuron one aggregate homeostatic signal and
+requires two activity values per neuron rather than two values per connection.
+
+## Biological interpretation
+
+### Established biological facts used as inspiration
+
+- Synaptic efficacy can change locally and depends on presynaptic activity,
+  postsynaptic state, and neuromodulatory signals.
+- AMPA-receptor trafficking contributes to changes in excitatory synaptic
+  efficacy.
+- NMDA receptors participate in coincidence detection and plasticity
+  induction; receptor composition, including GluN2 subunits, affects
+  plasticity thresholds and timescales.
+- Dopamine can carry reward-prediction information and modulate
+  NMDA-dependent plasticity.
+- Activity-dependent H2S signaling and protein persulfidation can facilitate
+  NMDA-dependent plasticity. H2S and polysulfides also modulate NMDA receptors
+  and neurotransmitter release in learning and memory.
+- Calcium buffers such as calbindin shape calcium-transient amplitude and
+  timing.
+
+These facts motivate local state and multiple timescales. They do not establish
+the mathematical correspondences below.
+
+### Explicit hypotheses in this project
+
+- **Connection weight \(w\_{ij}\) ↔ synaptic efficacy.** AMPAR-mediated
+  efficacy is the closest interpretation of the forward weight.
+- **Connection bias \(b\_{ij}\) ↔ dendritic activation threshold.** It
+  represents whether a source signal is strong enough to contribute, not a
+  literal receptor voltage.
+- **Fast signed correction ↔ dopamine-like teaching modulation.** Dopamine is
+  spatially broad and is not literally \(K_P\) or a universal scalar error.
+  The analogy is that a broad teaching signal acts only where a local
+  eligibility state exists.
+- **Fast/slow activity averages ↔ BCM-like metaplasticity.** A possible
+  substrate is activity-dependent NMDA-receptor state or subunit composition.
+  Finite receptor availability is qualitatively consistent with bounded
+  plasticity gain, but the numerical `0.25×–4×` limits are engineering choices.
+- **PI integral ↔ slow H2S/persulfidation maintenance.** The hypothesis is
+  that repeated eligible activity accumulates a slower state and withdrawal
+  lets it decay. The evidence supports a role in plasticity and maintenance,
+  not a signed mathematical integral.
+- **Calcium buffering ↔ derivative-like damping.** This is the weakest
+  analogy. Calcium dynamics respond to voltage and spikes, not directly to the
+  derivative of prediction error. No \(K_D\) term is currently implemented.
+
+### Important non-equivalences
+
+- The model does not claim that cortex or cerebellum performs these tensor
+  operations.
+- Purkinje-like taps are computational side readouts, not anatomical Purkinje
+  cells.
+- Fixed inhibitory signs are a modeling abstraction, not a complete account
+  of Golgi, basket, stellate, or deep cerebellar circuitry.
+- The explicit temporal-difference layer is engineered state. Its biological
+  substrate remains unresolved.
+- Pixel prediction is used to train a predictive basis; it is not asserted to
+  be the biological objective of the cerebellum.
+
+## Experimental record: what has been learned
+
+This section records conclusions rather than every command or intermediate
+score. Measurements remain important as evidence, but a result belongs here
+only when it changes what the architecture means, supports a mechanism, or
+rules out a tempting explanation. Detailed numerical failures are retained in
+[Unsuccessful experiments](UNSUCCESSFUL_EXPERIMENTS.md), and viable inactive
+mechanisms are retained in
+[Alternative designs](ALTERNATIVE_DESIGNS.md).
+
+### The central mechanisms have survived ablation
+
+The strongest evidence for the paradigm is not comparison with a conventional
+network that solves a different optimization problem. It is the set of
+controlled removals that test whether each proposed local mechanism does
+causal work.
+
+- **Hidden local correction is necessary.** On the simplest moving-dot task,
+  the full learner reached `74.7%` mean one-step accuracy across five seeds
+  after 10,000 observations. Freezing hidden weights and biases while training
+  only the output reached `0.08%`; even a 100,000-observation frozen run
+  reached only `27.1%` in one seed while the full learner approached `99%`.
+  The output layer is not merely reading adequate fixed random features.
+- **Integral memory improves the local controller.** In the matched
+  residual-state ablation, PI correction reached `46.72%` mean one-step
+  accuracy across five seeds versus `33.24%` for proportional-only correction.
+  In the wider pruning study, proportional-only reached `89.4%`, PI reached
+  `92.0%` without pruning, and PI reached `93.6%` when pruning correctly
+  preserved the integral state of surviving edges. Resetting those traces
+  reduced performance. This supports the control interpretation: proportional
+  correction reacts immediately, while the leaky integral removes persistent
+  threshold error and must remain attached to the physical connection.
+- **Activity-dependent plasticity regulation matters in deep runs.** Deep and
+  long-running models without effective adaptive regulation repeatedly drove
+  layers toward saturation, silence, or unstable weight tails. The current
+  neuron-shared BCM model remains stable where the per-connection-window
+  ablation is weaker: moving the windows onto every edge reduced granule gain
+  from `29.7%` to `22.7%`, reduced rollout gain from `31.2%` to `23.7%`, and
+  increased later-layer activity. This supports a shared postsynaptic
+  metaplasticity signal. It does **not** rehabilitate the older periodic
+  fixed-setpoint homeostasis, which often had little measurable effect, and a
+  matched current-BCM-versus-no-BCM long run remains an important ablation.
+- **Sparse width supplies useful capacity.** On the early deep moving-dot
+  experiment, a 50%-local model slightly exceeded the dense ranked-feedback
+  control while retaining `7,661` rather than `13,566` connections. Adding
+  fixed-sign inhibition to that local graph reached `81.2%` one-step accuracy
+  with `8,003` retained connections, compared with `75.6%` for a matched dense
+  model with `14,540`. Separate width sweeps showed large gains from increasing
+  hidden width on the simple task. These results support wide sparse expansion,
+  but do not prove that the current locality fraction is universally optimal.
+- **The active path is genuine eligibility, not an optimization shortcut.**
+  Updating inactive paths destabilized the simple learner, while early pruning
+  also destroyed paths before they could specialize. The surviving rule is
+  deliberately asymmetric: only a connection that contributed can receive
+  local credit, and permanently silent structure becomes a pruning candidate.
+
+These ablations do not prove the proposed receptor-level interpretation. They
+show that the computational counterparts—active-path eligibility, hidden
+correction, PI memory, neuron-owned adaptive plasticity, and sparse expansion—
+are functional rather than decorative parts of the model.
+
+### Local correction can learn, but credit routing determines depth
+
+The shallow moving-dot experiments established that correcting only the
+recorded active path can learn a next-frame residual without autograd. This
+does not show that the update follows the gradient; it establishes only that
+the local signal contains useful credit on a controlled task.
+
+Approximate inverse replay then reconstructed desired source activity by
+dividing desired downstream contribution by recorded weights. It worked
+shallowly but became noisy through depth because early downstream weights were
+poor and small divisors amplified error. The important failure was not merely
+numerical overflow: a locally plausible inverse can ask an earlier layer to
+reproduce noise created by an immature later layer.
+
+Plasticity replay replaced reconstructed activation with the weight change
+actually requested downstream. Converting that applied change back into a
+source request removed the small-weight singularity and kept deeper models
+finite. Depth-three learning subsequently exceeded its matched inverse-replay
+run. This supports plasticity replay as a stable credit heuristic; it does not
+establish gradient equivalence or guarantee that arbitrary depth will help.
+
+### Persistence is a deceptive video solution
+
+A visually convincing prediction was found to contain almost no predicted
+residual: the network had largely copied the current frame. That observation
+changed the primary metric. Raw next-frame accuracy is insufficient when most
+pixels do not move, so the granule score now measures improvement over an
+explicit persistence predictor.
+
+The same lesson applies to task embeddings. Count, opacity, and boundary
+behavior can be inferred from a mostly static representation. Velocity cannot
+be measured from one frame and should not be credited as learned merely
+because another feature score is high. Velocity began to become nonzero only
+as residual prediction improved, supporting the view that accurate motion
+features should emerge from a genuinely predictive trunk rather than a
+shortcut readout. It remains unsolved.
+
+An explicit one-cycle temporal-difference operator supplies the information
+needed to represent change, but did not by itself solve velocity. The missing
+piece may be object binding, correction routing, or longer temporal state.
+Adding recurrence or gated memory would answer a different question and is
+therefore deferred rather than silently turning the model into an LSTM.
+
+### Spatial topology is part of the inductive bias
+
+Treating a hidden layer as a one-dimensional index destroyed Cartesian
+meaning: locality in index space did not consistently mean locality in the
+image. Hidden maps now preserve two-dimensional coordinates and contract
+toward the output resolution. Local Gaussian connectivity therefore describes
+spatial overlap rather than proximity in an arbitrary neuron ordering.
+
+For Cartesian hidden maps, limiting locality to hidden-to-hidden edges was
+internally inconsistent. Input and output projections also need the same
+spatial interpretation. Sparse moving-dot inputs may require enough initial
+overlap to activate the first layer, but “all” now means locality across all
+projections, not dense global wiring.
+
+The current high-fan-in experiment tests an important unresolved hypothesis.
+A broad initial graph may expose enough candidate features for learning, after
+which signed correction and BCM-like plasticity should suppress unhelpful
+active paths. Support would require prediction gain to accelerate while edge
+activity becomes more selective, followed by a stable plateau. Falling
+activity without improving prediction would instead indicate collapse.
+Weight saturation alone cannot decide this because many individually bounded
+connections can still sum to a large neuron output.
+
+### Predictive bottlenecks and task bottlenecks are different
+
+Max pooling over a microcolumn before the Purkinje-like task readout is useful:
+it converts many local predictive features into a compact task input and
+changes which representation the task pathway learns from.
+
+Putting the same bottleneck inside the residual-prediction path was harmful.
+Fixed and learned bottlenecks reduced predictive accuracy, and a final
+256-value max pool merely inserted another predictive layer in front of an
+output that was already 16×16. The experiment clarified that task-side
+compression is not free compression of the predictive trunk. Pooling also
+changes learning whenever it changes the forward representation and resulting
+error; only a purely diagnostic visualization pool is learning-neutral.
+
+### Homeostasis must regulate plasticity without erasing memory
+
+Periodic fixed-setpoint homeostasis did not stabilize the saturated middle
+layers at the tested gains. Additive threshold offsets were also conceptually
+wrong for preserving learned relative strengths: they can erase the history
+that made one connection weak and another strong. Multiplicative scaling
+preserves ratios, but a fixed activity target remained an external control
+loop with little measured benefit.
+
+Neuron-shared BCM-like adaptation produced the stronger result. It stores one
+recent activity estimate and one slower threshold per postsynaptic neuron,
+then modulates both proportional bias correction and weight correction.
+Moving those two windows onto every connection increased memory and compute,
+weakened aggregate regulation, and degraded prediction. This supports
+postsynaptic ownership of the sliding threshold while retaining weights,
+biases, PI state, eligibility, and applied correction at each connection.
+
+The rule does not rescue dead neurons by design. The current hypothesis is
+that persistently silent neurons represent unused capacity and may eventually
+be pruned. That simplification is acceptable for the toy model, but it is not
+a claim that biological homeostasis permits irreversible neuronal death.
+
+### Saturation and anti-windup bound parameters, not the whole network
+
+Long runs exposed a small tail of rapidly growing weights even when most
+connections remained modest. Capping weight at `1.0` and discarding outward
+updates at saturation prevents unbounded synaptic efficacy. Bounding the PI
+integral and decaying it every cycle prevents integral windup.
+
+These protections made higher learning-rate experiments finite, but did not
+make larger rates monotonically better. With high local fan-in, excessive
+weight rate drove later layers quiet and reduced prediction. The lesson is
+that saturation is a safety boundary, not a substitute for learning-rate
+selection or aggregate activity regulation.
+
+### Inhibition must be learned in the same graph
+
+Hard winner-take-all suppression and broader inhibitory fan-out both appeared
+biologically tempting but performed poorly. An external winner mask made the
+forward operator discontinuous in a way the correction rule did not represent.
+Broad inhibitory fan-out gave each inhibitory source many additional and
+potentially conflicting local correction requests without resolving middle
+layer saturation.
+
+The active abstraction keeps fixed excitatory or inhibitory output sign and
+learns each connection's efficacy and threshold through the same graph.
+Initialization balances sampled excitatory and inhibitory contribution. This
+does not establish the correct cerebellar inhibitory ratio or fan-out; it only
+rules out the tested forms of indiscriminate extra inhibition.
+
+### Pruning is useful after specialization, destructive before it
+
+Early inactive-edge pruning caused downstream activity to collapse before
+features could mature. Long-history pruning can remove never-used edges with
+little immediate metric loss, but unconditional activation frequency is a
+poor criterion for sparse inputs: a useful edge cannot activate when its
+source is absent. Future pruning should measure activity conditional on source
+opportunity and should not be confused with the BCM plasticity mechanism.
+
+Pruning also exposed a state-identity requirement. Rebuilding edge arrays once
+reset surviving PI traces and damaged learning. Connection-local memory must
+follow the surviving physical connection through compaction.
+
+### Width, depth, and conventional baselines answer different questions
+
+Wider models generally expose more candidate features and improve early
+granule learning, at substantial CPU cost. Deeper models converge more slowly
+and previously failed through unstable credit propagation. Their newer stable
+trajectories justify longer experiments, but do not yet show that depth is
+more sample-efficient than width.
+
+The supervised ConvLSTM baseline learns the embedding much faster with
+backpropagation and convolutional weight sharing. It solves a different
+optimization problem, has a different inductive bias, and receives direct
+labels on every transition. It is useful context but is not the central test of
+the hypothesis. Notably, it also failed to learn velocity in the current
+benchmark, so velocity is not yet evidence against the local rule
+specifically. The decisive comparisons for Backout Backprop are controlled
+ablations of its own mechanisms.
+
+### Physion remains part of the research program
+
+Physion is not a discarded task. It tests whether mechanisms found on moving
+dots survive richer object appearance, occlusion, contact, and camera
+structure. Current Physion results are preliminary, so moving dots remain the
+mechanism-discovery environment. The intended progression is to lock down a
+stable local rule on controlled motion, then test frozen and task-adapted
+predictive trunks on Physion without feeding simulator metadata into the
+predictive path.
+
+## Benchmarks
+
+### Multi-dot physics
+
+The main intermediate task uses two to six dots on a 16×16 grayscale canvas.
+Dots have different intensities. At least one dot reflects from boundaries and
+one wraps through them. Dots pass through one another; overlapping dots render
+the brighter value without changing either trajectory.
+
+Two scores must remain separate:
+
+- **Granule score:** one-step MSE reduction relative to persistence.
+- **Purkinje accuracy:** one minus group-weighted, permutation-matched feature
+  error.
+
+Purkinje gain, autoregressive rollout gain, count accuracy, velocity accuracy,
+physics accuracy, hidden activity, edge activity, and throughput are reported
+separately. A high feature score does not imply accurate next-frame prediction.
+
+The current neuron-shared BCM result at depth three, peak side 42, seed 3, and
+50,000 observations is:
+
+- granule gain: `29.7%`;
+- rollout gain: `31.2%`;
+- Purkinje accuracy: `81.0%`;
+- count accuracy: `62.5%`;
+- velocity accuracy: `0.0%`;
+- physics accuracy: `96.7%`.
+
+Velocity remains unsolved. The readout can classify static or shortcut
+features while the predictive trunk still fails to estimate motion accurately.
+
+Run the benchmark with:
+
+```bash
+python -m experiments.moving_dot.multi_dot_embedding \
+  --hidden-layers=3 \
+  --hidden-size=42
+```
+
+Run the supervised ConvLSTM task baseline with:
 
 ```bash
 python -m experiments.moving_dot.convlstm_baseline
 ```
 
-Run the two-layer benchmark with:
+The ConvLSTM is a downstream-task baseline, not a matched learning-rule
+ablation. Convolutional weight sharing and backpropagation give it different
+inductive bias and computation.
 
-```bash
-python -m experiments.moving_dot.multi_dot_embedding
-```
+### Physion
 
-Training reports granule score, Purkinje accuracy/gain, count, velocity, hidden
-activity, and effective throughput every 1,000 observations. Set
-`--progress-interval=0` to disable these held-out progress probes.
-The default 100,000 observations are a safety cap. Training stops earlier when
-the granule held-out score does not improve by at least `0.5` percentage points
-for ten consecutive probes. Runs with task correction enabled also require the
-Purkinje score to plateau. A low plateau is a failed learning configuration,
-not a reason to continue indefinitely.
-Pruning follows an automatic exuberance-to-maturity transition. Activity
-accumulates until granule score and Purkinje accuracy both exceed `90%` for
-three consecutive probes. One maturity pass then removes only connections
-that were never active during that complete history; one observed activation
-survives. There is no observation-delay or minimum-activity CLI setting. In
-the same periodic check, a slow homeostatic probe compares recent hidden-neuron
-activity with a balanced `50%` ReLU firing setpoint. It multiplicatively lowers
-excitatory weights and raises inhibitory weights for an overactive neuron, with
-the opposite scaling for an underactive neuron. Connection biases remain
-unchanged, preserving learned gates and relative weight history. The probe uses
-gain `0.001`, activity-EMA gain `0.1`, and a `2%` deadband; fast plasticity
-replay correction runs on every observation.
-At 5,000 observations, periodic gains `0`, `0.0001`, and `0.001` are
-effectively tied at `5.3%`, `5.5%`, and `5.3%` granule score, with middle-layer
-activity near `99%`. Periodic homeostasis is therefore deliberately weak and
-does not explain the observed saturation at this horizon.
-Matched initialization-only and multiplicative-homeostasis runs have
-evaluation edge-activity rates of `0.8%/38.0%/84.5%/7.8%` and
-`0.8%/37.9%/84.4%/7.8%`. The middle layer is not collapsing to inactivity:
-its incoming and outgoing paths become dense, and periodic homeostasis has no
-measurable effect at this horizon.
-Initialization also uses the same stochastic probes to equalize mean
-excitatory and inhibitory contribution at each signed hidden transition. With
-`10%` inhibitory neurons this produces `9.37×/8.59×` inhibitory scales, close
-to the expected 9:1 ratio, and raises the 5,000-observation granule score from
-`2.0%` to `5.2%`. It reduces initial middle-layer activity from nearly `100%`
-to `90%`, but activity returns to `99%`; changing the inhibitory fraction to
-`15%` gives the same `5.2%` score, while `20%` reaches `5.0%`; neither stops
-saturation. Contribution magnitude is therefore calibrated, while inhibitory
-gate frequency and the slow homeostatic gain remain unresolved.
-In the two-dot, speed-one granule-only control, pruning at 1,000 observations
-collapsed hidden activity from `34%/47%` to `19%/0.9%`; the final granule score
-was `0.3%`. Without premature pruning, activity remained `50%/65%` and the
-fixed-probe granule score rose steadily to `14.6%` at 10,000 observations.
+Physion experiments apply the same predictive trunk to controlled physical
+scenes and optionally train side embeddings from simulator state. Simulator
+metadata is a training target, never a predictive-trunk input.
 
-PI gains are calibrated separately for this denser task. A 3,000-observation
-screen at fixed width and seed found granule scores of `5.3%`, `4.4%`, `3.9%`,
-`2.5%`, `1.1%`, `0.6%`, and `0.4%` at `0.125×`, `0.25×`, `0.5×`, `1×`,
-`2×`, `4×`, and `8×` the previous gains. Zero PI reached only `0.1%`.
-The `0.125×` setting reached `18.5%` after 10,000 observations versus `13.0%`
-for the old default, so this experiment uses $K_P=0.0001875$ and
-$K_I=0.00001875$. Its rollout remains poor; the lower gains improve one-step
-fit but do not solve autoregressive stability.
-
-With those PI gains fixed, a weight-rate screen reached `2.8%`, `5.3%`,
-`9.7%`, `15.0%`, and `19.3%` granule score after 3,000 observations at rates
-`0.025`, `0.05`, `0.10`, `0.20`, and `0.40`. Rate `0.80` diverged to NaN.
-Rate `0.20` reached `29.5%` after 10,000 observations and is the default.
-Rate `0.40` already drove `5.2%` of second-layer magnitudes nonpositive at
-3,000 observations under the discarded hard-zero update. The current update
-preserves each neuron's fixed excitatory or inhibitory sign while making
-depression approach the configured positive floor smoothly. Only the separate
-activity-dependent pruning process physically removes a path.
-
-Only after two layers learn both prediction and embedding above their controls,
-compare deeper models under the same width, observation budget, seed, and
-evaluation set:
-
-```bash
-for depth in 2 3 4; do
-  python -m experiments.moving_dot.multi_dot_embedding \
-    --hidden-layers="$depth"
-done
-```
-
-This is a deep credit-assignment and capacity-allocation test, not evidence
-that depth is required by the scene. Piecewise-linear trajectories have a
-shallow solution. Report bouncing and wrapping rollout errors separately:
-aggregate image MSE can hide failure on one boundary rule. Privileged count,
-velocity, and opacity targets test whether side supervision redirects hidden
-capacity; they do not demonstrate unsupervised object discovery.
-
-At width 512 and 10,000 observations, depth two outperforms depth one in the
-same seed: one-step persistence gain is `6.6%` versus `4.1%`, count accuracy is
-`52.2%` versus `46.9%`, opacity MAE is `0.238` versus `0.304`, and rollout MSE
-is `0.0414` versus `0.1687`. Hidden activity remains distributed across both
-layers (`50.0%/45.2%`). This supports depth two as the minimum baseline, but
-not convergence: velocity accuracy is only `0.6%`, and its rollout remains
-`82.6%` worse than persistence.
-
-### Stage 1: predictive-trunk visual dynamics
-
-Start with Physion Drop clips at 128×128 RGB and the native frame cadence.
-The learner receives no segmentation, object position, collision
-metadata, or other simulator state. The standardized red agent and yellow
-patient remain part of the RGB input, so identifying task-relevant objects is
-learned rather than supplied.
-
-Test both the next frame and many frames into the future. A model can predict one frame well but quickly drift away from the correct motion when it must reuse its own predictions [[13](#references)].
-
-The bounded downloader streams the official Drop readout archive and stops
-after collecting an outcome-balanced subset:
-
-```bash
-python -m experiments.video.physion_download --clips-per-class=48
-python -m experiments.video.physion_data
-```
-
-It retains the reusable download script, complete RGB trajectories, an
-explicit train/validation manifest, and an animated preview under ignored
-`data/` and `artifacts/` paths. Keeping the complete trajectory is essential:
-the contact outcome often occurs well after frame 46 of the 151–302 frame
-source clips. The official benchmark test set is untouched.
-
-Run the CPU pilot with:
+Relevant entry points are:
 
 ```bash
 python -m experiments.video.physion_contact
-```
-
-The default is currently a grayscale, trunk-only convergence baseline:
-width 2,000, one hidden layer, 10% calibrated initial activity, 2% Gaussian
-connectivity, 6% inhibitory neurons, 3× PI gains, and
-`--task-correction-gain=0`. The fixed, parameter-free adapter averages each
-non-overlapping 4×4 patch, producing a spatially organized 32×32 grayscale
-sequence before the positive/negative residual split. This reduces the
-one-layer topology to roughly 164,000 edges; `--channels=3` runs the matched
-491,760-edge RGB condition. Add a positive
-`--task-correction-gain` and `--update-trunk-from-task` only after frame
-prediction converges. Evaluation reports held-out residual MSE,
-persistence-relative improvement, motion F1, and rollout MSE against a
-frozen-frame rollout.
-
-Pass `--prediction-preview=artifacts/physion_one_step.gif` to save an animated
-per-frame diagnostic after training. Each frame shows the current input, true
-next frame, predicted next frame, amplified true and predicted residuals, and
-amplified absolute error, with one-step model and persistence MSE printed
-below. `--prediction-preview-stride` can reduce the animation length.
-
-The one-layer RGB baseline uses width 2,000 with 2% Gaussian connectivity
-everywhere. This is wider than the initial width-1,000 pilot while reducing
-retained trunk edges from roughly 12.3 million to about 0.5 million. The
-`hidden` locality scope leaves adapter-to-hidden and hidden-to-output
-connections global; with one hidden layer there is no hidden-to-hidden layer,
-so that scope is reserved for deeper follow-up runs.
-
-Training prints balanced contact accuracy, both class recalls, one-step frame
-MSE against persistence, motion F1 at a two-level 8-bit change threshold, and
-trunk connection counts every 1,000 observations on eight validation clips.
-It separately reports present, zero-gain, and cumulatively pruned trunk edges.
-Per-layer diagnostics report validation activity, fractions of surviving
-weights above and below their initialized values, mean absolute weight change,
-and weight quantiles.
-Change the reporting schedule with `--progress-interval` and
-`--progress-validation-clips`, or pass `--progress-interval=0` to disable
-checkpoints. Physical pruning runs every 1,000 observations. Activity pruning
-starts after 1,000 observations and removes edges whose cumulative lifetime
-activity remains below 0.1%; unlike the older interval counters, surviving
-edges retain their activity history across pruning cycles. The moving-dot
-dead-zone also snaps weights at or below `0.001` to zero during correction;
-physical pruning compacts both dead-zone and persistently inactive edges.
-Changing `--minimum-activity-rate` or `--minimum-weight` changes this lossy
-structural criterion.
-
-The harness accepts `--device=auto`, `cpu`, `cuda`, or `mps`. Sparse topology,
-weights, biases, PI traces, pruning counters, and correction tensors move
-together. CUDA can therefore be used on a suitable GCP GPU VM; the current
-development machine exposes neither CUDA nor MPS, so only CPU is verified
-locally. TPU support is deferred because it requires `torch_xla` and separate
-validation of sparse scatter operations.
-
-### Stage 2: latent prediction
-
-Predicting every pixel forces the model to spend effort on texture and noise. It may also learn to produce blurry averages when several futures are possible. Once the basic learning rule works, compare:
-
-1. raw frame-delta prediction;
-2. prediction in a fixed random or pretrained latent space; and
-3. prediction in a smaller internal representation learned by the local rule, with a safeguard that prevents every input from receiving the same representation.
-
-The third version is closest to JEPA, but it is also the hardest. If both sides are learned together, the network can cheat by giving every frame the same internal representation.
-
-### Stage 3: Physion contact readout
-
-Train the Drop predictive trunk on grayscale next-frame residuals and intersperse
-the official contact/no-contact label through the Purkinje-like side taps.
-Compare a frozen-boundary control with the intended task-adapted trunk. The
-official benchmark test set remains untouched while model scale and correction
-behavior are established on a balanced readout-training pilot.
-
-The first controlled CPU run used width 96, depth 2, 64 balanced training
-clips, all 32 balanced validation clips, and 5,000 frame observations. The
-untrained readout scored `56.25%` validation accuracy (contact recall `93.75%`,
-no-contact recall `18.75%`). Frozen-trunk readout training reached `65.63%`
-with substantially more balanced recalls (`68.75%` and `62.50%`) at about 63
-observations per second. This is a useful signal, but not convergence: training
-accuracy was only `42.19%`, it is one seed, and next-frame prediction remained
-at persistence (`-0.01%` relative gain). A small eight-clip screen could not
-distinguish frozen from task-adapted correction. Width/depth selection and
-cloud scaling therefore remain premature until longer multi-seed runs show
-stable predictive and task learning.
-
-The richer side-readout experiment uses Physion's simulator state as a
-training signal rather than a model input:
-
-```bash
-python -m experiments.video.physion_data
 python -m experiments.video.physion_embedding
 ```
 
-Each hidden layer feeds a ten-value side tap. Their concatenation predicts a
-fixed object-slot embedding containing camera-space depth, position, velocity,
-future displacement, forward orientation, collision state, object count, and
-the eventual contact outcome. Output slots are unordered. Minimum-cost
-assignment matches each labeled object to the closest predicted slot before
-correction; target and zone identity are features within a slot rather than
-fixed slot positions. Signed values use interleaved positive and negative
-dimensions. Missing objects and unavailable future horizons are masked from
-correction.
+Physion contact and embedding results remain preliminary. Current runs do not
+justify a claim of general physical understanding or successful contact
+prediction.
 
-Embedding correction replaces frame-prediction correction at four evenly
-spaced frames per clip by default, with a fixed per-clip correction budget.
-This gives the task signal dedicated updates while prediction remains the
-large majority of observations. `--joint-task-updates` restores both
-corrections on sampled frames for comparison, and `--task-samples=0` spreads
-the default budget of `10` across every eligible frame. Simulator metadata is never passed
-into the predictive trunk or used as an evaluation input. The experiment
-reports embedding errors, frame-prediction metrics, per-layer correction
-magnitude, and the activity of the most- versus least-corrected neuron
-quartiles.
+## Pruning and initialization
 
-A matched 10,000-observation, width-512, depth-three pilot compared task
-correction entering the trunk against a frozen task boundary. Adaptation
-reduced held-out normalized trajectory MAE from `0.1873` to `0.1744`, state
-MAE from `0.2043` to `0.1946`, and normal MAE from `0.2448` to `0.2349`.
-Object-count MAE worsened from `0.4123` to `0.4408`; contact accuracy remained
-`50%`, motion F1 remained `11.2%`, and both frame predictors were far worse
-than persistence. This demonstrates limited transfer of embedding correction
-into the trunk, not successful task-directed attention.
+Initialization uses unlabeled frame pairs to calibrate connection biases and
+active fan-in. Signed hidden transitions additionally normalize expected
+excitatory and inhibitory contribution.
 
-### Stage 4: action readout
+Pruning is delayed until both frame prediction and feature extraction mature.
+One maturity pass removes connections never observed active during the full
+history. Pruning physically compacts edge topology, PI state, activity
+counters, and initial-value diagnostics together. Neuron-owned BCM state
+remains aligned with the unchanged target-neuron population.
 
-Use
-[Something-Something V2](https://www.qualcomm.com/developer/software/something-something-v-2-dataset/downloads)
-as the first labeled readout benchmark. It contains 220,847 short videos and
-174 fine-grained action classes whose distinctions depend strongly on
-temporal motion. Decode a small subset into the ordered-frame format accepted
-by the current harness. Expand the category head and Purkinje-like embedding
-only after binary contact learning demonstrably works.
+Weight saturation prevents unbounded connection gain. It does not bound neuron
+output, because many active connections can still sum to a large value.
 
-The class label can produce a correct/incorrect reward for a
-contextual-bandit-style experiment, but Something-Something V2 is not an
-interactive RL environment and does not provide sequential control rewards.
-The first readout result must therefore be reported as action classification,
-not as full reinforcement learning.
+## Scope and success criteria
 
-### Stage 5: richer physics
+The project has established that:
 
-After the initial Physion `Drop` experiment, add its rolling, sliding,
-colliding, support, containment, and deformable-object scenarios one at a
-time. Only then mix scenarios or evaluate object-contact prediction, which
-tests physical understanding more directly than pixel similarity
-[[14](#references)].
+- hidden layers can learn from local active-path correction without autograd;
+- plasticity replay remains finite through several layers;
+- side-task correction can shape predictive hidden layers;
+- connection saturation and anti-windup are necessary for stable long runs;
+- a neuron-shared sliding activity threshold can stabilize connection-specific
+  plasticity without storing activity windows on every edge.
 
-Camera motion, video compression, editing, and many possible futures make it
-difficult to diagnose predictive-trunk failures on action video. Physion
-therefore remains the controlled physics benchmark even after
-Something-Something V2 is added for readout evaluation.
+It has not established that:
 
-## What to compare against
+- the rule matches or approximates the gradient;
+- the architecture learns velocity reliably;
+- it beats conventional recurrent or convolutional models on sample
+  efficiency;
+- its biological hypotheses are correct;
+- it is cheaper than backpropagation on GPU or NPU hardware;
+- it generalizes from toy dots to unrestricted physical video.
 
-Simple comparison methods help us tell whether the network truly learned. Include:
+The next success criterion is a multi-seed neuron-shared model that beats
+persistence in one-step and rollout prediction while retaining stable
+aggregate neuron activity and improving velocity readout.
 
-- persistence: $\hat{x}_{t+1}=x_t$;
-- a constant-speed prediction when object position is available;
-- a network that can change only its final output weights;
-- backpropagation/BPTT on the identical forward architecture;
-- direct feedback alignment without pruning;
-- the local rule with fixed topology;
-- the local rule with pruning and random regrowth; and
-- deliberately scrambled feedback, which should fail if correct feedback matters.
+## Repository guide
 
-Report short- and long-term prediction error, object motion error, number of active connections, operation count, measured running time, and neuron-history memory. Repeat each experiment from several random starting points. Storing input history between pruning events could use more space than expected, so it must be included in any efficiency claim.
-
-## Initial success criterion
-
-> On simple videos of moving objects, the local learner predicts far into the future better than “the frame will not change” and “only train the output” methods. Its hidden connections learn reliably from several random starting points, and it keeps most of its accuracy after 80–90% of possible connections have been removed. It does this without automatic differentiation through the network or through time.
-
-The first version does not need to match backpropagation. Showing that local feedback truly trains the hidden network—and measuring where it succeeds, fails, and costs too much—would already be a useful result.
+- `experiments/common/`: sparse connections, PI correction, temporal operators.
+- `experiments/moving_dot/`: shallow, deep, multi-dot, and ConvLSTM benchmarks.
+- `experiments/video/`: Physion and generic video experiments.
+- `tests/`: deterministic unit and integration tests.
+- [Model deep dives](MODEL_DEEP_DIVES.md): detailed sweeps and measurements.
+- [Alternative designs](ALTERNATIVE_DESIGNS.md): viable designs not currently
+  active.
+- [Unsuccessful experiments](UNSUCCESSFUL_EXPERIMENTS.md): rejected or
+  inconclusive experiments.
 
 ## References
 
-1. LeCun, Y. (2022). [_A Path Towards Autonomous Machine Intelligence_](https://openreview.net/forum?id=BZ5a1r-kVsf).
-2. Assran, M. et al. (2023). [_Self-Supervised Learning from Images with a Joint-Embedding Predictive Architecture_](https://arxiv.org/abs/2301.08243).
-3. Bardes, A. et al. (2024). [_V-JEPA: Latent Video Prediction for Visual Representation Learning_](https://openreview.net/forum?id=WFYbBOEOtv).
-4. Lillicrap, T. P. et al. (2016). [_Random Synaptic Feedback Weights Support Error Backpropagation for Deep Learning_](https://www.nature.com/articles/ncomms13276).
-5. Nøkland, A. (2016). [_Direct Feedback Alignment Provides Learning in Deep Neural Networks_](https://proceedings.neurips.cc/paper/2016/hash/d490d7b4576290fa60eb31b5fc917ad1-Abstract.html).
-6. Scellier, B. & Bengio, Y. (2017). [_Equilibrium Propagation: Bridging the Gap Between Energy-Based Models and Backpropagation_](https://doi.org/10.3389/fncom.2017.00024).
-7. Bellec, G. et al. (2020). [_A Solution to the Learning Dilemma for Recurrent Networks of Spiking Neurons_](https://www.nature.com/articles/s41467-020-17236-y).
-8. Frémaux, N. & Gerstner, W. (2016). [_Neuromodulated Spike-Timing-Dependent Plasticity, and Theory of Three-Factor Learning Rules_](https://doi.org/10.3389/fncir.2015.00085).
-9. Hinton, G. (2022). [_The Forward-Forward Algorithm: Some Preliminary Investigations_](https://arxiv.org/abs/2212.13345).
-10. Evci, U. et al. (2020). [_Rigging the Lottery: Making All Tickets Winners_](https://proceedings.mlr.press/v119/evci20a.html).
-11. Tadros, T. et al. (2022). [_Sleep-Like Unsupervised Replay Reduces Catastrophic Forgetting in Artificial Neural Networks_](https://www.nature.com/articles/s41467-022-34938-7).
-12. Hsieh, J.-T. et al. (2018). [_Learning to Decompose and Disentangle Representations for Video Prediction_](https://arxiv.org/abs/1806.04166).
-13. Karl, M. et al. (2019). [_On the Difficulty of Learning and Predicting the Long-Term Dynamics of Bouncing Objects_](https://arxiv.org/abs/1907.13494).
-14. Bear, D. M. et al. (2021). [_Physion: Evaluating Physical Prediction from Vision in Humans and Machines_](https://datasets-benchmarks-proceedings.neurips.cc/paper/2021/hash/d09bf41544a3365a46c9077ebb5e35c3-Abstract-round1.html).
-15. Neftci, E. O., Mostafa, H. & Zenke, F. (2019). [_Surrogate Gradient Learning in Spiking Neural Networks_](https://arxiv.org/abs/1901.09948).
-16. Ba, J. L. et al. (2016). [_Using Fast Weights to Attend to the Recent Past_](https://papers.nips.cc/paper/2016/hash/9f44e956e3a2b7b5598c625fcc802c36-Abstract.html).
-17. Miconi, T., Stanley, K. & Clune, J. (2018). [_Differentiable Plasticity: Training Plastic Neural Networks with Backpropagation_](https://proceedings.mlr.press/v80/miconi18a.html).
-18. Foster, D. J. & Wilson, M. A. (2006). [_Reverse Replay of Behavioural Sequences in Hippocampal Place Cells During the Awake State_](https://doi.org/10.1038/nature04587).
-19. Gerstner, W. et al. (2018). [_Eligibility Traces and Plasticity on Behavioral Time Scales: Experimental Support of NeoHebbian Three-Factor Learning Rules_](https://doi.org/10.3389/fncir.2018.00053).
-20. Apps, R. & Garwicz, M. (2005). [_Anatomical and Physiological Foundations of Cerebellar Information Processing_](https://doi.org/10.1038/nrn1646).
-21. Pignatelli, M. & Bonci, A. (2015). [_Role of Dopamine Neurons in Reward and Aversion: A Synaptic Plasticity Perspective_](https://doi.org/10.1016/j.neuron.2015.04.015).
-22. Li, S. et al. (2017). [_Activity-Dependent Sulfhydration Signal Controls NMDA-Receptor-Dependent Synaptic Plasticity via Increasing d-Serine Availability_](https://doi.org/10.1089/ars.2016.6936).
-23. Schmidt, H. (2012). [_Three Functional Facets of Calbindin D-28k_](https://pmc.ncbi.nlm.nih.gov/articles/PMC3304297/).
-24. Giovinazzo, D. et al. (2021). [_Hydrogen Sulfide Is Neuroprotective in Alzheimer’s Disease by Sulfhydrating GSK3β and Inhibiting Tau Hyperphosphorylation_](https://doi.org/10.1073/pnas.2017225118).
+1. LeCun, Y. (2022). [A Path Towards Autonomous Machine
+   Intelligence](https://openreview.net/forum?id=BZ5a1r-kVsf).
+2. Assran, M. et al. (2023). [Self-Supervised Learning from Images with a
+   Joint-Embedding Predictive
+   Architecture](https://arxiv.org/abs/2301.08243).
+3. Lillicrap, T. P. et al. (2016). [Random Synaptic Feedback Weights Support
+   Error Backpropagation for Deep
+   Learning](https://www.nature.com/articles/ncomms13276).
+4. Frémaux, N. & Gerstner, W. (2016). [Neuromodulated Spike-Timing-Dependent
+   Plasticity, and Theory of Three-Factor Learning
+   Rules](https://doi.org/10.3389/fncir.2015.00085).
+5. Gerstner, W. et al. (2018). [Eligibility Traces and Plasticity on Behavioral
+   Time Scales](https://doi.org/10.3389/fncir.2018.00053).
+6. Pignatelli, M. & Bonci, A. (2015). [Role of Dopamine Neurons in Reward and
+   Aversion](https://doi.org/10.1016/j.neuron.2015.04.015).
+7. Li, S. et al. (2017). [Activity-Dependent Sulfhydration Signal Controls
+   NMDA-Receptor-Dependent Synaptic
+   Plasticity](https://doi.org/10.1089/ars.2016.6936).
+8. Giovinazzo, D. et al. (2021). [Hydrogen Sulfide Is Neuroprotective in
+   Alzheimer's Disease](https://doi.org/10.1073/pnas.2017225118).
+9. Schmidt, H. (2012). [Three Functional Facets of Calbindin
+   D-28k](https://pmc.ncbi.nlm.nih.gov/articles/PMC3304297/).
+10. Bear, D. M. et al. (2021). [Physion: Evaluating Physical Prediction from
+    Vision in Humans and
+    Machines](https://datasets-benchmarks-proceedings.neurips.cc/paper/2021/hash/d09bf41544a3365a46c9077ebb5e35c3-Abstract-round1.html).
+11. Bardes, A. et al. (2024). [V-JEPA: Latent Video
+    Prediction](https://openreview.net/forum?id=WFYbBOEOtv).
+12. Apps, R. & Garwicz, M. (2005). [Anatomical and Physiological Foundations
+    of Cerebellar Information
+    Processing](https://doi.org/10.1038/nrn1646).
+13. Bienenstock, E. L., Cooper, L. N. & Munro, P. W. (1982). [Theory for the
+    Development of Neuron Selectivity: Orientation Specificity and Binocular
+    Interaction in Visual
+    Cortex](https://doi.org/10.1523/JNEUROSCI.02-01-00032.1982).
+14. Munteanu, C. et al. (2025). [Hydrogen Sulfide
+    (H2S- or H2Sn-Polysulfides) in Synaptic Plasticity: Modulation of NMDA
+    Receptors and Neurotransmitter Release in Learning and
+    Memory](https://doi.org/10.3390/ijms26073131).

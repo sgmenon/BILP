@@ -1,3 +1,4 @@
+import pytest
 import torch
 
 from experiments.moving_dot.deep import (
@@ -23,6 +24,19 @@ def test_soft_weight_depression_preserves_trainable_positive_weight() -> None:
     assert torch.isclose(weight[0], 0.5 * torch.exp(torch.tensor(-0.02)))
     assert weight[1] >= 1e-4
     assert torch.isclose(weight[2], torch.tensor(0.7))
+
+
+def test_soft_weight_potentiation_saturates_at_maximum() -> None:
+    weight = torch.tensor([0.9, 1.0])
+
+    apply_soft_weight_update_(
+        weight,
+        torch.tensor([0.2, 0.5]),
+        minimum_weight=1e-4,
+        maximum_weight=1.0,
+    )
+
+    assert torch.equal(weight, torch.ones(2))
 
 
 def test_integrals_decay_once_when_two_corrections_share_a_cycle() -> None:
@@ -94,6 +108,63 @@ def test_spatial_hidden_sides_derive_temporal_widths() -> None:
     assert [layer.target_count for layer in model.layers] == [16, 25, 16, 32]
 
 
+def test_cartesian_layers_reject_hidden_only_locality() -> None:
+    with pytest.raises(
+        ValueError,
+        match="Cartesian hidden layers require locality on all layers",
+    ):
+        DeepMovingDotPredictor(
+            grid_size=4,
+            hidden_layer_count=2,
+            hidden_spatial_sides=(4, 4),
+            local_connectivity_fraction=0.2,
+            local_connectivity_scope="hidden",
+        )
+
+
+def test_adaptive_weight_gain_opposes_recent_activity() -> None:
+    model = DeepMovingDotPredictor(
+        grid_size=1,
+        hidden_size=4,
+        hidden_layer_count=1,
+        current_frame_input=True,
+        adaptive_weight_homeostasis=True,
+    )
+    model.sliding_activity_threshold[0].fill_(1.0)
+    model.recent_squared_activity[0].copy_(torch.tensor([4.0, 4.0, 0.25, 0.25]))
+
+    gain = model._adaptive_weight_gain(
+        0,
+        torch.tensor([1.0, -1.0, 1.0, -1.0]),
+    )
+
+    assert gain[0] < 1
+    assert gain[1] > 1
+    assert gain[2] == 1
+    assert gain[3] < 1
+
+
+def test_old_bcm_checkpoint_state_names_are_migrated() -> None:
+    model = DeepMovingDotPredictor(
+        grid_size=1,
+        hidden_size=4,
+        hidden_layer_count=1,
+    )
+    old_recent = [state.fill_(2.0) for state in model.recent_squared_activity]
+    old_threshold = [state.fill_(3.0) for state in model.sliding_activity_threshold]
+    model.weight_activity_ema = old_recent
+    model.weight_activity_target = old_threshold
+    del model.recent_squared_activity
+    del model.sliding_activity_threshold
+
+    model._ensure_bcm_state()
+
+    assert all(torch.all(state == 2.0) for state in model.recent_squared_activity)
+    assert all(torch.all(state == 3.0) for state in model.sliding_activity_threshold)
+    assert not hasattr(model, "weight_activity_ema")
+    assert not hasattr(model, "weight_activity_target")
+
+
 def test_hidden_layers_accept_variable_widths() -> None:
     widths = (16, 24, 32, 20)
     model = DeepMovingDotPredictor(
@@ -123,20 +194,6 @@ def test_hidden_depth_is_configurable_and_layers_share_initial_ranges() -> None:
     for layer in model.layers[:-1]:
         assert torch.all((layer.weight >= 0.08) & (layer.weight <= 0.20))
         assert torch.all((layer.bias >= 0.005) & (layer.bias <= 0.02))
-
-
-def test_homeostatic_target_can_replace_saturated_calibration() -> None:
-    model = DeepMovingDotPredictor(
-        hidden_size=96,
-        hidden_layer_count=3,
-    )
-
-    model.set_homeostatic_target_activity(0.5)
-
-    assert all(
-        torch.equal(target, torch.full_like(target, 0.5))
-        for target in model.homeostatic_target_activity
-    )
 
 
 def test_sampled_inhibitory_balance_reduces_deep_layer_activity() -> None:
@@ -417,49 +474,6 @@ def test_correction_updates_every_layer_without_autograd() -> None:
         assert not layer.weight.requires_grad
 
 
-def test_scene_homeostasis_moves_neurons_toward_target_activity() -> None:
-    model = DeepMovingDotPredictor(
-        grid_size=1,
-        hidden_size=2,
-        hidden_layer_count=1,
-        inhibitory_fraction=0.0,
-        current_frame_input=True,
-    )
-    first = model.layers[0]
-    first.weight.fill_(1.0)
-    first.bias.copy_(torch.tensor([0.0, 2.0]))
-    model.homeostatic_target_activity[0].fill_(0.5)
-    model.homeostatic_activity_ema[0].fill_(0.5)
-    first_bias = first.bias.clone()
-    output_bias = model.layers[-1].bias.clone()
-    pairs = [
-        (torch.ones(1, 1), torch.ones(1, 1)),
-        (torch.ones(1, 1), torch.ones(1, 1)),
-    ]
-
-    model.apply_homeostatic_probe(
-        pairs,
-        adjustment_gain=0.1,
-        deadband=0.0,
-        ema_gain=0.5,
-    )
-
-    assert first.weight[0] < 1.0
-    assert first.weight[1] > 1.0
-    assert torch.equal(first.bias, first_bias)
-    assert torch.equal(model.layers[-1].bias, output_bias)
-    first_weight = first.weight.clone()
-
-    model.apply_homeostatic_probe(
-        pairs,
-        adjustment_gain=0.1,
-        deadband=0.0,
-        ema_gain=0.5,
-    )
-    assert first.weight[0] < first_weight[0]
-    assert first.weight[1] > first_weight[1]
-
-
 def test_frozen_hidden_control_updates_only_output_layer() -> None:
     model = DeepMovingDotPredictor(
         hidden_layer_count=2,
@@ -496,6 +510,8 @@ def test_inactivity_pruning_physically_filters_edges_and_state() -> None:
     assert pruned == 3
     assert [layer.edge_count for layer in model.layers] == [1, 1]
     assert [state.integral.numel() for state in model.bias_controllers] == [1, 1]
+    assert [state.numel() for state in model.recent_squared_activity] == [1, 2]
+    assert [state.numel() for state in model.sliding_activity_threshold] == [1, 2]
 
 
 def test_pruning_removes_active_edges_with_negligible_weight() -> None:
@@ -588,8 +604,8 @@ def test_inhibitory_edges_reverse_local_weight_and_bias_updates() -> None:
         bias_integral_gain=0.0,
     )
     layer = model.layers[1]
-    layer.weight.fill_(1.0)
-    layer.bias.fill_(0.5)
+    layer.weight.fill_(0.5)
+    layer.bias.fill_(0.1)
     old_weight = layer.weight.clone()
     old_bias = layer.bias.clone()
     source = torch.ones(layer.source_count)

@@ -58,11 +58,6 @@ def main() -> None:
     parser.add_argument("--task-correction-gain", type=float, default=0.1)
     parser.add_argument("--local-connectivity", type=float, default=0.02)
     parser.add_argument("--local-connectivity-sigma", type=float, default=0.05)
-    parser.add_argument(
-        "--local-connectivity-scope",
-        choices=("all", "hidden"),
-        default="all",
-    )
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument(
         "--output",
@@ -112,9 +107,10 @@ def main() -> None:
                         inhibitory_fraction=0.06,
                         local_connectivity_fraction=args.local_connectivity,
                         local_connectivity_sigma=args.local_connectivity_sigma,
-                        local_connectivity_scope=args.local_connectivity_scope,
+                        local_connectivity_scope="all",
                         pixel_residual_input=(args.input_representation == "residual"),
                         current_frame_input=(args.input_representation == "current"),
+                        adaptive_weight_homeostasis=True,
                     )
                     readout = LayerTapReadout(
                         depth,
