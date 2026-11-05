@@ -66,7 +66,8 @@ they represent different control timescales:
 
 - Connection weight is the forward efficacy of a pathway. AMPA-receptor
   trafficking is the closest biological analogy, although the scalar model
-  omits receptor kinetics and synapse morphology.
+  omits receptor kinetics and synapse morphology
+  [[15](#references)].
 - Connection bias is a local activation threshold. NMDA-dependent coincidence
   and dendritic excitability motivate a gate that records whether a pathway
   actually participated.
@@ -87,25 +88,36 @@ they represent different control timescales:
   composition are possible biological substrates for a changing plasticity
   threshold. The implementation is only BCM-like because it modulates a local
   correction rule rather than reproducing the canonical BCM equation.
+- Neuron-wide activity can coordinate excitatory synaptic scaling with
+  intrinsic excitability through shared calcium-dependent signaling
+  [[17](#references)]. AIS position and composition also change
+  homeostatically with activity [[16](#references)]. These results motivate
+  neuron-owned AIS regulation, but do not establish the model's exact
+  multiplier or a mapping from firing activity to dendritic gain.
+- Dendritic proportional gain instead follows correction persistence: repeated
+  same-direction correction raises \(K_P\), while reversal lowers it. This is
+  an engineering control hypothesis; no specific molecular equivalence is
+  claimed.
 - Calcium buffering, including calbindin dynamics in Purkinje cells, motivates
   the possibility of derivative-like damping [[9](#references)]. This remains
   a weak hypothesis because calcium follows membrane and spike dynamics, not
   the derivative of prediction error. The active model has no \(K_D\) term.
 
-For an overactive neuron, the current BCM-like multiplier is sign-sensitive.
-It reduces effective proportional and weight gain when correction requests
-further strengthening, while increasing those gains when correction requests
-weakening. For an underactive neuron it does the converse. This is the active
-homeostatic mechanism: it changes plasticity, not activation directly, and it
-does not impose a fixed firing-rate target.
+For an overactive neuron, the current BCM-like rule lowers its stored AIS
+proportional gain; for an underactive neuron it raises that gain. Task
+correction and current activation still gate every threshold update. The rule
+regulates intrinsic plasticity rather than directly forcing activity and
+imposes no fixed firing-rate target.
 
 ## Current architecture
 
 ### Connection and neuron equations
 
-Every physical connection from source neuron \(i\) to target neuron \(j\)
-stores a weight \(w_{ij}\), bias \(b_{ij}\), and PI integral \(I_{ij}\).
-Every target neuron stores two activity averages used by BCM-like plasticity.
+Throughout these equations, \(j\) indexes the postsynaptic neuron and \(i\)
+indexes one of neuron \(j\)'s incoming dendrites. Each dendrite is connected
+to a source neuron and stores a weight \(w_{ij}\), bias \(b_{ij}\), and PI
+integral \(I_{ij}\). Every target neuron stores two activity averages used by
+BCM-like plasticity.
 
 The connection contribution is
 
@@ -115,21 +127,101 @@ q_{ij}=\operatorname{ReLU}(w_{ij}x_i-b_{ij}),
 
 where:
 
-- \(x_i\) is the recorded output of source neuron \(i\);
-- \(w_{ij}\) is the learned strength of connection \(i\rightarrow j\);
+- \(x_i\) is the recorded output feeding incoming dendrite \(i\);
+- \(w_{ij}\) is the learned strength of dendrite \(i\) on neuron \(j\);
 - \(b_{ij}\) is that connection's learned activation threshold;
 - \(q_{ij}\) is the nonnegative contribution sent over the connection.
 
 The target neuron computes
 
 \[
-y_j=\operatorname{ReLU}\left(\sum_i s_iq_{ij}\right),
+u_j=\sum_i s_iq_{ij},
+\qquad
+y_j=a_j\operatorname{ReLU}(u_j-\theta_j),
 \]
 
-where \(s_i\) is the source neuron's fixed outgoing sign: \(+1\) for
-excitatory neurons and \(-1\) for inhibitory neurons. There is no learned
-neuron-wide gain and no output clamp. Weight values are bounded above by
-`1.0`; connection biases are currently clamped at zero.
+where:
+
+- \(s_i\) is the feeding source neuron's fixed outgoing sign: \(+1\) for an
+  excitatory neuron and \(-1\) for an inhibitory neuron;
+- \(u_j\) is target neuron \(j\)'s signed integrated dendritic drive;
+- \(a_j\) is neuron \(j\)'s output weight;
+- \(\theta_j\) is its AIS-like activation threshold;
+- \(y_j\) is the nonnegative output of the whole target neuron.
+
+There is no output clamp. Connection weights are bounded above by `1.0`;
+connection biases are clamped at zero. AIS thresholds have a zero lower bound
+but no upper bound. The current experiment keeps \(a_j=1\): the neuron weight
+is explicit in the forward model but is not presently plastic. Disabling AIS
+homeostasis fixes \(\theta_j=0\).
+
+#### Correction-gated AIS homeostasis
+
+During correction, \(c_j\) is the requested change in neuron \(j\)'s weighted
+output \(y_j\). At the final layer it comes directly from the frame-prediction
+error; at a hidden layer it is the correction replayed from the layer
+downstream. Because the AIS threshold acts before the neuron weight, the model
+converts this request to pre-weight units:
+
+\[
+e_j=\frac{c_j}{a_j},
+\]
+
+where \(a_j\) is the neuron weight and \(e_j\) is the requested change before
+that weight. The correction is eligible to move the AIS threshold only when
+the neuron was active:
+
+\[
+\widetilde e_j=
+\begin{cases}
+e_j,& r_j>0,\ e_j<0,\\
+e_j,& r_j>0,\ e_j>0,\ \theta_j>0,\\
+0,&\text{otherwise},
+\end{cases}
+\qquad
+r_j=\operatorname{ReLU}(u_j-\theta_j),
+\qquad
+y_j=a_jr_j.
+\]
+
+Here \(u_j\) is the integrated dendritic drive, \(\theta_j\) is the AIS
+threshold, and \(r_j\) is the recorded activation before the neuron weight.
+
+Each neuron keeps a fast recent squared-output estimate \(F_j\), a slower
+reference \(S_j\), and a stored AIS proportional gain \(K_{P,\mathrm{AIS},j}\).
+The activity histories observe \(y_j^2\) and begin at the same calibrated
+value at every depth. The AIS gain begins at the base connection-bias gain and
+then changes additively from that shared activity history.
+
+The threshold update is
+
+\[
+\theta_j\leftarrow
+\max\left(0,\theta_j-K_{P,\mathrm{AIS},j}\widetilde e_j\right),
+\]
+
+Here \(K_{P,\mathrm{AIS},j}\) is neuron \(j\)'s stored AIS proportional gain.
+Positive correction can lower an existing threshold to recruit the neuron;
+negative correction raises the threshold to suppress it. Thus a negative
+\(e_j\) remains eligible when \(\theta_j=0\): subtracting a negative value
+raises the threshold above zero. A positive \(e_j\) at that floor is ignored
+because it would need to lower the threshold below zero to recruit the neuron
+further.
+
+The zero lower bound is deliberate for the granule-like trunk. These neurons
+are modeled as input-driven rather than spontaneously active, so an AIS
+threshold below zero would produce output even when integrated dendritic
+drive is zero. A future DCN-like neuron, whose tonic activity is suppressed by
+inhibitory input, may instead require a separate neuron class that permits a
+negative threshold. An inactive granule-like neuron cannot update its AIS
+state in either direction.
+
+The AIS rule adds no separate integral, derivative, learned neuron output
+weight, or fixed activity setpoint. Its activity windows regulate only
+intrinsic plasticity. Dendritic proportional gains may adapt from correction
+persistence, described below, but never from firing activity. This is a
+computational hypothesis linking postsynaptic activity history to intrinsic
+plasticity, not a claim that the exact molecular pathway is established.
 
 Frame residuals can be positive or negative, so each output pixel has a
 positive and negative channel:
@@ -147,6 +239,15 @@ Hidden layers preserve two-dimensional Cartesian topology. In the multi-dot
 benchmark, the hidden maps contract linearly from a configured peak side
 length to the 16×16 output side. For example, depth three and peak side 42 use
 hidden sides `42 → 29 → 16`.
+
+An optional cerebellar-style skip topology connects every granule map directly
+to the predictive output. In a two-layer model, the second map still receives
+the first map sequentially, while the output receives their concatenation.
+Output correction is split back across both direct source ranges; the first
+map also receives correction replayed through the second map. When both
+requests exist they are averaged. The Purkinje-like side readout already taps
+every depth, so this option changes the predictive path rather than merely
+adding another diagnostic tap.
 
 Connections are sampled with two-dimensional Gaussian locality. Cartesian
 models apply locality to input, hidden, and output projections; a
@@ -207,7 +308,8 @@ I_{\max}
 where:
 
 - \(t\) is the learning cycle;
-- \(c_{ij}[t]\) is the signed correction reaching connection \(i\rightarrow j\);
+- \(c_{ij}[t]\) is the signed correction assigned to incoming dendrite \(i\)
+  on neuron \(j\);
 - \(\lambda\) is the passive integral-decay factor;
 - \(I_{\max}\) is the anti-windup limit.
 
@@ -215,66 +317,138 @@ The connection bias update is
 
 \[
 \Delta b_{ij}
-=g_jK_Pc_{ij}+K_II_{ij},
+=K_{P,b,j}c_{ij}+K_{I,b}I_{ij},
 \qquad
 b_{ij}\leftarrow\max(0,b_{ij}-\Delta b_{ij}),
 \]
 
 where:
 
-- \(K_P\) is the base proportional gain;
-- \(K_I\) is the fixed integral gain;
-- \(g_j\) is target neuron \(j\)'s BCM-like adaptive multiplier.
+- \(K_{P,b,j}\) is neuron \(j\)'s dendritic-bias proportional gain, shared by
+  its incoming connections;
+- \(K_{I,b}\) is the fixed connection-bias integral gain.
 
 The proportional term reacts immediately. The integral term accumulates
 persistent correction, decays during inactivity, and unwinds when correction
 changes sign. The integral is per connection; \(K_I\) itself is not adaptive.
+
+### Correction-persistence gain adaptation
+
+Firing rate cannot say whether a task correction is persistent or oscillatory.
+The multi-dot model therefore compares each current connection correction with
+its existing integral trace before adding the current correction:
+
+\[
+p_j[t]
+=
+
+\frac{\sum_i c_{ij}[t]I_{ij}[t-1]}
+{\sqrt{
+\left(\sum_i c_{ij}[t]^2\right)
+\left(\sum_i I_{ij}[t-1]^2\right)
+}+\epsilon_P}.
+\]
+
+Here \(p_j\) is the cosine similarity between the current signed corrections
+and their decayed histories over neuron \(j\)'s eligible incoming connections.
+The value is near \(+1\) when correction keeps the same direction, near
+\(-1\) when it reverses, and zero when there is no usable history.
+\(\epsilon_P\) prevents division by zero.
+
+The same persistence signal changes the two dendritic proportional gains:
+
+\[
+K_{P,b,j}[t]
+=\operatorname{clip}\left(
+K_{P,b,j}[t-1]+\gamma K_{P,b,0}p_j[t],
+\nu_{\min}K_{P,b,0},
+\nu_{\max}K_{P,b,0}
+\right),
+\]
+
+\[
+K_{P,w,j}[t]
+=\operatorname{clip}\left(
+K_{P,w,j}[t-1]+\gamma K_{P,w,0}p_j[t],
+\nu_{\min}K_{P,w,0},
+\nu_{\max}K_{P,w,0}
+\right).
+\]
+
+In these equations, \(K_{P,b,0}\) and \(K_{P,w,0}\) are the initial bias and
+weight gains; \(\gamma\) is the additive adaptation rate; and
+\(\nu_{\min},\nu_{\max}\) are relative saturation bounds. The multi-dot
+default uses \(\gamma=0.0003\) and bounds `0.25×–4×`. \(K_{I,b}\) remains fixed.
+This is a correction-dynamics controller, not dendritic firing-rate
+homeostasis.
 
 ### Neuron-shared BCM-like adaptation
 
 Every target neuron tracks two activity timescales from its output \(y_j\):
 
 \[
-A_j[t]
-=(1-\alpha)A_j[t-1]+\alpha y_j[t]^2,
+F_j[t]
+=(1-\alpha)F_j[t-1]+\alpha y_j[t]^2,
 \]
 
 \[
-\Theta_j[t]
-=(1-\beta)\Theta_j[t-1]+\beta A_j[t],
+S_j[t]
+=(1-\beta)S_j[t-1]+\beta y_j[t]^2,
 \]
 
 where:
 
-- \(A_j\) is the fast exponential moving average of recent squared neuron
+- \(F_j\) is the fast exponential moving average of recent squared neuron
   output;
-- \(\Theta_j\) is the slower moving baseline;
+- \(S_j\) is a slower EMA of the same squared neuron output;
 - \(\alpha=0.001\) is the fast averaging gain;
-- \(\beta=0.0001\) is the slow averaging gain.
+- \(\beta\) is the slow averaging gain and the additive gain-adaptation rate.
+  The current swept default is `0.00002`; it is an engineering parameter, not
+  a biologically fixed constant.
+
+Both windows observe \(y_j^2\) directly. Earlier experiments cascaded the
+windows by making the slow EMA observe the fast EMA. The parallel form is
+easier to interpret.
 
 The activity ratio is
 
 \[
-r_j
+\rho_j
 =\sqrt{
-\frac{A_j+\epsilon_A}
-{\Theta_j+\epsilon_A}
+\frac{F_j+\epsilon_A}
+{S_j+\epsilon_A}
 },
 \]
 
 where \(\epsilon_A\) is a small layer-relative floor that prevents division by
-zero.
+zero. The symbol \(\rho_j\) is used here to distinguish this activity ratio
+from the pre-weight AIS activation \(r_j\).
 
-The same ratio is computed once and reused for bias proportional correction
-and weight correction. For a positive target correction, the multiplier is
-the bounded reciprocal of \(r_j\), with a maximum of `1×`. For a negative
-target correction, it is bounded \(r_j\), with a maximum of `4×`. Both
-directions have a minimum multiplier of `0.25×`. The resulting \(g_j\) is
-shared by every incoming connection of neuron \(j\); each connection still
-has its own correction, eligibility, weight, bias, and PI integral.
-These limits saturate the plasticity gain, not \(y_j\). The active model has no
-separate fixed firing-rate setpoint, periodic probe, or direct homeostatic
-weight rescaling.
+The activity error is
+
+\[
+h_j=1-\rho_j.
+\]
+
+An overactive neuron has \(\rho_j>1\) and therefore \(h_j<0\); an underactive
+neuron has \(h_j>0\). The additive correction updates the neuron-owned AIS
+proportional gain:
+
+\[
+K_{P,\mathrm{AIS},j}[t]
+=\operatorname{clip}\left(
+K_{P,\mathrm{AIS},j}[t-1]+\beta K_{P,b}h_j,
+\mu_{\min}K_{P,b},
+\mu_{\max}K_{P,b}
+\right),
+\]
+
+Here \(K_{P,b}\) supplies the initial AIS-gain scale, \(\mu_{\min}\) and
+\(\mu_{\max}\) are its relative floor and ceiling, and \(\beta\) is reused
+from the slow activity window rather than adding another controller rate.
+Each dendritic connection retains its own correction, eligibility, weight,
+bias, and PI integral. The neuron-shared dendritic proportional gains, when
+enabled, are controlled separately by correction persistence.
 
 This is BCM-like rather than canonical BCM. The original
 Bienenstock-Cooper-Munro rule combines instantaneous pre- and postsynaptic
@@ -289,13 +463,14 @@ For an eligible active connection, the requested update is
 
 \[
 \Delta w_{ij}^{\mathrm{request}}
-=\eta_w g_js_i c_j x_i,
+=\underbrace{K_{P,w,j}}_{\eta_{w,j}}s_i c_j x_i,
 \]
 
 where:
 
-- \(\eta_w\) is the fixed base weight-learning rate;
-- \(g_j\) is the target neuron's shared BCM multiplier;
+- \(K_{P,w,j}\), named the neuron dendritic weight gain in the implementation,
+  is the proportional weight-correction gain shared by neuron \(j\)'s incoming
+  connections;
 - \(s_i\) is the source neuron's fixed outgoing sign;
 - \(c_j\) is the correction requested at target neuron \(j\);
 - \(x_i\) is the exact source activation recorded during the forward pass.
@@ -372,7 +547,8 @@ the mathematical correspondences below.
 - **Fast/slow activity averages ↔ BCM-like metaplasticity.** A possible
   substrate is activity-dependent NMDA-receptor state or subunit composition.
   Finite receptor availability is qualitatively consistent with bounded
-  plasticity gain, but the numerical `0.25×–4×` limits are engineering choices.
+  AIS plasticity gain, but the numerical `0.25×–4×` limits are engineering
+  choices.
 - **PI integral ↔ slow H2S/persulfidation maintenance.** The hypothesis is
   that repeated eligible activity accumulates a slower state and withdrawal
   lets it decay. The evidence supports a role in plasticity and maintenance,
@@ -521,6 +697,137 @@ activity without improving prediction would instead indicate collapse.
 Weight saturation alone cannot decide this because many individually bounded
 connections can still sum to a large neuron output.
 
+### Two-dot sparsity and pruning campaign
+
+A controlled campaign targeted 90% persistence-relative granule gain on
+exactly two dots moving at maximum speed one. It did not reach 90%, but it
+raised the best result to `80.8%` and isolated several architectural effects
+that had previously been conflated.
+
+A frozen-checkpoint error decomposition found that only `1.56%` of pixels
+changed on each transition, while quiet pixels contributed `12.2%` of total
+squared error. At that instant, deleting only the observed quiet-pixel error
+would not have closed the gap: most measured error was on genuinely moving
+pixels, where the model improved over persistence by `47.6%`.
+
+This snapshot does **not** bound what pruning can achieve during continued
+learning. Repeatedly removing noisy connections can change later credit
+routing, reduce interference, and let useful paths specialize; those indirect
+effects can subsequently reduce moving-pixel error as well. The decomposition
+motivated separating immediate denoising from trajectory-level pruning
+effects, not dismissing pruning as a route toward 90%.
+
+Source-conditional pruning was added so an edge is judged by
+
+\[
+\text{conditional activity}
+=
+
+\frac{\text{edge activations}}
+{\text{times its source was active}},
+\]
+
+rather than by activation count divided by all observations. This prevents a
+rare but reliable source from being pruned merely because it had few
+opportunities. Periodic conditional pruning recovered part of the damage from
+overconnected trunks and later preserved the best shallow model's accuracy
+while improving throughput. The schedules tested so far did not raise the
+predictive ceiling, but they cover only a small part of the possible timing,
+threshold, and repeated-specialization behavior.
+
+The decisive topology result was that input, hidden, and output sparsity should
+not use one shared fraction. Densifying every layer from 2% to 5–10% harmed
+learning. Keeping the predictive expansion sparse while increasing only the
+local residual projection raised depth-two granule gain from about `40%` to
+`52.7%`. The final hidden representation needed more candidate paths to each
+signed output pixel even though earlier layers benefited from sparse
+specialization.
+
+Depth then exposed a likely credit-assignment limit, but the first comparison
+was not a matched steady-state ablation. With the broader decoder, depth one
+reached `73.5%` at 75,000 observations and later reached `76.3%` at 150,000.
+Depth two fluctuated around `52–54%` from 120,000 through 150,000 observations,
+which is consistent with a plateau. Depth three was still slowly improving,
+from roughly `47%` at 120,000 to `49–50%` near 150,000, so its final ceiling was
+not established.
+
+The current AIS plus correction-persistence design was subsequently run to
+the automatic held-out plateau on the same two-dot, speed-one task with peak
+side 50, 2% trunk connectivity, and 16% output connectivity. Depth three
+stopped at 62,000 observations with `54.0%` granule gain, `20.0%` rollout gain,
+and `95.5%` count accuracy. Depth four stopped at 84,000 with `46.3%` granule
+gain, `-13.2%` rollout gain, and `96.4%` count accuracy. Their Purkinje-like
+accuracies were nearly tied at `84.4%` and `84.7%`.
+
+Neither network collapsed: depth-four hidden activity remained
+`3.6% / 44.4% / 76.9% / 48.7%`. Instead, the deepest dendritic proportional
+gain reached its `0.25×` floor in both runs, and adding the fourth layer
+reduced prediction while preserving task-readout quality. This is stronger
+evidence for a depth credit-assignment and temporal-rollout limitation than
+for insufficient observation count. The `80.8%` shallow reference used 8%
+sensory connectivity, whereas these deep runs used 2% on every trunk
+projection, so the gap is a target rather than a perfectly matched depth
+ablation.
+
+Plasticity replay was also rechecked after weight saturation was introduced.
+The original rule propagated the requested weight correction divided by the
+source activation and weight learning rate. The later implementation
+accidentally propagated the weight change actually applied after saturation
+and nonlinear depression. That is mathematically different: an outward
+request at a saturated weight can become zero before reaching the preceding
+layer. A matched ablation compared requested, saturation-bounded, and
+actually-applied replay. Their trajectories were effectively identical in the
+tested regime: depth two reached `49.6–49.9%` at 50,000 observations, while
+depth three reached `36.3–36.6%` at 75,000. This does not make applied replay
+the correct rule: most weights were far below saturation, so the experiment
+rarely distinguished the signals. Requested replay remains the model rule
+because local saturation must not erase corrective pressure on upstream
+neurons. Applied replay remains as an ablation; the redundant bounded
+intermediate was removed. The deeper credit-assignment problem remains open.
+
+Increasing the shallow sensory connectivity from 2% to 8%
+and continuing to 150,000 observations produced the current best:
+
+- one hidden map with side 50;
+- 8% input connectivity and 16% output connectivity;
+- weight learning rate `0.1`;
+- 0.5% minimum conditional activity pruning;
+- `80.8%` one-step granule gain and `94.4%` count accuracy.
+
+The pruned and unpruned continuations are nearly tied, while pruning improves
+CPU throughput from about `83` to `93` observations per second. This supports
+pruning as safe compression and possible noise control, not as the mechanism
+responsible for the large accuracy improvement.
+
+A later width-and-skip experiment used the current AIS and
+correction-persistence rules with exactly two speed-one dots, 8% sensory
+connectivity, base weight gain `0.1`, and peak side 100. To keep output fan-in
+approximately constant as the temporal granule representation grew from 5,000
+to 20,000 values, output connectivity was reduced from 16% to 4%. Retaining
+16% produced four times the fan-in and severe initial error; base gain `0.4`
+drove half the output weights to their minimum.
+
+With the scaled sparse topology, the one-layer model plateaued at `79.8%` on
+the 64-clip evaluation, with a best eight-clip progress probe of `82.3%`. A
+two-layer `100 → 16` model whose output received both granule maps plateaued
+at `80.1%`, with a best probe of `82.2%`. This is a tie, not evidence that the
+second layer improved prediction. It does show that a direct first-map output
+path can preserve shallow accuracy despite adding a sequential transform.
+The second projection's median weight fell to `0.0026`, suggesting that the
+model mostly suppressed it and relied on the wide direct path.
+
+The skip model reduced throughput from `29.25` to `23.02` observations per
+second. Rollout remained catastrophically below persistence (`-406.6%` for
+one layer and `-392.6%` with the skip), and velocity remained `0%`. Width
+therefore supplied one-step representational capacity, but neither width nor
+the extra nonlinear map supplied temporal state.
+
+The result also reveals a major unresolved trade-off: autoregressive rollout
+is much worse than persistence and velocity remains `0%`. The shallow model
+learns a strong one-step residual without learning stable dynamics. Deeper
+models retain better distributed task features but currently lose predictive
+credit through the stack.
+
 ### Predictive bottlenecks and task bottlenecks are different
 
 Max pooling over a microcolumn before the Purkinje-like task readout is useful:
@@ -544,18 +851,94 @@ that made one connection weak and another strong. Multiplicative scaling
 preserves ratios, but a fixed activity target remained an external control
 loop with little measured benefit.
 
-Neuron-shared BCM-like adaptation produced the stronger result. It stores one
-recent activity estimate and one slower threshold per postsynaptic neuron,
-then modulates both proportional bias correction and weight correction.
+Neuron-shared BCM-like state produced the stronger result. It stores one
+recent activity estimate and one slower reference per postsynaptic neuron.
 Moving those two windows onto every connection increased memory and compute,
-weakened aggregate regulation, and degraded prediction. This supports
-postsynaptic ownership of the sliding threshold while retaining weights,
-biases, PI state, eligibility, and applied correction at each connection.
+weakened aggregate regulation, and degraded prediction. The active rule uses
+the neuron-owned ratio only to regulate AIS-threshold plasticity; dendritic
+weights, biases, PI state, eligibility, and correction remain per connection.
 
 The rule does not rescue dead neurons by design. The current hypothesis is
 that persistently silent neurons represent unused capacity and may eventually
 be pruned. That simplification is acceptable for the toy model, but it is not
 a claim that biological homeostasis permits irreversible neuronal death.
+
+### Correction-gated AIS homeostasis improves depth stability
+
+A matched two-dot ablation used peak side 50, 2% trunk connectivity, 16%
+output connectivity, weight rate 0.1, seed 3, and the same training stream.
+The dendritic control reached `51.5%` at depth two and `44.0%` at depth three
+after 100,000 observations; a depth-four control reached `6.2%` at 50,000.
+
+Correction-gated AIS homeostasis reached:
+
+- at 50,000 observations: depth two `49.9%`, depth three `41.4%`, and depth
+  four `23.9%`;
+- at 100,000: depth two `54.1%`, depth three `50.4%`, and depth four `35.7%`;
+- at 150,000: depth two `56.1%`, depth three `54.3%`, and depth four `41.5%`.
+
+Depth three therefore finished only 1.8 points behind depth two at 150,000,
+while depth four continued improving. This does not establish equal asymptotic
+ceilings, but it shows that the earlier depth penalty was not simply an
+unavoidable consequence of adding layers. The corresponding count scores at
+150,000 were `93.9%`, `96.7%`, and `95.9%`; velocity remained `0%`.
+
+The fast/slow activity implementation was also ablated at depth three using
+parallel EMAs of the same squared output. At 50,000 observations, slow gains
+of `0.00005`, `0.000091`, and `0.0002` reached `40.8%`, `40.5%`, and `40.6%`
+respectively; the matched cascaded-EMA run reached `40.8%`. The simpler
+parallel form therefore preserved prediction in this screen. The slow gain
+materially changed final-layer activity (`38.5%`, `42.3%`, and `48.4%`) even
+though accuracy was tied.
+
+Replacing the instantaneous multiplier with stored additive neuron gains made
+dendritic coupling testable. On the harder default 2–6-dot, speed-three task,
+depth three with side 41 collapsed to `-1.4%` by 30,000 observations when
+dendritic gains remained fixed. Sharing the neuron gains with dendritic bias
+and weight plasticity reached `22.8%`, `25.7%`, and `28.3%` with relative gain
+floors of `0`, `0.1`, and `0.25`. A zero floor allowed most deep-layer gains
+to become zero and permanently stop plasticity.
+
+The gain-adaptation rate then exposed a task-dependent trade-off. With the
+`0.25` floor, rates `0.000091`, `0.00005`, and `0.00002` reached `28.3%`,
+`29.8%`, and `30.7%` on the hard task at 30,000 observations. On the simpler
+two-dot task they reached `38.4%`, `39.8%`, and `42.8%` at 50,000. Disabling
+dendritic coupling reached `49.6%` on the simple task but collapsed on the hard
+task. This mechanism prevented collapse, but firing activity is not a direct
+measure of whether dendritic task correction is too weak or oscillatory. It
+also slowed the simple task substantially. Activity-driven dendritic gain
+adaptation and its switch were therefore removed from the active model and
+preserved in [Alternative designs](ALTERNATIVE_DESIGNS.md). Activity history
+still regulates only AIS plasticity.
+
+A later matched sweep exposed an important confound in the collapse result:
+the old fixed-gain run had extremely sparse output fan-in. With output
+connectivity raised to `0.16`, fixed weight gains `0.3` and `0.4` remained
+stable and reached `33.2%` and `33.3%` at 30,000 observations. The
+conservative `0.1` default was therefore unnecessarily slow.
+
+Correction-persistence adaptation was then tested from the faster `0.4` base
+gain. Adaptation rates `0.0001`, `0.0003`, and `0.001` reached `33.9%`,
+`35.1%`, and `35.2%`. The `0.001` run drove the deepest two median gains to
+their `0.25×` floor and had weaker rollout gain (`34.8%`) than `0.0003`
+(`36.0%`). The active multi-dot defaults are therefore weight gain `0.4`,
+correction-persistence rate `0.0003`, and output connectivity `0.16`. This
+controller cost about 13% throughput in the matched concurrent screen; it is
+optional in the reusable predictor.
+
+Two nearby mechanisms were informative but were not retained. A separate
+task-error AIS PID plus learned neuron gain left depth-three prediction
+essentially tied with control (`43.8%` versus `44.0%` at 100,000) while adding
+state and compute. Updating AIS threshold continuously from fast/slow activity
+mismatch degraded depth three to `28.9%` and depth four to `4.7%` at 100,000:
+the activity ratio is useful as a gain on eligible task correction, not as an
+independent error accumulated every cycle.
+
+AIS currently adds CPU work because vectorized kernels still evaluate every
+physical edge even when its source output is zero. Semantic eligibility skips
+learning updates and upstream correction, but it does not skip tensor
+operations. Compute recovery requires physical pruning or an execution
+backend that can efficiently omit inactive-source edges.
 
 ### Saturation and anti-windup bound parameters, not the whole network
 
@@ -784,3 +1167,12 @@ aggregate neuron activity and improving velocity readout.
     (H2S- or H2Sn-Polysulfides) in Synaptic Plasticity: Modulation of NMDA
     Receptors and Neurotransmitter Release in Learning and
     Memory](https://doi.org/10.3390/ijms26073131).
+15. Turrigiano, G. G. (2008). [The Self-Tuning Neuron: Synaptic Scaling of
+    Excitatory Synapses](https://doi.org/10.1016/j.cell.2008.10.008).
+16. Grubb, M. S. & Burrone, J. (2010). [Activity-Dependent Relocation of the
+    Axon Initial Segment Fine-Tunes Neuronal
+    Excitability](https://doi.org/10.1038/nature09160).
+17. Joseph, A. & Turrigiano, G. G. (2017). [All for One But Not One for All:
+    Excitatory Synaptic Scaling and Intrinsic Excitability Are Coregulated by
+    CaMKIV, Whereas Inhibitory Synaptic Scaling Is Under Independent
+    Control](https://www.jneurosci.org/content/37/28/6778).

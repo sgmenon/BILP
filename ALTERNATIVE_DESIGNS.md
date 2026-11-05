@@ -110,6 +110,79 @@ leak an artificial clock signal. The experiment must keep pacemaker output
 small, track its accumulated contribution, and ablate it during evaluation to
 show that sensory pathways rather than tonic drive learned the prediction.
 
+## Barlow-style paired-view and ROI learning
+
+A Barlow Twins-inspired side objective could compare representations of two
+views that should describe the same object or event. Given a batch-normalized
+feature vector \(z^A\) from view A and \(z^B\) from view B, define the
+cross-correlation matrix
+
+$$
+C_{ab}
+=
+\frac{1}{N}
+\sum_{n=1}^{N}
+z^A_{na}z^B_{nb},
+$$
+
+where \(N\) is the number of paired observations, \(a\) and \(b\) index feature
+dimensions, and \(C_{ab}\) measures agreement between feature \(a\) in view A
+and feature \(b\) in view B. The Barlow-style objective makes diagonal entries
+approach one and off-diagonal entries approach zero:
+
+$$
+L
+=
+\sum_a (1-C_{aa})^2
++
+\lambda
+\sum_{a\ne b} C_{ab}^2,
+$$
+
+where \(L\) is the paired-view loss and \(\lambda\) controls redundancy
+reduction relative to same-feature agreement.
+
+The cross-correlation matrix would be a useful representation diagnostic: its
+diagonal shows which features remain stable across views, while off-diagonal
+structure shows redundancy or mismatched feature assignment. It is not a
+pixel-error visualization and is not directly local in the current sense,
+because normalization and correlation aggregate a batch of paired examples.
+
+The most relevant experiment is an ROI pathway rather than aligning arbitrary
+consecutive frames. A full-frame pathway and a translated or zoomed crop of
+the same object could feed paired Purkinje-like embeddings. Agreement would be
+applied only after mapping both views into the same object-centered coordinate
+system. Applying invariance directly between consecutive frames risks
+discarding displacement and velocity—the exact temporal information the
+current model lacks.
+
+This remains an alternative branch until an ROI can be selected at inference
+without target-frame leakage. A minimal test should first measure whether
+microcolumn features from known matched crops have a stable diagonal
+cross-correlation. Only then should a learned salience or zoom layer be added.
+
+## Activity-driven dendritic gain adaptation
+
+One experiment used the neuron-owned fast/slow activity ratio to update stored
+bias and weight proportional gains additively. The same relative gain then
+controlled AIS threshold correction and every eligible incoming dendrite.
+This required no extra dendritic activity window and prevented a high base
+weight gain from destroying sparse downstream paths.
+
+On the harder default 2–6-dot task, fixed dendritic gains collapsed to `-1.4%`
+at 30,000 observations, while shared activity-driven gains reached `28.3%`
+with a `0.25` relative floor. Reducing the additive adaptation rate to
+`0.00002` improved that result to `30.7%`. However, on the simpler two-dot
+task, fixed gains reached `49.6%` at 50,000 observations while shared gains
+reached `42.8%`. Most deep neurons reached the configured gain floor, showing
+that the mechanism primarily acted as an automatic learning-rate limiter.
+
+The implementation was removed from the active model because firing activity
+does not reveal whether task correction is persistent, too weak, or
+oscillatory. A future adaptive dendritic controller should use normalized
+correction and PI-integral dynamics instead. This branch remains useful if a
+task needs automatic protection from aggressive base gains.
+
 ## Related references
 
 - Nøkland, A. (2016). [Direct Feedback Alignment Provides
@@ -127,3 +200,5 @@ show that sensory pathways rather than tonic drive learned the prediction.
 - Foster, D. J. & Wilson, M. A. (2006). [Reverse Replay of Behavioural
   Sequences in Hippocampal Place
   Cells](https://doi.org/10.1038/nature04587).
+- Zbontar, J. et al. (2021). [Barlow Twins: Self-Supervised Learning via
+  Redundancy Reduction](https://proceedings.mlr.press/v139/zbontar21a.html).

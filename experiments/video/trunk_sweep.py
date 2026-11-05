@@ -153,7 +153,7 @@ def main() -> None:
                             minimum_weight=1e-3,
                             pixel_residual_input=mode == "residual",
                             current_frame_input=mode == "current",
-                            adaptive_weight_homeostasis=True,
+                            ais_activity_homeostasis=True,
                         )
                         if args.no_normalize_hidden_active_fan_in:
                             model.calibrate_biases(

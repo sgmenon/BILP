@@ -110,7 +110,7 @@ def main() -> None:
                         local_connectivity_scope="all",
                         pixel_residual_input=(args.input_representation == "residual"),
                         current_frame_input=(args.input_representation == "current"),
-                        adaptive_weight_homeostasis=True,
+                        ais_activity_homeostasis=True,
                     )
                     readout = LayerTapReadout(
                         depth,

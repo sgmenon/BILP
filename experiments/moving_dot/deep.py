@@ -9,9 +9,11 @@ Learning uses no autograd:
 2. allocate that correction directly to the final hidden layer;
 3. invert through updated active connections only for earlier hidden layers.
 
-Each active connection receives local PI bias correction whose proportional
-gain adapts to its target neuron's recent activity. Structural Gaussian
-locality replaces the removed ranked negative-feedback competition.
+Each active connection receives local PI bias and weight correction. A
+neuron-owned fast/slow activity ratio modulates the same proportional signal
+at an AIS-like whole-neuron threshold, rather than changing dendritic learning
+gain. Structural Gaussian locality replaces the removed ranked
+negative-feedback competition.
 """
 
 from __future__ import annotations
@@ -182,16 +184,27 @@ class DeepMovingDotPredictor:
         bias_integral_gain: float = 1.5e-4,
         bias_integral_decay: float = 0.99,
         bias_integral_limit: float = 20.0,
+        dendritic_plasticity: bool = True,
         inhibitory_fraction: float = 0.06,
         local_connectivity_fraction: float | None = None,
         local_connectivity_sigma: float | None = None,
         local_connectivity_scope: str = "hidden",
+        input_connectivity_fraction: float | None = None,
+        output_connectivity_fraction: float | None = None,
+        output_from_all_hidden: bool = False,
         minimum_weight: float = 1e-4,
         maximum_weight: float = 1.0,
         update_hidden: bool = True,
         pixel_residual_input: bool = False,
         current_frame_input: bool = False,
-        adaptive_weight_homeostasis: bool = False,
+        ais_activity_homeostasis: bool = False,
+        sliding_threshold_gain: float = 2e-5,
+        minimum_ais_gain_ratio: float = 0.25,
+        maximum_ais_gain_ratio: float = 4.0,
+        correction_gain_adaptation_rate: float = 0.0,
+        minimum_dendritic_gain_ratio: float = 0.25,
+        maximum_dendritic_gain_ratio: float = 4.0,
+        plasticity_replay_signal: str = "requested",
     ) -> None:
         if hidden_layer_count < 1:
             raise ValueError("At least one hidden layer is required")
@@ -199,6 +212,16 @@ class DeepMovingDotPredictor:
             raise ValueError("channels must be positive")
         if hidden_size < 1:
             raise ValueError("Hidden size must be positive")
+        if plasticity_replay_signal not in {"requested", "applied"}:
+            raise ValueError("plasticity_replay_signal must be requested or applied")
+        if output_connectivity_fraction is not None and not (
+            0 < output_connectivity_fraction <= 1
+        ):
+            raise ValueError("output_connectivity_fraction must be in (0, 1]")
+        if input_connectivity_fraction is not None and not (
+            0 < input_connectivity_fraction <= 1
+        ):
+            raise ValueError("input_connectivity_fraction must be in (0, 1]")
         if hidden_widths is not None and hidden_spatial_sides is not None:
             raise ValueError("Choose hidden widths or hidden spatial sides")
         if hidden_spatial_sides is not None:
@@ -227,6 +250,18 @@ class DeepMovingDotPredictor:
             raise ValueError("Choose either pixel residual or current-frame input")
         if temporal_residual_gain <= 0:
             raise ValueError("Temporal residual gain must be positive")
+        if not 0 < sliding_threshold_gain <= 1:
+            raise ValueError("Sliding threshold gain must be in (0, 1]")
+        if not 0 <= minimum_ais_gain_ratio <= 1:
+            raise ValueError("Minimum AIS gain ratio must be in [0, 1]")
+        if maximum_ais_gain_ratio < 1:
+            raise ValueError("Maximum AIS gain ratio must be at least one")
+        if correction_gain_adaptation_rate < 0:
+            raise ValueError("Correction gain adaptation rate must be nonnegative")
+        if not 0 <= minimum_dendritic_gain_ratio <= 1:
+            raise ValueError("Minimum dendritic gain ratio must be in [0, 1]")
+        if maximum_dendritic_gain_ratio < 1:
+            raise ValueError("Maximum dendritic gain ratio must be at least one")
         if not 0 <= inhibitory_fraction < 1:
             raise ValueError("Inhibitory fraction must be in [0, 1)")
         if (
@@ -289,6 +324,7 @@ class DeepMovingDotPredictor:
         self.bias_integral_gain = bias_integral_gain
         self.bias_integral_decay = bias_integral_decay
         self.bias_integral_limit = bias_integral_limit
+        self.dendritic_plasticity = dendritic_plasticity
         self.inhibitory_fraction = inhibitory_fraction
         self.local_connectivity_fraction = local_connectivity_fraction
         self.local_connectivity_sigma = (
@@ -297,14 +333,21 @@ class DeepMovingDotPredictor:
             else local_connectivity_sigma
         )
         self.local_connectivity_scope = local_connectivity_scope
+        self.input_connectivity_fraction = input_connectivity_fraction
+        self.output_connectivity_fraction = output_connectivity_fraction
+        self.output_from_all_hidden = output_from_all_hidden
         self.minimum_weight = minimum_weight
         self.maximum_weight = maximum_weight
         self.update_hidden = update_hidden
-        self.adaptive_weight_homeostasis = adaptive_weight_homeostasis
+        self.ais_activity_homeostasis = ais_activity_homeostasis
+        self.plasticity_replay_signal = plasticity_replay_signal
         self.recent_activity_gain = 1e-3
-        self.sliding_threshold_gain = 1e-4
-        self.minimum_adaptive_weight_gain = 0.25
-        self.maximum_adaptive_weight_gain = 4.0
+        self.sliding_threshold_gain = sliding_threshold_gain
+        self.minimum_ais_gain_ratio = minimum_ais_gain_ratio
+        self.maximum_ais_gain_ratio = maximum_ais_gain_ratio
+        self.correction_gain_adaptation_rate = correction_gain_adaptation_rate
+        self.minimum_dendritic_gain_ratio = minimum_dendritic_gain_ratio
+        self.maximum_dendritic_gain_ratio = maximum_dendritic_gain_ratio
         self.initial_active_fan_in: tuple[float, ...] = ()
 
         hidden_arguments = {
@@ -332,9 +375,14 @@ class DeepMovingDotPredictor:
                 )
             )
             self.hidden_layer_indices.append(len(self.layers) - 1)
+        output_source_count = (
+            sum(self.hidden_widths)
+            if output_from_all_hidden
+            else self.hidden_widths[-1]
+        )
         self.layers.append(
             SparseConnectionLayer(
-                self.hidden_widths[-1],
+                output_source_count,
                 self.output_size,
                 generator=generator,
                 weight_low=0.08,
@@ -379,6 +427,11 @@ class DeepMovingDotPredictor:
                 for mask in self.hidden_inhibitory[1:]
             ),
         )
+        self.output_source_sign = (
+            torch.cat(self.hidden_output_sign)
+            if output_from_all_hidden
+            else self.hidden_output_sign[-1]
+        )
 
         if local_connectivity_fraction is not None:
             topology_generator = torch.Generator().manual_seed(seed + 2_000_003)
@@ -390,7 +443,21 @@ class DeepMovingDotPredictor:
                 layer.filter_edges(
                     self._local_connection_mask(
                         layer_index,
-                        local_connectivity_fraction,
+                        (
+                            output_connectivity_fraction
+                            if (
+                                output_connectivity_fraction is not None
+                                and layer_index == self.output_layer_index
+                            )
+                            else (
+                                input_connectivity_fraction
+                                if (
+                                    input_connectivity_fraction is not None
+                                    and layer_index == 0
+                                )
+                                else local_connectivity_fraction
+                            )
+                        ),
                         self.local_connectivity_sigma,
                         topology_generator,
                     )
@@ -414,8 +481,13 @@ class DeepMovingDotPredictor:
             PICorrection(layer.edge_count, **controller_arguments)
             for layer in self.layers
         ]
+        self.ais_threshold = [torch.zeros(layer.target_count) for layer in self.layers]
+        self.neuron_weight = [torch.ones(layer.target_count) for layer in self.layers]
         self._integrals_advanced = False
         self.activity_counts = [
+            torch.zeros(layer.edge_count, dtype=torch.int64) for layer in self.layers
+        ]
+        self.source_opportunity_counts = [
             torch.zeros(layer.edge_count, dtype=torch.int64) for layer in self.layers
         ]
         self.activity_observations = 0
@@ -430,6 +502,18 @@ class DeepMovingDotPredictor:
         ]
         self.recent_squared_activity = [
             torch.zeros(layer.target_count) for layer in self.layers
+        ]
+        self.neuron_bias_proportional_gain = [
+            torch.full((layer.target_count,), self.bias_proportional_gain)
+            for layer in self.layers
+        ]
+        self.neuron_dendritic_bias_gain = [
+            torch.full((layer.target_count,), self.bias_proportional_gain)
+            for layer in self.layers
+        ]
+        self.neuron_dendritic_weight_gain = [
+            torch.full((layer.target_count,), self.weight_learning_rate)
+            for layer in self.layers
         ]
         self.total_pruned = 0
         self.device = torch.device("cpu")
@@ -464,7 +548,14 @@ class DeepMovingDotPredictor:
         paired_source = (self.pixel_residual_input and layer_index == 0) or (
             not self.direct_first_hidden and layer_index == 1
         )
-        if paired_source:
+        if layer_index == self.output_layer_index and self.output_from_all_hidden:
+            source_position = torch.cat(
+                [
+                    (torch.arange(width, dtype=torch.float32) + 0.5) / width
+                    for width in self.hidden_widths
+                ]
+            )
+        elif paired_source:
             source_position = torch.arange(layer.source_count) // 2
             source_position = (source_position.to(torch.float32) + 0.5) / (
                 layer.source_count // 2
@@ -569,6 +660,10 @@ class DeepMovingDotPredictor:
                 self.grid_size,
                 input_channels,
             )
+        elif layer_index == self.output_layer_index and self.output_from_all_hidden:
+            source_coordinates = torch.cat(
+                [self._grid_coordinates(*shape) for shape in self.hidden_spatial_shapes]
+            )
         else:
             source_coordinates = self._grid_coordinates(
                 *self.hidden_spatial_shapes[layer_index - 1],
@@ -662,8 +757,167 @@ class DeepMovingDotPredictor:
             )
             for value, layer in zip(threshold, self.layers)
         ]
+        bias_gains = getattr(self, "neuron_bias_proportional_gain", None)
+        if bias_gains is None or len(bias_gains) != len(self.layers):
+            bias_gains = [
+                layer.weight.new_full(
+                    (layer.target_count,),
+                    self.bias_proportional_gain,
+                )
+                for layer in self.layers
+            ]
+        self.neuron_bias_proportional_gain = [
+            (
+                value
+                if value.numel() == layer.target_count
+                else layer.weight.new_full(
+                    (layer.target_count,),
+                    self.bias_proportional_gain,
+                )
+            )
+            for value, layer in zip(bias_gains, self.layers)
+        ]
+        self.minimum_ais_gain_ratio = getattr(
+            self,
+            "minimum_ais_gain_ratio",
+            getattr(self, "minimum_homeostatic_gain_ratio", 0.25),
+        )
+        self.maximum_ais_gain_ratio = getattr(
+            self,
+            "maximum_ais_gain_ratio",
+            getattr(self, "maximum_homeostatic_gain_ratio", 4.0),
+        )
+        self.__dict__.pop("neuron_weight_proportional_gain", None)
+        self.__dict__.pop("minimum_homeostatic_gain_ratio", None)
+        self.__dict__.pop("maximum_homeostatic_gain_ratio", None)
         self.__dict__.pop("weight_activity_ema", None)
         self.__dict__.pop("weight_activity_target", None)
+
+    def _ensure_correction_gain_state(self) -> None:
+        """Add correction-persistence dendritic gains to older checkpoints."""
+        self.correction_gain_adaptation_rate = getattr(
+            self,
+            "correction_gain_adaptation_rate",
+            0.0,
+        )
+        self.minimum_dendritic_gain_ratio = getattr(
+            self,
+            "minimum_dendritic_gain_ratio",
+            0.25,
+        )
+        self.maximum_dendritic_gain_ratio = getattr(
+            self,
+            "maximum_dendritic_gain_ratio",
+            4.0,
+        )
+        bias_gains = getattr(self, "neuron_dendritic_bias_gain", None)
+        if bias_gains is None or len(bias_gains) != len(self.layers):
+            bias_gains = [
+                layer.weight.new_full(
+                    (layer.target_count,),
+                    self.bias_proportional_gain,
+                )
+                for layer in self.layers
+            ]
+        weight_gains = getattr(self, "neuron_dendritic_weight_gain", None)
+        if weight_gains is None or len(weight_gains) != len(self.layers):
+            weight_gains = [
+                layer.weight.new_full(
+                    (layer.target_count,),
+                    self.weight_learning_rate,
+                )
+                for layer in self.layers
+            ]
+        self.neuron_dendritic_bias_gain = [
+            (
+                value
+                if value.numel() == layer.target_count
+                else layer.weight.new_full(
+                    (layer.target_count,),
+                    self.bias_proportional_gain,
+                )
+            )
+            for value, layer in zip(bias_gains, self.layers)
+        ]
+        self.neuron_dendritic_weight_gain = [
+            (
+                value
+                if value.numel() == layer.target_count
+                else layer.weight.new_full(
+                    (layer.target_count,),
+                    self.weight_learning_rate,
+                )
+            )
+            for value, layer in zip(weight_gains, self.layers)
+        ]
+
+    def _ensure_pruning_state(self) -> None:
+        """Add source-opportunity counters to checkpoints that predate them."""
+        opportunities = getattr(self, "source_opportunity_counts", None)
+        if opportunities is None or len(opportunities) != len(self.layers):
+            opportunities = [
+                torch.zeros(
+                    layer.edge_count,
+                    dtype=torch.int64,
+                    device=layer.weight.device,
+                )
+                for layer in self.layers
+            ]
+        self.source_opportunity_counts = [
+            (
+                value
+                if value.numel() == layer.edge_count
+                else torch.zeros(
+                    layer.edge_count,
+                    dtype=torch.int64,
+                    device=layer.weight.device,
+                )
+            )
+            for value, layer in zip(opportunities, self.layers)
+        ]
+
+    def _ensure_ais_state(self) -> None:
+        """Add neuron threshold and fixed output-weight state to old checkpoints."""
+        self.dendritic_plasticity = getattr(self, "dendritic_plasticity", True)
+        self.output_from_all_hidden = getattr(
+            self,
+            "output_from_all_hidden",
+            False,
+        )
+        self.ais_activity_homeostasis = getattr(
+            self,
+            "ais_activity_homeostasis",
+            False,
+        )
+        thresholds = getattr(self, "ais_threshold", None)
+        if thresholds is None or len(thresholds) != len(self.layers):
+            thresholds = [
+                layer.weight.new_zeros(layer.target_count) for layer in self.layers
+            ]
+        self.ais_threshold = [
+            (
+                value
+                if value.numel() == layer.target_count
+                else layer.weight.new_zeros(layer.target_count)
+            )
+            for value, layer in zip(thresholds, self.layers)
+        ]
+        weights = getattr(self, "neuron_weight", None)
+        if weights is None or len(weights) != len(self.layers):
+            weights = [
+                layer.weight.new_ones(layer.target_count) for layer in self.layers
+            ]
+        self.neuron_weight = [
+            (
+                value
+                if value.numel() == layer.target_count
+                else layer.weight.new_ones(layer.target_count)
+            )
+            for value, layer in zip(weights, self.layers)
+        ]
+        if not hasattr(self, "output_source_sign"):
+            self.output_source_sign = self.hidden_output_sign[-1]
+        self.__dict__.pop("ais_controllers", None)
 
     def to(
         self,
@@ -671,13 +925,23 @@ class DeepMovingDotPredictor:
     ) -> DeepMovingDotPredictor:
         """Move all forward and learning state to one compute device."""
         self._ensure_bcm_state()
+        self._ensure_correction_gain_state()
+        self._ensure_pruning_state()
+        self._ensure_ais_state()
         self.device = torch.device(device)
         for layer in self.layers:
             layer.to(self.device)
         for controller in self.bias_controllers:
             controller.to(self.device)
+        self.ais_threshold = [
+            threshold.to(self.device) for threshold in self.ais_threshold
+        ]
+        self.neuron_weight = [weight.to(self.device) for weight in self.neuron_weight]
         self.activity_counts = [
             counts.to(self.device) for counts in self.activity_counts
+        ]
+        self.source_opportunity_counts = [
+            counts.to(self.device) for counts in self.source_opportunity_counts
         ]
         self.corrected_edges = [
             corrected.to(self.device) for corrected in self.corrected_edges
@@ -691,12 +955,22 @@ class DeepMovingDotPredictor:
         self.recent_squared_activity = [
             activity.to(self.device) for activity in self.recent_squared_activity
         ]
+        self.neuron_bias_proportional_gain = [
+            gain.to(self.device) for gain in self.neuron_bias_proportional_gain
+        ]
+        self.neuron_dendritic_bias_gain = [
+            gain.to(self.device) for gain in self.neuron_dendritic_bias_gain
+        ]
+        self.neuron_dendritic_weight_gain = [
+            gain.to(self.device) for gain in self.neuron_dendritic_weight_gain
+        ]
         self.hidden_inhibitory = tuple(
             mask.to(self.device) for mask in self.hidden_inhibitory
         )
         self.hidden_output_sign = tuple(
             sign.to(self.device) for sign in self.hidden_output_sign
         )
+        self.output_source_sign = self.output_source_sign.to(self.device)
         self.previous_first_raw = self.previous_first_raw.to(self.device)
         self.previous_input_frame = self.previous_input_frame.to(self.device)
         self.connection_update_scale = [
@@ -710,6 +984,8 @@ class DeepMovingDotPredictor:
         layer = self.layers[layer_index]
         if layer_index == 0:
             return layer.weight.new_ones(layer.edge_count)
+        if layer_index == self.output_layer_index:
+            return self.output_source_sign[layer.source_index]
         return self.hidden_output_sign[layer_index - 1][layer.source_index]
 
     def _forward_layer(
@@ -717,19 +993,32 @@ class DeepMovingDotPredictor:
         layer_index: int,
         source: Tensor,
     ) -> tuple[Tensor, Tensor, Tensor]:
+        if not hasattr(self, "ais_threshold"):
+            self._ensure_ais_state()
+        integrated, contribution = self._integrated_drive(layer_index, source)
+        activated = torch.relu(integrated - self.ais_threshold[layer_index])
+        target = self.neuron_weight[layer_index] * activated
+        return target, contribution > 0, contribution
+
+    def _integrated_drive(
+        self,
+        layer_index: int,
+        source: Tensor,
+    ) -> tuple[Tensor, Tensor]:
+        """Return signed whole-neuron drive and per-edge dendritic contribution."""
         layer = self.layers[layer_index]
         contribution = layer.edge_contribution(source)
-        target = torch.zeros(
+        integrated = torch.zeros(
             layer.target_count,
             dtype=source.dtype,
             device=source.device,
         )
-        target.scatter_add_(
+        integrated.scatter_add_(
             0,
             layer.target_index,
             self._edge_sign(layer_index) * contribution,
         )
-        return torch.relu(target), contribution > 0, contribution
+        return integrated, contribution
 
     def prime_state(self, first_frame: Tensor) -> None:
         self.reset_state()
@@ -789,6 +1078,8 @@ class DeepMovingDotPredictor:
             hidden.append(state)
             source = state
 
+        if self.output_from_all_hidden:
+            source = torch.cat(hidden)
         layer_source.append(source)
         output, output_active, output_contribution = self._forward_layer(
             self.output_layer_index,
@@ -1024,8 +1315,12 @@ class DeepMovingDotPredictor:
         source_activation = recorded_source[layer.source_index]
         eligible = (requested_weight_update != 0) & (source_activation > 0)
         edge_request = requested_weight_update.new_zeros(requested_weight_update.shape)
-        edge_request[eligible] = requested_weight_update[eligible] / (
-            self.weight_learning_rate * source_activation[eligible]
+        self._ensure_correction_gain_state()
+        edge_gain = self.neuron_dendritic_weight_gain[layer_index][layer.target_index]
+        denominator = edge_gain * source_activation
+        eligible &= denominator > 0
+        edge_request[eligible] = (
+            requested_weight_update[eligible] / denominator[eligible]
         )
         correction_sum = recorded_source.new_zeros(layer.source_count)
         correction_count = recorded_source.new_zeros(layer.source_count)
@@ -1064,8 +1359,9 @@ class DeepMovingDotPredictor:
         ).clamp_min(0.0)
 
     def _update_bcm_activity(self, record: DeepVideoRecord) -> None:
-        """Track recent activity and a slower sliding BCM-like threshold."""
-        if not getattr(self, "adaptive_weight_homeostasis", False):
+        """Track recent activity and a slower neuron-owned reference."""
+        ais_homeostasis = getattr(self, "ais_activity_homeostasis", False)
+        if not ais_homeostasis:
             return
         self._ensure_bcm_state()
         ema_gain = getattr(
@@ -1078,45 +1374,86 @@ class DeepMovingDotPredictor:
             "sliding_threshold_gain",
             getattr(self, "weight_activity_threshold_gain", 1e-4),
         )
-        for activity_ema, activity_threshold, recorded_target in zip(
-            self.recent_squared_activity,
-            self.sliding_activity_threshold,
-            record.layer_target,
+        for layer_index, (
+            activity_ema,
+            activity_threshold,
+            recorded_target,
+        ) in enumerate(
+            zip(
+                self.recent_squared_activity,
+                self.sliding_activity_threshold,
+                record.layer_target,
+            )
         ):
-            activity_ema.lerp_(recorded_target.square(), ema_gain)
-            activity_threshold.lerp_(activity_ema, threshold_gain)
+            squared_output = recorded_target.square()
+            activity_ema.lerp_(squared_output, ema_gain)
+            activity_threshold.lerp_(squared_output, threshold_gain)
+            activity_floor = (0.01 * activity_threshold.mean()).clamp_min(1e-6)
+            activity_ratio = torch.sqrt(
+                (activity_ema + activity_floor) / (activity_threshold + activity_floor)
+            )
+            gain_correction = 1.0 - activity_ratio
+            bias_gain = self.neuron_bias_proportional_gain[layer_index]
+            bias_gain.add_(
+                threshold_gain * self.bias_proportional_gain * gain_correction
+            )
+            bias_gain.clamp_(
+                min=(self.minimum_ais_gain_ratio * self.bias_proportional_gain),
+                max=(self.maximum_ais_gain_ratio * self.bias_proportional_gain),
+            )
 
-    def _adaptive_weight_gain(
+    def _update_correction_gains(
         self,
         layer_index: int,
-        target_correction: Tensor,
-    ) -> Tensor:
-        """Favor opening/potentiation below and closing/depression above activity."""
-        if not getattr(self, "adaptive_weight_homeostasis", False):
-            return torch.ones_like(target_correction)
-        self._ensure_bcm_state()
-        target_activity = self.sliding_activity_threshold[layer_index]
-        recent_activity = self.recent_squared_activity[layer_index]
-        activity_floor = (0.01 * target_activity.mean()).clamp_min(1e-6)
-        relative_activity = (recent_activity + activity_floor) / (
-            target_activity + activity_floor
+        edge_correction: Tensor,
+    ) -> None:
+        """Adapt dendritic proportional gains from correction persistence."""
+        self._ensure_correction_gain_state()
+        adaptation_rate = self.correction_gain_adaptation_rate
+        if adaptation_rate == 0:
+            return
+        layer = self.layers[layer_index]
+        integral = self.bias_controllers[layer_index].integral
+        active = edge_correction != 0
+        correction = torch.where(active, edge_correction, 0.0)
+        history = torch.where(active, integral, 0.0)
+        numerator = correction.new_zeros(layer.target_count)
+        correction_energy = correction.new_zeros(layer.target_count)
+        history_energy = correction.new_zeros(layer.target_count)
+        numerator.scatter_add_(
+            0,
+            layer.target_index,
+            correction * history,
         )
-        activation_ratio = relative_activity.sqrt()
-        gain = torch.where(
-            target_correction >= 0,
-            activation_ratio.reciprocal(),
-            activation_ratio,
+        correction_energy.scatter_add_(
+            0,
+            layer.target_index,
+            correction.square(),
         )
-        gain = gain.clamp_min(getattr(self, "minimum_adaptive_weight_gain", 0.25))
-        maximum_gain = torch.where(
-            target_correction >= 0,
-            torch.ones_like(gain),
-            gain.new_full(
-                gain.shape,
-                getattr(self, "maximum_adaptive_weight_gain", 4.0),
-            ),
+        history_energy.scatter_add_(
+            0,
+            layer.target_index,
+            history.square(),
         )
-        return torch.minimum(gain, maximum_gain)
+        denominator = torch.sqrt(correction_energy * history_energy)
+        persistence = torch.where(
+            denominator > torch.finfo(denominator.dtype).eps,
+            numerator / denominator.clamp_min(torch.finfo(denominator.dtype).eps),
+            torch.zeros_like(numerator),
+        )
+
+        bias_gain = self.neuron_dendritic_bias_gain[layer_index]
+        bias_gain.add_(adaptation_rate * self.bias_proportional_gain * persistence)
+        bias_gain.clamp_(
+            min=self.minimum_dendritic_gain_ratio * self.bias_proportional_gain,
+            max=self.maximum_dendritic_gain_ratio * self.bias_proportional_gain,
+        )
+        weight_gain = self.neuron_dendritic_weight_gain[layer_index]
+        weight_gain.add_(adaptation_rate * self.weight_learning_rate * persistence)
+        weight_gain.clamp_(
+            min=self.minimum_dendritic_gain_ratio * self.weight_learning_rate,
+            max=self.maximum_dendritic_gain_ratio * self.weight_learning_rate,
+        )
 
     def _update_layer(
         self,
@@ -1125,38 +1462,73 @@ class DeepMovingDotPredictor:
         target_correction: Tensor,
         recorded_active: Tensor,
     ) -> Tensor:
+        self._ensure_ais_state()
         layer = self.layers[layer_index]
-        if layer_index != self.output_layer_index:
+        dendritic_plasticity = getattr(self, "dendritic_plasticity", True)
+        if dendritic_plasticity and layer_index != self.output_layer_index:
             self.corrected_edges[layer_index] |= recorded_active & (
                 target_correction[layer.target_index].abs() > 1e-8
             )
         edge_sign = self._edge_sign(layer_index)
-        edge_correction = (
-            edge_sign * target_correction[layer.target_index] * recorded_active
-        )
-        neuron_plasticity_gain = self._adaptive_weight_gain(
-            layer_index,
-            target_correction,
-        )
-        ordinary_bias_update = self.bias_controllers[layer_index].update(
-            edge_correction,
-            proportional_scale=neuron_plasticity_gain[layer.target_index],
+        self._ensure_bcm_state()
+        neuron_bias_gain = self.neuron_bias_proportional_gain[layer_index]
+        neuron_weight = self.neuron_weight[layer_index]
+        drive_correction = target_correction / neuron_weight.clamp_min(
+            torch.finfo(neuron_weight.dtype).eps
         )
 
-        layer.bias.sub_(ordinary_bias_update)
-        layer.bias.clamp_(min=0.0)
+        ais_homeostasis = getattr(self, "ais_activity_homeostasis", False)
+        if ais_homeostasis:
+            integrated, _ = self._integrated_drive(layer_index, source)
+            recorded_ais_activation = torch.relu(
+                integrated - self.ais_threshold[layer_index]
+            )
+            neuron_active = recorded_ais_activation > 0
+            threshold_correction = torch.where(
+                neuron_active
+                & ~((self.ais_threshold[layer_index] <= 0) & (drive_correction > 0)),
+                drive_correction,
+                torch.zeros_like(drive_correction),
+            )
+
+        if ais_homeostasis:
+            threshold_update = neuron_bias_gain * threshold_correction
+            self.ais_threshold[layer_index].sub_(threshold_update)
+            self.ais_threshold[layer_index].clamp_min_(0.0)
+
+        edge_correction = (
+            edge_sign * drive_correction[layer.target_index] * recorded_active
+        )
+        self._update_correction_gains(layer_index, edge_correction)
+        if dendritic_plasticity:
+            dendritic_bias_gain = self.neuron_dendritic_bias_gain[layer_index]
+            if self.bias_proportional_gain > 0:
+                proportional_scale = (
+                    dendritic_bias_gain[layer.target_index]
+                    / self.bias_proportional_gain
+                )
+            else:
+                proportional_scale = 1.0
+            ordinary_bias_update = self.bias_controllers[layer_index].update(
+                edge_correction,
+                proportional_scale=proportional_scale,
+            )
+            layer.bias.sub_(ordinary_bias_update)
+            layer.bias.clamp_(min=0.0)
 
         final_active = (layer.edge_contribution(source) > 0) & recorded_active
+        dendritic_weight_gain = self.neuron_dendritic_weight_gain[layer_index]
         requested_weight_update = (
-            self.weight_learning_rate
-            * neuron_plasticity_gain[layer.target_index]
+            dendritic_weight_gain[layer.target_index]
             * edge_sign
-            * target_correction[layer.target_index]
+            * drive_correction[layer.target_index]
             * source[layer.source_index]
             * final_active
         )
+        if not dendritic_plasticity:
+            return requested_weight_update
         maximum_weight = getattr(self, "maximum_weight", 1.0)
-        requested_weight_update = torch.where(
+        bounded_weight_update = torch.where(
             (layer.weight >= maximum_weight) & (requested_weight_update > 0),
             torch.zeros_like(requested_weight_update),
             requested_weight_update,
@@ -1164,11 +1536,15 @@ class DeepMovingDotPredictor:
         previous_weight = layer.weight.clone()
         apply_soft_weight_update_(
             layer.weight,
-            requested_weight_update,
+            bounded_weight_update,
             minimum_weight=self.minimum_weight,
             maximum_weight=maximum_weight,
         )
-        return layer.weight - previous_weight
+        applied_weight_update = layer.weight - previous_weight
+        replay_signal = getattr(self, "plasticity_replay_signal", "requested")
+        if replay_signal == "requested":
+            return requested_weight_update
+        return applied_weight_update
 
     def _ensure_integrals_advanced(self) -> None:
         if not getattr(self, "_integrals_advanced", False):
@@ -1186,7 +1562,6 @@ class DeepMovingDotPredictor:
         self._update_bcm_activity(record)
         flat_target = target_delta.flatten()
         error = flat_target - record.predicted_delta.flatten()
-
         output_correction = torch.stack([error, -error], dim=1).flatten()
         output_index = self.output_layer_index
         last_source = record.layer_source[output_index]
@@ -1198,8 +1573,12 @@ class DeepMovingDotPredictor:
         )
 
         output_layer = self.layers[output_index]
+        hidden_output_correction = torch.stack(
+            [error, -error],
+            dim=1,
+        ).flatten()
         output_edge_correction = (
-            output_correction[output_layer.target_index]
+            hidden_output_correction[output_layer.target_index]
             * self._edge_sign(output_index)
             * record.edge_active[output_index]
         )
@@ -1219,11 +1598,28 @@ class DeepMovingDotPredictor:
             1e-12
         )
         hidden_correction *= last_source > 0
-        desired_target = last_source + hidden_correction
+        if self.output_from_all_hidden:
+            output_direct_corrections: tuple[Tensor | None, ...] = tuple(
+                torch.split(hidden_correction, self.hidden_widths)
+            )
+        else:
+            output_direct_corrections = (
+                *(None for _ in range(self.hidden_layer_count - 1)),
+                hidden_correction,
+            )
 
+        propagated: Tensor | None = None
         for stage in reversed(range(self.hidden_layer_count)):
-            desired_hidden = desired_target
             layer_index = self.hidden_layer_indices[stage]
+            recorded_hidden = record.hidden[stage]
+            correction_requests = []
+            direct_correction = output_direct_corrections[stage]
+            if direct_correction is not None:
+                correction_requests.append(direct_correction)
+            if propagated is not None:
+                correction_requests.append(propagated - recorded_hidden)
+            combined_correction = torch.stack(correction_requests).mean(dim=0)
+            desired_hidden = recorded_hidden + combined_correction
             recorded_target = self._recorded_target(
                 record,
                 layer_index,
@@ -1249,16 +1645,21 @@ class DeepMovingDotPredictor:
             if stage > 0:
                 recorded_source = self._recorded_source(record, layer_index)
                 if requested_weight_update is not None:
-                    desired_target = self._source_request_from_plasticity(
+                    propagated = self._source_request_from_plasticity(
                         layer_index,
                         recorded_source,
                         requested_weight_update,
                     )
                 else:
-                    desired_target = recorded_source
+                    propagated = recorded_source
 
+        self._ensure_pruning_state()
         for index, active in enumerate(record.edge_active):
             self.activity_counts[index] += active.to(torch.int64)
+            layer = self.layers[index]
+            self.source_opportunity_counts[index] += (
+                record.layer_source[index][layer.source_index] > 0
+            ).to(torch.int64)
         self.activity_observations += 1
         return error.square().mean()
 
@@ -1324,18 +1725,30 @@ class DeepMovingDotPredictor:
         minimum_activity_rate: float = 0.001,
         minimum_weight: float | None = None,
         reset_activity: bool = True,
+        conditional_on_source: bool = False,
+        minimum_source_opportunities: int = 1,
     ) -> int:
         """Physically remove inactive edges and edges with negligible gain."""
+        self._ensure_pruning_state()
         if self.activity_observations == 0:
             return 0
+        if minimum_source_opportunities < 1:
+            raise ValueError("minimum_source_opportunities must be positive")
         if minimum_weight is None:
             minimum_weight = self.minimum_weight
         pruned = 0
         for index, layer in enumerate(self.layers):
-            activity_rate = self.activity_counts[index] / self.activity_observations
-            keep = (activity_rate >= minimum_activity_rate) & (
-                layer.weight > minimum_weight
-            )
+            if conditional_on_source:
+                opportunities = self.source_opportunity_counts[index]
+                activity_rate = self.activity_counts[index] / opportunities.clamp_min(1)
+                enough_evidence = opportunities >= minimum_source_opportunities
+                active_enough = (~enough_evidence) | (
+                    activity_rate >= minimum_activity_rate
+                )
+            else:
+                activity_rate = self.activity_counts[index] / self.activity_observations
+                active_enough = activity_rate >= minimum_activity_rate
+            keep = active_enough & (layer.weight > minimum_weight)
             pruned += int((~keep).sum().item())
             layer.filter_edges(keep)
             self.bias_controllers[index].filter_connections(keep)
@@ -1352,8 +1765,16 @@ class DeepMovingDotPredictor:
                     dtype=torch.int64,
                     device=self.device,
                 )
+                self.source_opportunity_counts[index] = torch.zeros(
+                    layer.edge_count,
+                    dtype=torch.int64,
+                    device=self.device,
+                )
             else:
                 self.activity_counts[index] = self.activity_counts[index][keep]
+                self.source_opportunity_counts[index] = self.source_opportunity_counts[
+                    index
+                ][keep]
         if reset_activity:
             self.activity_observations = 0
         self.total_pruned += pruned
@@ -1605,7 +2026,7 @@ def run_online_experiment(
         local_connectivity_scope=local_connectivity_scope,
         minimum_weight=minimum_weight,
         update_hidden=update_hidden,
-        adaptive_weight_homeostasis=True,
+        ais_activity_homeostasis=True,
     )
     generator = torch.Generator().manual_seed(seed + 1)
     if normalize_hidden_active_fan_in:

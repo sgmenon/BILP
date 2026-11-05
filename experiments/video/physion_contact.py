@@ -352,7 +352,7 @@ def main() -> None:
         minimum_weight=args.minimum_weight,
         pixel_residual_input=args.input_representation == "residual",
         current_frame_input=args.input_representation == "current",
-        adaptive_weight_homeostasis=True,
+        ais_activity_homeostasis=True,
     ).to(device)
     readout = LayerTapReadout(
         args.hidden_layers,

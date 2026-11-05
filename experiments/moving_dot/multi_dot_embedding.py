@@ -158,6 +158,10 @@ def train(
     progress_callback: Callable[[int], None] | None = None,
     pruning_ready: Callable[[], bool] | None = None,
     stop_ready: Callable[[], bool] | None = None,
+    pruning_interval: int = 0,
+    pruning_warmup: int = 0,
+    pruning_minimum_conditional_activity: float = 0.0,
+    pruning_minimum_source_opportunities: int = 1,
 ) -> int:
     if generator is None:
         generator = torch.Generator().manual_seed(seed)
@@ -204,6 +208,22 @@ def train(
                     model.correct_hidden_requests(record, desired_hidden)
             model.correct(record, following - current)
             observation += 1
+            if (
+                pruning_interval > 0
+                and observation >= pruning_warmup
+                and (observation - pruning_warmup) % pruning_interval == 0
+            ):
+                trunk_pruned = model.prune_inactive(
+                    minimum_activity_rate=pruning_minimum_conditional_activity,
+                    minimum_weight=0.0,
+                    conditional_on_source=True,
+                    minimum_source_opportunities=pruning_minimum_source_opportunities,
+                )
+                print(
+                    f"{observation:>8} observations | conditional pruning "
+                    f"trunk={trunk_pruned}",
+                    flush=True,
+                )
             if (
                 progress_interval is not None
                 and progress_callback is not None
@@ -585,10 +605,37 @@ def main() -> None:
     parser.add_argument("--frozen-task-boundary", action="store_true")
     parser.add_argument("--local-connectivity", type=float, default=0.02)
     parser.add_argument("--local-connectivity-sigma", type=float, default=0.1)
+    parser.add_argument("--input-connectivity", type=float)
+    parser.add_argument("--output-connectivity", type=float, default=0.16)
+    parser.add_argument(
+        "--output-from-all-hidden",
+        action="store_true",
+        help="connect every hidden granule map directly to the predictive output",
+    )
     parser.add_argument("--inhibitory-fraction", type=float, default=0.10)
     parser.add_argument("--weight-learning-rate", type=float, default=0.4)
     parser.add_argument("--bias-proportional-gain", type=float, default=1.875e-4)
     parser.add_argument("--bias-integral-gain", type=float, default=1.875e-5)
+    parser.add_argument("--disable-dendritic-plasticity", action="store_true")
+    parser.add_argument("--disable-ais-homeostasis", action="store_true")
+    parser.add_argument("--sliding-threshold-gain", type=float, default=2e-5)
+    parser.add_argument("--minimum-ais-gain-ratio", type=float, default=0.25)
+    parser.add_argument(
+        "--correction-gain-adaptation-rate",
+        type=float,
+        default=3e-4,
+        help=(
+            "additive dendritic Kp adaptation rate from correction-integral "
+            "persistence; zero keeps fixed gains"
+        ),
+    )
+    parser.add_argument("--minimum-dendritic-gain-ratio", type=float, default=0.25)
+    parser.add_argument("--maximum-dendritic-gain-ratio", type=float, default=4.0)
+    parser.add_argument(
+        "--plasticity-replay-signal",
+        choices=("requested", "applied"),
+        default="requested",
+    )
     parser.add_argument("--minimum-weight", type=float, default=1e-3)
     parser.add_argument("--evaluation-clips", type=int, default=64)
     parser.add_argument("--progress-interval", type=int, default=1000)
@@ -600,12 +647,52 @@ def main() -> None:
     parser.add_argument("--load-checkpoint")
     parser.add_argument("--checkpoint-interval", type=int, default=10_000)
     parser.add_argument("--evaluation-only", action="store_true")
+    parser.add_argument(
+        "--pruning-interval",
+        type=int,
+        default=0,
+        help="periodic source-conditional trunk pruning interval; zero disables it",
+    )
+    parser.add_argument("--pruning-warmup", type=int, default=10_000)
+    parser.add_argument(
+        "--pruning-minimum-conditional-activity",
+        type=float,
+        default=0.01,
+    )
+    parser.add_argument(
+        "--pruning-minimum-source-opportunities",
+        type=int,
+        default=100,
+    )
+    parser.add_argument("--disable-plateau-stop", action="store_true")
     args = parser.parse_args()
 
     torch.set_grad_enabled(False)
     torch.set_num_threads(args.threads)
     if args.checkpoint_interval < 0:
         parser.error("--checkpoint-interval must be nonnegative")
+    if args.pruning_interval < 0:
+        parser.error("--pruning-interval must be nonnegative")
+    if args.pruning_warmup < 0:
+        parser.error("--pruning-warmup must be nonnegative")
+    if not 0 <= args.pruning_minimum_conditional_activity <= 1:
+        parser.error("--pruning-minimum-conditional-activity must be in [0, 1]")
+    if args.pruning_minimum_source_opportunities < 1:
+        parser.error("--pruning-minimum-source-opportunities must be positive")
+    if not 0 < args.sliding_threshold_gain <= 1:
+        parser.error("--sliding-threshold-gain must be in (0, 1]")
+    if not 0 <= args.minimum_ais_gain_ratio <= 1:
+        parser.error("--minimum-ais-gain-ratio must be in [0, 1]")
+    if args.correction_gain_adaptation_rate < 0:
+        parser.error("--correction-gain-adaptation-rate must be nonnegative")
+    if not 0 <= args.minimum_dendritic_gain_ratio <= 1:
+        parser.error("--minimum-dendritic-gain-ratio must be in [0, 1]")
+    if args.maximum_dendritic_gain_ratio < 1:
+        parser.error("--maximum-dendritic-gain-ratio must be at least one")
+    if args.output_connectivity is not None and not (0 < args.output_connectivity <= 1):
+        parser.error("--output-connectivity must be in (0, 1]")
+    if args.input_connectivity is not None and not (0 < args.input_connectivity <= 1):
+        parser.error("--input-connectivity must be in (0, 1]")
     if args.load_checkpoint:
         checkpoint = load_experiment_checkpoint(args.load_checkpoint)
         if checkpoint.get("format_version") != 1:
@@ -626,9 +713,42 @@ def main() -> None:
             "task_samples",
             "task_correction_budget",
             "frozen_task_boundary",
+            "plasticity_replay_signal",
+            "disable_dendritic_plasticity",
+            "disable_ais_homeostasis",
+            "sliding_threshold_gain",
+            "minimum_ais_gain_ratio",
+            "correction_gain_adaptation_rate",
+            "minimum_dendritic_gain_ratio",
+            "maximum_dendritic_gain_ratio",
+            "output_from_all_hidden",
         ):
             if name in saved_arguments:
                 setattr(args, name, saved_arguments[name])
+        if (
+            "minimum_ais_gain_ratio" not in saved_arguments
+            and "minimum_homeostatic_gain_ratio" in saved_arguments
+        ):
+            args.minimum_ais_gain_ratio = saved_arguments[
+                "minimum_homeostatic_gain_ratio"
+            ]
+        if "ais_activity_homeostasis" in saved_arguments:
+            args.disable_ais_homeostasis = not saved_arguments[
+                "ais_activity_homeostasis"
+            ]
+        if args.plasticity_replay_signal == "bounded":
+            args.plasticity_replay_signal = "requested"
+        model.plasticity_replay_signal = args.plasticity_replay_signal
+        model.dendritic_plasticity = not args.disable_dendritic_plasticity
+        model.ais_activity_homeostasis = not args.disable_ais_homeostasis
+        model.sliding_threshold_gain = args.sliding_threshold_gain
+        model.minimum_ais_gain_ratio = args.minimum_ais_gain_ratio
+        model.correction_gain_adaptation_rate = args.correction_gain_adaptation_rate
+        model.minimum_dendritic_gain_ratio = args.minimum_dendritic_gain_ratio
+        model.maximum_dendritic_gain_ratio = args.maximum_dendritic_gain_ratio
+        model._ensure_bcm_state()
+        model._ensure_correction_gain_state()
+        model._ensure_ais_state()
         print(
             f"Loaded checkpoint:      {args.load_checkpoint} "
             f"({start_observation} observations)"
@@ -652,12 +772,22 @@ def main() -> None:
             weight_learning_rate=args.weight_learning_rate,
             bias_proportional_gain=args.bias_proportional_gain,
             bias_integral_gain=args.bias_integral_gain,
+            dendritic_plasticity=not args.disable_dendritic_plasticity,
+            ais_activity_homeostasis=not args.disable_ais_homeostasis,
+            minimum_ais_gain_ratio=args.minimum_ais_gain_ratio,
+            sliding_threshold_gain=args.sliding_threshold_gain,
+            correction_gain_adaptation_rate=(args.correction_gain_adaptation_rate),
+            minimum_dendritic_gain_ratio=args.minimum_dendritic_gain_ratio,
+            maximum_dendritic_gain_ratio=args.maximum_dendritic_gain_ratio,
             inhibitory_fraction=args.inhibitory_fraction,
             local_connectivity_fraction=args.local_connectivity,
             local_connectivity_sigma=args.local_connectivity_sigma,
             local_connectivity_scope="all",
+            input_connectivity_fraction=args.input_connectivity,
+            output_connectivity_fraction=args.output_connectivity,
+            output_from_all_hidden=args.output_from_all_hidden,
             minimum_weight=args.minimum_weight,
-            adaptive_weight_homeostasis=True,
+            plasticity_replay_signal=args.plasticity_replay_signal,
         )
         readout = LayerTapReadout(
             args.hidden_layers,
@@ -807,9 +937,23 @@ def main() -> None:
                 args.progress_interval if args.progress_interval > 0 else None
             ),
             progress_callback=report_progress,
-            pruning_ready=lambda: maturation.mature,
-            stop_ready=lambda: plateau.plateaued(
-                require_purkinje=args.task_correction_budget > 0
+            pruning_ready=(
+                None if args.pruning_interval else lambda: maturation.mature
+            ),
+            stop_ready=(
+                None
+                if args.disable_plateau_stop
+                else lambda: plateau.plateaued(
+                    require_purkinje=args.task_correction_budget > 0
+                )
+            ),
+            pruning_interval=args.pruning_interval,
+            pruning_warmup=args.pruning_warmup,
+            pruning_minimum_conditional_activity=(
+                args.pruning_minimum_conditional_activity
+            ),
+            pruning_minimum_source_opportunities=(
+                args.pruning_minimum_source_opportunities
             ),
         )
         save_checkpoint(trained_observations)
@@ -879,6 +1023,33 @@ def main() -> None:
             f"p10/50/90={weight.weight_p10:.4f}/"
             f"{weight.weight_median:.4f}/{weight.weight_p90:.4f}"
         )
+    if not args.disable_ais_homeostasis:
+        for index, threshold in enumerate(model.ais_threshold):
+            threshold_quantiles = torch.quantile(
+                threshold,
+                threshold.new_tensor([0.5, 0.9]),
+            )
+            print(
+                f"Layer {index} AIS:        "
+                f"threshold-p50/90={threshold_quantiles[0]:.4f}/"
+                f"{threshold_quantiles[1]:.4f}"
+            )
+    if args.correction_gain_adaptation_rate > 0:
+        for index, (bias_gain, weight_gain) in enumerate(
+            zip(
+                model.neuron_dendritic_bias_gain,
+                model.neuron_dendritic_weight_gain,
+            )
+        ):
+            bias_ratio = bias_gain / model.bias_proportional_gain
+            weight_ratio = weight_gain / model.weight_learning_rate
+            print(
+                f"Layer {index} dendritic Kp: "
+                f"bias-ratio-p50/90={torch.quantile(bias_ratio, 0.5):.2f}/"
+                f"{torch.quantile(bias_ratio, 0.9):.2f} "
+                f"weight-ratio-p50/90={torch.quantile(weight_ratio, 0.5):.2f}/"
+                f"{torch.quantile(weight_ratio, 0.9):.2f}"
+            )
     if args.visualization_path:
         path = save_task_focus_animation(
             model,

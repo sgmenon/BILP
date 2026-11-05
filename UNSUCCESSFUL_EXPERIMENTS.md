@@ -402,6 +402,68 @@ Connection-specific weights, biases, PI traces, corrections, and eligibility
 remain in the active model; only the BCM activity windows returned to the
 target neuron.
 
+## Ground-truth motion-salient correction
+
+This experiment multiplied correction at pixels whose true residual was
+nonzero:
+
+$$
+e'_p =
+\begin{cases}
+\gamma e_p, & \Delta x_p \ne 0,\\
+e_p, & \Delta x_p = 0,
+\end{cases}
+$$
+
+where $e_p$ was pixel $p$'s ordinary residual error, $\Delta x_p$ was its
+ground-truth change, and $\gamma$ was the salience multiplier. Separate modes
+applied the amplified signal to the output correction, hidden credit, or both.
+It affected training only and added no inference input.
+
+Amplifying both output and hidden paths increased quiet-region noise and made
+autoregressive rollout unstable. In representative 50,000-observation runs,
+`2×` salience reached `38.0%` granule gain and `15.7%` rollout gain, while
+`4×` deteriorated to `15.3%` granule gain and `-250.1%` rollout gain.
+Output-only amplification was less damaging and sometimes slightly improved
+one-step prediction, but it did not produce a reliable overall gain; hidden-only
+amplification was worse.
+
+The mechanism was removed rather than retained as configuration. It used
+ground-truth changed pixels as an externally supplied region of interest and
+globally altered correction magnitude without learning an object-centered
+representation. A future ROI or attention experiment should create its own
+region from model activity and expose that representation through the graph,
+not reintroduce this target-derived multiplier.
+
+## Separate AIS PID and learned neuron gain
+
+An AIS experiment gave every neuron a separate proportional-integral-
+derivative threshold controller and a learned output gain. For neuron $j$,
+the threshold used its task correction and the output gain used the product of
+correction and recorded activation. Here $j$ identifies the neuron, the
+threshold determines whole-neuron firing eligibility, and the gain scales its
+nonnegative firing-rate output.
+
+In the matched depth-three two-dot run, the mechanism reached `43.8%` at
+100,000 observations versus `44.0%` for dendritic control. Rollout improved
+from `23.8%` to `33.2%`, but the extra controller gains, integral and
+derivative state, learned output gain, and saturation limits were not justified
+by the one-step result. The active design retains a fixed neuron gain and
+reuses the existing proportional bias gain for the AIS threshold.
+
+## Continuous activity-error AIS control
+
+A second interpretation treated the difference between fast and slow
+postsynaptic activity windows as an independent AIS error every cycle. This
+made threshold state accumulate persistent activity mismatch even when no
+eligible task correction traversed the neuron. At 100,000 observations,
+depth-three prediction fell to `28.9%` and depth four to `4.7%`.
+
+The result does not reject neuron-owned activity history. The active mechanism
+uses the fast/slow ratio as a bounded multiplier on correction-gated threshold
+plasticity. It rejects only using activity mismatch itself as a continuously
+integrated task-independent actuator.
+
 ## Related references
 
 - Evci, U. et al. (2020). [Rigging the Lottery: Making All Tickets

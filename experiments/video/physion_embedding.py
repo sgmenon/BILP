@@ -381,7 +381,7 @@ def main() -> None:
         local_connectivity_scope="all",
         minimum_weight=args.minimum_weight,
         pixel_residual_input=True,
-        adaptive_weight_homeostasis=True,
+        ais_activity_homeostasis=True,
     ).to(device)
     readout = LayerTapReadout(
         args.hidden_layers,

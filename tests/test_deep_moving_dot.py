@@ -1,3 +1,5 @@
+from dataclasses import replace
+
 import pytest
 import torch
 
@@ -37,6 +39,66 @@ def test_soft_weight_potentiation_saturates_at_maximum() -> None:
     )
 
     assert torch.equal(weight, torch.ones(2))
+
+
+def test_requested_replay_survives_applied_weight_saturation() -> None:
+    requested_model = DeepMovingDotPredictor(
+        grid_size=1,
+        hidden_size=2,
+        hidden_layer_count=1,
+        inhibitory_fraction=0.0,
+        plasticity_replay_signal="requested",
+    )
+    applied_model = DeepMovingDotPredictor(
+        grid_size=1,
+        hidden_size=2,
+        hidden_layer_count=1,
+        inhibitory_fraction=0.0,
+        plasticity_replay_signal="applied",
+    )
+    updates = []
+    for model in (requested_model, applied_model):
+        layer = model.layers[0]
+        layer.weight.fill_(model.maximum_weight)
+        layer.bias.zero_()
+        updates.append(
+            model._update_layer(
+                0,
+                torch.ones(layer.source_count),
+                torch.ones(layer.target_count),
+                torch.ones(layer.edge_count, dtype=torch.bool),
+            )
+        )
+
+    assert torch.all(updates[0] > 0)
+    assert torch.count_nonzero(updates[1]) == 0
+
+
+def test_requested_replay_is_default_and_bounded_mode_is_removed() -> None:
+    model = DeepMovingDotPredictor()
+
+    assert model.plasticity_replay_signal == "requested"
+    with pytest.raises(ValueError, match="requested or applied"):
+        DeepMovingDotPredictor(plasticity_replay_signal="bounded")
+
+
+def test_ais_threshold_and_neuron_weight_control_whole_neuron_output() -> None:
+    model = DeepMovingDotPredictor(
+        grid_size=1,
+        hidden_size=2,
+        hidden_layer_count=1,
+        current_frame_input=True,
+        inhibitory_fraction=0.0,
+    )
+    layer = model.layers[0]
+    layer.weight.fill_(1.0)
+    layer.bias.zero_()
+    model.ais_threshold[0].fill_(0.5)
+    model.neuron_weight[0].copy_(torch.tensor([2.0, 0.5]))
+
+    output, _, _ = model._forward_layer(0, torch.ones(1))
+
+    assert torch.equal(output, torch.tensor([1.0, 0.25]))
 
 
 def test_integrals_decay_once_when_two_corrections_share_a_cycle() -> None:
@@ -108,6 +170,56 @@ def test_spatial_hidden_sides_derive_temporal_widths() -> None:
     assert [layer.target_count for layer in model.layers] == [16, 25, 16, 32]
 
 
+def test_output_can_receive_every_hidden_granule_map() -> None:
+    model = DeepMovingDotPredictor(
+        grid_size=4,
+        hidden_layer_count=2,
+        hidden_spatial_sides=(4, 3),
+        output_from_all_hidden=True,
+        local_connectivity_fraction=0.1,
+        local_connectivity_scope="all",
+    )
+    record = model.record_from_pair(torch.zeros(4, 4), torch.ones(4, 4))
+
+    assert model.layers[-1].source_count == 32 + 9
+    assert torch.equal(record.layer_source[-1], torch.cat(record.hidden))
+    assert torch.equal(
+        model.output_source_sign,
+        torch.cat(model.hidden_output_sign),
+    )
+
+
+def test_output_skip_corrects_first_hidden_without_second_hidden_path() -> None:
+    model = DeepMovingDotPredictor(
+        grid_size=1,
+        hidden_layer_count=2,
+        hidden_widths=(2, 2),
+        current_frame_input=True,
+        output_from_all_hidden=True,
+        inhibitory_fraction=0.0,
+    )
+    for layer in model.layers:
+        layer.weight.fill_(0.5)
+        layer.bias.zero_()
+    output = model.layers[-1]
+    output.weight.copy_(
+        torch.where(
+            output.target_index == 0,
+            torch.full_like(output.weight, 0.8),
+            torch.full_like(output.weight, 0.2),
+        )
+    )
+    second_hidden_source = output.source_index >= model.hidden_widths[0]
+    output.bias[second_hidden_source] = 100.0
+    record = model.record_from_pair(torch.zeros(1, 1), torch.ones(1, 1))
+    before = [layer.weight.clone() for layer in model.layers[:2]]
+
+    model.correct(record, torch.ones(1, 1))
+
+    assert torch.any(model.layers[0].weight != before[0])
+    assert torch.equal(model.layers[1].weight, before[1])
+
+
 def test_cartesian_layers_reject_hidden_only_locality() -> None:
     with pytest.raises(
         ValueError,
@@ -122,26 +234,119 @@ def test_cartesian_layers_reject_hidden_only_locality() -> None:
         )
 
 
-def test_adaptive_weight_gain_opposes_recent_activity() -> None:
+def test_neuron_ais_gain_changes_additively_with_activity() -> None:
     model = DeepMovingDotPredictor(
         grid_size=1,
         hidden_size=4,
         hidden_layer_count=1,
         current_frame_input=True,
-        adaptive_weight_homeostasis=True,
+        ais_activity_homeostasis=True,
+        sliding_threshold_gain=0.1,
     )
     model.sliding_activity_threshold[0].fill_(1.0)
     model.recent_squared_activity[0].copy_(torch.tensor([4.0, 4.0, 0.25, 0.25]))
-
-    gain = model._adaptive_weight_gain(
-        0,
-        torch.tensor([1.0, -1.0, 1.0, -1.0]),
+    model.recent_activity_gain = 0.0
+    record = model.record_from_pair(torch.ones(1, 1), torch.ones(1, 1))
+    record = replace(
+        record,
+        layer_target=tuple(torch.ones_like(target) for target in record.layer_target),
     )
 
-    assert gain[0] < 1
-    assert gain[1] > 1
-    assert gain[2] == 1
-    assert gain[3] < 1
+    model._update_bcm_activity(record)
+
+    bias_gain = model.neuron_bias_proportional_gain[0]
+    assert torch.all(bias_gain[:2] < model.bias_proportional_gain)
+    assert torch.all(bias_gain[2:] > model.bias_proportional_gain)
+
+
+def test_fast_and_slow_activity_emas_observe_same_output() -> None:
+    model = DeepMovingDotPredictor(
+        grid_size=1,
+        hidden_size=2,
+        hidden_layer_count=1,
+        current_frame_input=True,
+        ais_activity_homeostasis=True,
+        inhibitory_fraction=0.0,
+    )
+    for layer in model.layers:
+        layer.weight.fill_(1.0)
+        layer.bias.zero_()
+    model.recent_activity_gain = 0.2
+    model.sliding_threshold_gain = 0.1
+    for recent, slow in zip(
+        model.recent_squared_activity,
+        model.sliding_activity_threshold,
+    ):
+        recent.zero_()
+        slow.zero_()
+
+    record = model.record_from_pair(torch.ones(1, 1), torch.ones(1, 1))
+    squared_outputs = [target.square() for target in record.layer_target]
+    model._update_bcm_activity(record)
+
+    for recent, slow, squared_output in zip(
+        model.recent_squared_activity,
+        model.sliding_activity_threshold,
+        squared_outputs,
+    ):
+        assert torch.allclose(recent, 0.2 * squared_output)
+        assert torch.allclose(slow, 0.1 * squared_output)
+
+
+def test_ais_gain_moves_threshold_without_changing_dendritic_gains() -> None:
+    model = DeepMovingDotPredictor(
+        grid_size=1,
+        hidden_size=2,
+        hidden_layer_count=1,
+        current_frame_input=True,
+        ais_activity_homeostasis=True,
+        bias_proportional_gain=0.1,
+        bias_integral_gain=0.0,
+        weight_learning_rate=0.2,
+        inhibitory_fraction=0.0,
+    )
+    model.recent_squared_activity[0].fill_(4.0)
+    model.sliding_activity_threshold[0].fill_(1.0)
+    layer = model.layers[0]
+    layer.weight.fill_(1.0)
+    layer.bias.zero_()
+    model.neuron_bias_proportional_gain[0].fill_(0.05)
+
+    requested = model._update_layer(
+        0,
+        torch.ones(layer.source_count),
+        -torch.ones(layer.target_count),
+        torch.ones(layer.edge_count, dtype=torch.bool),
+    )
+
+    assert torch.allclose(model.ais_threshold[0], torch.full((2,), 0.05))
+    assert torch.allclose(layer.bias, torch.full((2,), 0.1))
+    assert torch.allclose(requested, torch.full((2,), -0.2))
+
+
+def test_correction_persistence_adjusts_dendritic_gains_additively() -> None:
+    model = DeepMovingDotPredictor(
+        grid_size=1,
+        hidden_size=2,
+        hidden_layer_count=1,
+        current_frame_input=True,
+        bias_proportional_gain=0.1,
+        weight_learning_rate=0.2,
+        correction_gain_adaptation_rate=0.1,
+        inhibitory_fraction=0.0,
+    )
+    model.bias_controllers[0].integral.copy_(torch.tensor([1.0, 1.0]))
+
+    model._update_correction_gains(0, torch.tensor([1.0, -1.0]))
+
+    assert torch.allclose(
+        model.neuron_dendritic_bias_gain[0],
+        torch.tensor([0.11, 0.09]),
+    )
+    assert torch.allclose(
+        model.neuron_dendritic_weight_gain[0],
+        torch.tensor([0.22, 0.18]),
+    )
 
 
 def test_old_bcm_checkpoint_state_names_are_migrated() -> None:
@@ -156,11 +361,20 @@ def test_old_bcm_checkpoint_state_names_are_migrated() -> None:
     model.weight_activity_target = old_threshold
     del model.recent_squared_activity
     del model.sliding_activity_threshold
+    del model.neuron_bias_proportional_gain
+    model.neuron_weight_proportional_gain = [
+        torch.ones(layer.target_count) for layer in model.layers
+    ]
 
     model._ensure_bcm_state()
 
     assert all(torch.all(state == 2.0) for state in model.recent_squared_activity)
     assert all(torch.all(state == 3.0) for state in model.sliding_activity_threshold)
+    assert all(
+        torch.all(gain == model.bias_proportional_gain)
+        for gain in model.neuron_bias_proportional_gain
+    )
+    assert not hasattr(model, "neuron_weight_proportional_gain")
     assert not hasattr(model, "weight_activity_ema")
     assert not hasattr(model, "weight_activity_target")
 
@@ -235,6 +449,13 @@ def test_sampled_inhibitory_balance_reduces_deep_layer_activity() -> None:
     assert len(scales) == model.hidden_layer_count
     assert scales[1] > 1.0
     assert activity_after < activity_before
+    assert all(
+        torch.equal(recent, historical)
+        for recent, historical in zip(
+            model.recent_squared_activity,
+            model.sliding_activity_threshold,
+        )
+    )
 
 
 def test_optional_fan_in_scaling_preserves_gates_and_scales_deep_contributions() -> (
@@ -554,6 +775,48 @@ def test_cumulative_activity_pruning_keeps_survivor_history() -> None:
     assert all(torch.all(counts >= 2) for counts in model.activity_counts)
 
 
+def test_conditional_pruning_waits_for_source_opportunities() -> None:
+    model = DeepMovingDotPredictor(
+        grid_size=1,
+        hidden_size=2,
+        hidden_layer_count=1,
+    )
+    model.activity_observations = 10
+    for activity, opportunities in zip(
+        model.activity_counts,
+        model.source_opportunity_counts,
+    ):
+        activity.zero_()
+        opportunities.fill_(1)
+        opportunities[0] = 10
+
+    pruned = model.prune_inactive(
+        minimum_activity_rate=0.2,
+        minimum_weight=0.0,
+        conditional_on_source=True,
+        minimum_source_opportunities=5,
+    )
+
+    assert pruned == 2
+    assert [layer.edge_count for layer in model.layers] == [0, 3]
+
+
+def test_old_checkpoint_adds_source_opportunity_counters() -> None:
+    model = DeepMovingDotPredictor(
+        grid_size=1,
+        hidden_size=2,
+        hidden_layer_count=1,
+    )
+    del model.source_opportunity_counts
+
+    model._ensure_pruning_state()
+
+    assert [counts.numel() for counts in model.source_opportunity_counts] == [1, 4]
+    assert all(
+        torch.count_nonzero(counts) == 0 for counts in model.source_opportunity_counts
+    )
+
+
 def test_weight_diagnostics_compare_survivors_with_initial_values() -> None:
     model = DeepMovingDotPredictor(
         grid_size=1,
@@ -682,6 +945,20 @@ def test_cartesian_local_topology_has_fixed_sparse_edge_budget() -> None:
             minlength=layer.source_count,
         )
         assert torch.all(fan_out == expected_fan_out)
+
+
+def test_output_connectivity_can_grow_without_densifying_hidden_layers() -> None:
+    model = DeepMovingDotPredictor(
+        grid_size=4,
+        hidden_layer_count=2,
+        hidden_spatial_sides=(4, 5),
+        local_connectivity_fraction=0.2,
+        local_connectivity_sigma=0.1,
+        local_connectivity_scope="all",
+        output_connectivity_fraction=0.5,
+    )
+
+    assert [layer.edge_count for layer in model.layers] == [64, 160, 400]
 
 
 def test_cartesian_coordinates_keep_channels_at_same_location() -> None:

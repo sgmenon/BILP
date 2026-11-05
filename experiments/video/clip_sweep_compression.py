@@ -57,7 +57,7 @@ def build_model(
         local_connectivity_scope="all",
         minimum_weight=1e-3,
         pixel_residual_input=True,
-        adaptive_weight_homeostasis=True,
+        ais_activity_homeostasis=True,
     )
 
 
@@ -248,6 +248,17 @@ def compress_last_sweep(
         dtype=torch.long,
         device=model.device,
     )
+    model.ais_threshold[0] = model.ais_threshold[0][representative_index]
+    model.neuron_weight[0] = model.neuron_weight[0][representative_index]
+    model.neuron_bias_proportional_gain[0] = model.neuron_bias_proportional_gain[0][
+        representative_index
+    ]
+    model.neuron_dendritic_bias_gain[0] = model.neuron_dendritic_bias_gain[0][
+        representative_index
+    ]
+    model.neuron_dendritic_weight_gain[0] = model.neuron_dendritic_weight_gain[0][
+        representative_index
+    ]
     new_inhibitory = model.hidden_inhibitory[0][representative_index]
     model.hidden_inhibitory = (new_inhibitory,)
     model.hidden_output_sign = (

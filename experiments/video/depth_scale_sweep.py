@@ -216,7 +216,7 @@ def main() -> None:
                             local_connectivity_scope="all",
                             minimum_weight=1e-3,
                             pixel_residual_input=True,
-                            adaptive_weight_homeostasis=True,
+                            ais_activity_homeostasis=True,
                         )
                         pairs = calibration_frame_pairs(
                             training,
