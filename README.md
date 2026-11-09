@@ -253,10 +253,75 @@ Connections are sampled with two-dimensional Gaussian locality. Cartesian
 models apply locality to input, hidden, and output projections; a
 hidden-only locality scope would break the spatial interpretation.
 
-The first hidden stage stores its previous raw output and emits interleaved
-positive and negative one-cycle differences. Ordinary later hidden layers are
-stateless between frames. This explicit delay is a model component, not a
-claim that an ordinary biological neuron is an LSTM.
+The first hidden layer (Layer 0) replaces an explicit temporal-difference
+operator with a discrete-time opponent inhibitory feedback loop. Each spatial
+column \(k \in \{0, \dots, N_0 - 1\}\) contains an interleaved neuron pair: an
+ON-transient neuron at even index \(j = 2k\) and an OFF-transient neuron at odd
+index \(j = 2k + 1\). Layer 0 receives the current sensory frame
+\(x[t] \in \mathbb{R}_{\ge 0}^{N_{\mathrm{in}}}\) concatenated with a one-step
+delayed column feedback state \(f[t-1] \in \mathbb{R}_{\ge 0}^{N_0}\):
+
+\[
+\tilde{x}[t] = \begin{bmatrix} x[t] \\ f[t-1] \end{bmatrix},
+\qquad
+q_{ij}[t] = \operatorname{ReLU}\!\left(w_{ij}\tilde{x}_i[t] - b_{ij}\right).
+\]
+
+Sensory and delayed feedback connections enter the paired column neurons with
+opponent signs:
+
+- **Sensory inputs** (\(i < N_{\mathrm{in}}\)) excite the ON neuron
+  (\(s_{i,2k} = +1\)) and inhibit the OFF neuron (\(s_{i,2k+1} = -1\)) across a
+  shared local Gaussian receptive field \(\mathcal{E}_{\mathrm{sens}}(k)\).
+- **Column-local delayed feedback** (\(i = N_{\mathrm{in}} + k\)) inhibits the
+  ON neuron (\(s_{N_{\mathrm{in}}+k,\,2k} = -1\)) and excites the OFF neuron
+  (\(s_{N_{\mathrm{in}}+k,\,2k+1} = +1\)).
+
+The integrated drives and post-AIS outputs for column \(k\) are therefore
+
+\[
+u_{2k}[t]
+= \sum_{i \in \mathcal{E}_{\mathrm{sens}}(2k)} q_{i,2k}[t]
+
+- q_{N_{\mathrm{in}}+k,\,2k}[t],
+  \qquad
+  y_{2k}[t]
+  = a_{2k}\operatorname{ReLU}\!\left(u_{2k}[t] - \theta_{2k}\right),
+  \]
+
+\[
+u_{2k+1}[t]
+= q_{N_{\mathrm{in}}+k,\,2k+1}[t]
+
+- \sum_{i \in \mathcal{E}_{\mathrm{sens}}(2k+1)} q_{i,2k+1}[t],
+  \qquad
+  y_{2k+1}[t]
+  = a_{2k+1}\operatorname{ReLU}\!\left(u_{2k+1}[t] - \theta_{2k+1}\right).
+  \]
+
+To prevent period-2 oscillation across multi-frame trajectories when a stimulus
+remains within a column's receptive field, the delayed feedback state \(f_k[t]\)
+is driven by the column's uninhibited sensory activation normalized by its
+initial calibrated feedback weight \(\bar{w}_{\mathrm{fb},k}\):
+
+\[
+g_k[t]
+= a_{2k}\operatorname{ReLU}\!\left(
+\sum_{i \in \mathcal{E}_{\mathrm{sens}}(2k)} q_{i,2k}[t] - \theta_{2k}
+\right),
+\qquad
+f_k[t] = \frac{g_k[t]}{\bar{w}_{\mathrm{fb},k}},
+\qquad
+\bar{w}_{\mathrm{fb},k}
+= \frac{1}{2}\left(
+w_{N_{\mathrm{in}}+k,\,2k}[0] + w_{N_{\mathrm{in}}+k,\,2k+1}[0]
+\right).
+\]
+
+Every sensory and feedback synapse on Layer 0 learns through the exact same
+local plasticity rule as all other layers, without an inverse
+temporal-difference target rule. Ordinary later hidden layers remain stateless
+between frames.
 
 ### Purkinje-like side readout
 
@@ -569,8 +634,9 @@ the mathematical correspondences below.
   cells.
 - Fixed inhibitory signs are a modeling abstraction, not a complete account
   of Golgi, basket, stellate, or deep cerebellar circuitry.
-- The explicit temporal-difference layer is engineered state. Its biological
-  substrate remains unresolved.
+- The discrete-time delayed feedback state on Layer 0 is a synchronous
+  modeling abstraction for local inhibitory/excitatory temporal opponency, not
+  a continuous-time biophysical membrane model.
 - Pixel prediction is used to train a predictive basis; it is not asserted to
   be the biological objective of the cerebellum.
 
@@ -1039,6 +1105,19 @@ Initialization balances sampled excitatory and inhibitory contribution. This
 does not establish the correct cerebellar inhibitory ratio or fan-out; it only
 rules out the tested forms of indiscriminate extra inhibition.
 
+Replacing the earlier explicit `TemporalDifferenceLayer` with the Layer 0
+opponent inhibitory feedback loop and multi-frame scene calibration confirmed
+that the first hidden layer learns to be functionally equivalent through
+ordinary local plasticity. On the 40,000-observation two-dot benchmark
+(`--minimum-dots 2 --maximum-dots 2 --maximum-speed 1 --fixed-intensity
+--boundary-mode reflect --fixed-velocities --disallow-overlaps`), the learned
+inhibitory feedback loop matched the removed temporal-difference operator
+within sampling noise (`74.2%` versus `74.5%` peak progress-probe granule
+score, `68.1%` versus `68.8%` 32-clip held-out granule score, `86.5%` versus
+`87.1%` Purkinje accuracy, `91.6%` versus `92.2%` count accuracy, `0.718`
+versus `0.768` bounce target MAE, and `3.6% / 30.6%` versus `3.6% / 30.8%`
+hidden activity).
+
 ### Pruning is useful after specialization, destructive before it
 
 Early inactive-edge pruning caused downstream activity to collapse before
@@ -1148,9 +1227,10 @@ prediction.
 
 ## Pruning and initialization
 
-Initialization uses unlabeled frame pairs to calibrate connection biases and
-active fan-in. Signed hidden transitions additionally normalize expected
-excitatory and inhibitory contribution.
+Initialization uses unlabeled multi-frame calibration scenes to calibrate
+connection biases, Layer 0 feedback balance, and active fan-in. Signed hidden
+transitions additionally normalize expected excitatory and inhibitory
+contribution.
 
 Pruning is delayed until both frame prediction and feature extraction mature.
 One maturity pass removes connections never observed active during the full
@@ -1188,7 +1268,7 @@ aggregate neuron activity and improving velocity readout.
 
 ## Repository guide
 
-- `experiments/common/`: sparse connections, PI correction, temporal operators.
+- `experiments/common/`: sparse connections and PI correction.
 - `experiments/moving_dot/`: shallow, deep, multi-dot, and ConvLSTM benchmarks.
 - `experiments/video/`: Physion and generic video experiments.
 - `tests/`: deterministic unit and integration tests.

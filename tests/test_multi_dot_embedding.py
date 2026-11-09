@@ -18,6 +18,8 @@ from experiments.moving_dot.multi_dot_data import (
 from experiments.moving_dot.multi_dot_embedding import (
     MaturationGate,
     PlateauDetector,
+    calibration_scenes,
+    hidden_samples,
     never_active_threshold,
 )
 from experiments.video.task_readout import LayerTapReadout
@@ -258,3 +260,61 @@ def test_checkpoint_preserves_model_readout_and_temporal_state(
         loaded_readout.forward(loaded_record.hidden).output,
         expected_readout,
     )
+
+
+def test_calibration_scenes_and_inhibitory_feedback_first_hidden_initialize_cleanly() -> (
+    None
+):
+    spec = MultiDotEmbeddingSpec(max_dots=3, maximum_speed=2, grid_size=8)
+    model = DeepMovingDotPredictor(
+        grid_size=8,
+        hidden_size=8,
+        hidden_layer_count=2,
+        hidden_spatial_sides=(8, 8),
+        local_connectivity_fraction=0.1,
+        local_connectivity_sigma=0.2,
+        local_connectivity_scope="all",
+        seed=5,
+    )
+    readout = LayerTapReadout(
+        2,
+        model.hidden_widths,
+        hidden_spatial_shapes=model.hidden_spatial_shapes,
+        tap_size=4,
+        output_size=spec.output_size,
+        temporal_output_indices=spec.velocity_indices,
+        seed=15,
+    )
+    generator = torch.Generator().manual_seed(12)
+    clips = [
+        sample_multi_dot_clip(
+            generator,
+            frame_count=6,
+            grid_size=8,
+            minimum_dots=1,
+            maximum_dots=3,
+            maximum_speed=2,
+        )
+        for _ in range(6)
+    ]
+    scenes = calibration_scenes(clips, maximum_transitions=24)
+
+    assert sum(scene.shape[0] - 1 for scene in scenes) == 24
+    trunk_fan_in = model.normalize_initial_active_fan_in(
+        scenes,
+        target_activity=0.10,
+    )
+    inhibitory_scales = model.normalize_initial_inhibitory_balance(scenes)
+    samples = hidden_samples(model, scenes, maximum_samples=16)
+    task_fan_in = readout.normalize_initial_active_fan_in(
+        samples,
+        target_activity=0.10,
+    )
+
+    assert len(trunk_fan_in) == 3
+    assert inhibitory_scales[0] > 1.0
+    assert len(samples) == 16
+    assert len(task_fan_in) == 3
+    first_hidden = torch.stack([sample[0] for sample in samples])
+    assert torch.count_nonzero(first_hidden[:, 0::2]) > 0
+    assert torch.count_nonzero(first_hidden[:, 1::2]) > 0

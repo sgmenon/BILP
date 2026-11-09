@@ -13,6 +13,7 @@ from experiments.moving_dot.deep import (
 from experiments.moving_dot.shallow import (
     DotState,
     frame_from_state,
+    sample_trajectory,
     sample_transition,
 )
 
@@ -46,6 +47,7 @@ def test_requested_replay_survives_applied_weight_saturation() -> None:
         grid_size=1,
         hidden_size=2,
         hidden_layer_count=1,
+        current_frame_input=True,
         inhibitory_fraction=0.0,
         plasticity_replay_signal="requested",
     )
@@ -53,6 +55,7 @@ def test_requested_replay_survives_applied_weight_saturation() -> None:
         grid_size=1,
         hidden_size=2,
         hidden_layer_count=1,
+        current_frame_input=True,
         inhibitory_fraction=0.0,
         plasticity_replay_signal="applied",
     )
@@ -167,7 +170,7 @@ def test_spatial_hidden_sides_derive_temporal_widths() -> None:
         (5, 5, 1),
         (4, 4, 1),
     )
-    assert [layer.target_count for layer in model.layers] == [16, 25, 16, 32]
+    assert [layer.target_count for layer in model.layers] == [32, 25, 16, 32]
 
 
 def test_output_can_receive_every_hidden_granule_map() -> None:
@@ -389,8 +392,8 @@ def test_hidden_layers_accept_variable_widths() -> None:
     )
 
     assert model.hidden_widths == widths
-    assert [layer.source_count for layer in model.layers] == [4, 16, 24, 32, 20]
-    assert [layer.target_count for layer in model.layers] == [8, 24, 32, 20, 8]
+    assert [layer.source_count for layer in model.layers] == [12, 16, 24, 32, 20]
+    assert [layer.target_count for layer in model.layers] == [16, 24, 32, 20, 8]
 
 
 def test_hidden_depth_is_configurable_and_layers_share_initial_ranges() -> None:
@@ -403,7 +406,8 @@ def test_hidden_depth_is_configurable_and_layers_share_initial_ranges() -> None:
     assert len(model.layers) == 4
     assert model.input_size == model.pixel_count
     assert model.first_raw_size == 48
-    assert model.layers[0].target_count == 48
+    assert model.layers[0].source_count == 84
+    assert model.layers[0].target_count == 96
     assert model.layers[1].source_count == 96
     for layer in model.layers[:-1]:
         assert torch.all((layer.weight >= 0.08) & (layer.weight <= 0.20))
@@ -581,17 +585,14 @@ def test_only_first_hidden_layer_has_temporal_residual_state() -> None:
     model.prime_state(previous)
     previous_raw = model.previous_first_raw.clone()
     record = model.forward(current)
-    current_raw, _ = model.layers[0].forward(current.flatten())
-    change = current_raw - previous_raw
-    expected_first = torch.stack(
-        [torch.relu(change), torch.relu(-change)],
-        dim=1,
-    ).flatten()
+    first_source = torch.cat([current.flatten(), previous_raw])
+    expected_first, _, first_contribution = model._forward_layer(0, first_source)
+    expected_raw = model._sensory_first_raw(first_source, first_contribution)
     expected_second, _ = model.layers[1].forward(expected_first)
 
     assert torch.allclose(record.hidden[0], expected_first)
     assert torch.allclose(record.hidden[1], expected_second)
-    assert torch.allclose(model.previous_first_raw, current_raw)
+    assert torch.allclose(model.previous_first_raw, expected_raw)
 
 
 def test_pixel_residual_input_interleaves_positive_and_negative_changes() -> None:
@@ -728,11 +729,11 @@ def test_inactivity_pruning_physically_filters_edges_and_state() -> None:
 
     pruned = model.prune_inactive(minimum_activity_rate=0.1)
 
-    assert pruned == 3
+    assert pruned == 6
     assert [layer.edge_count for layer in model.layers] == [1, 1]
     assert [state.integral.numel() for state in model.bias_controllers] == [1, 1]
-    assert [state.numel() for state in model.recent_squared_activity] == [1, 2]
-    assert [state.numel() for state in model.sliding_activity_threshold] == [1, 2]
+    assert [state.numel() for state in model.recent_squared_activity] == [2, 2]
+    assert [state.numel() for state in model.sliding_activity_threshold] == [2, 2]
 
 
 def test_pruning_removes_active_edges_with_negligible_weight() -> None:
@@ -752,7 +753,7 @@ def test_pruning_removes_active_edges_with_negligible_weight() -> None:
     )
 
     assert pruned == 2
-    assert [layer.edge_count for layer in model.layers] == [0, 3]
+    assert [layer.edge_count for layer in model.layers] == [3, 3]
 
 
 def test_cumulative_activity_pruning_keeps_survivor_history() -> None:
@@ -798,7 +799,7 @@ def test_conditional_pruning_waits_for_source_opportunities() -> None:
     )
 
     assert pruned == 2
-    assert [layer.edge_count for layer in model.layers] == [0, 3]
+    assert [layer.edge_count for layer in model.layers] == [3, 3]
 
 
 def test_old_checkpoint_adds_source_opportunity_counters() -> None:
@@ -811,7 +812,7 @@ def test_old_checkpoint_adds_source_opportunity_counters() -> None:
 
     model._ensure_pruning_state()
 
-    assert [counts.numel() for counts in model.source_opportunity_counts] == [1, 4]
+    assert [counts.numel() for counts in model.source_opportunity_counts] == [4, 4]
     assert all(
         torch.count_nonzero(counts) == 0 for counts in model.source_opportunity_counts
     )
@@ -899,7 +900,7 @@ def test_connectivity_summary_tracks_inhibitory_layers() -> None:
     assert len(summaries) == 2
     assert summaries[0].inhibitory_neurons == 5
     assert summaries[1].inhibitory_neurons == 10
-    assert summaries[0].inhibitory_mean_fan_in == 36
+    assert summaries[0].inhibitory_mean_fan_in == 74
     assert summaries[0].inhibitory_mean_fan_out == 192
     assert summaries[1].inhibitory_mean_fan_in == 96
     assert summaries[1].inhibitory_mean_fan_out == 72
@@ -913,8 +914,14 @@ def test_gaussian_local_topology_has_fixed_sparse_edge_budget() -> None:
         local_connectivity_scope="all",
     )
 
-    assert [layer.edge_count for layer in model.layers] == [180, 960, 768]
-    for layer, expected_fan_out in zip(model.layers, [5, 10, 8]):
+    assert [layer.edge_count for layer in model.layers] == [456, 960, 768]
+    first_fan_out = torch.bincount(
+        model.layers[0].source_index,
+        minlength=model.layers[0].source_count,
+    )
+    assert torch.all(first_fan_out[: model.input_size] == 10)
+    assert torch.all(first_fan_out[model.input_size :] == 2)
+    for layer, expected_fan_out in zip(model.layers[1:], [10, 8]):
         fan_out = torch.bincount(
             layer.source_index,
             minlength=layer.source_count,
@@ -938,8 +945,14 @@ def test_cartesian_local_topology_has_fixed_sparse_edge_budget() -> None:
         local_connectivity_scope="all",
     )
 
-    assert [layer.edge_count for layer in model.layers] == [64, 160, 175]
-    for layer, expected_fan_out in zip(model.layers, [4, 5, 7]):
+    assert [layer.edge_count for layer in model.layers] == [160, 160, 175]
+    first_fan_out = torch.bincount(
+        model.layers[0].source_index,
+        minlength=model.layers[0].source_count,
+    )
+    assert torch.all(first_fan_out[: model.input_size] == 8)
+    assert torch.all(first_fan_out[model.input_size :] == 2)
+    for layer, expected_fan_out in zip(model.layers[1:], [5, 7]):
         fan_out = torch.bincount(
             layer.source_index,
             minlength=layer.source_count,
@@ -958,7 +971,7 @@ def test_output_connectivity_can_grow_without_densifying_hidden_layers() -> None
         output_connectivity_fraction=0.5,
     )
 
-    assert [layer.edge_count for layer in model.layers] == [64, 160, 400]
+    assert [layer.edge_count for layer in model.layers] == [160, 160, 400]
 
 
 def test_cartesian_coordinates_keep_channels_at_same_location() -> None:
@@ -981,9 +994,13 @@ def test_cartesian_locality_selects_same_pixel_at_narrow_sigma() -> None:
     )
     first = model.layers[0]
 
-    for source in range(first.source_count):
+    for source in range(model.input_size):
         targets = first.target_index[first.source_index == source]
-        assert targets.tolist() == [source]
+        assert targets.tolist() == [2 * source, 2 * source + 1]
+    for column in range(model.first_raw_size):
+        feedback_source = model.input_size + column
+        targets = first.target_index[first.source_index == feedback_source]
+        assert targets.tolist() == [2 * column, 2 * column + 1]
 
 
 def test_gaussian_local_topology_is_seeded_but_not_fixed() -> None:
@@ -1019,7 +1036,7 @@ def test_hidden_only_locality_keeps_input_and_output_dense() -> None:
     )
 
     assert [layer.edge_count for layer in model.layers] == [
-        36 * 48,
+        37 * 96,
         96 * 48,
         96 * 72,
     ]
@@ -1048,3 +1065,149 @@ def test_deep_model_corrects_without_autograd() -> None:
         for layer, old_bias in zip(model.layers[1:], old_biases[1:])
     )
     assert all(layer.bias.grad is None for layer in model.layers)
+
+
+def test_inhibitory_feedback_first_hidden_computes_opponent_transients() -> None:
+    model = DeepMovingDotPredictor(
+        grid_size=1,
+        hidden_size=2,
+        hidden_layer_count=1,
+        inhibitory_fraction=0.0,
+    )
+    first = model.layers[0]
+    first.weight.fill_(1.0)
+    first.bias.zero_()
+
+    assert first.source_count == 2
+    assert first.target_count == 2
+    edge_sign = model._edge_sign(0)
+    for edge_index in range(first.edge_count):
+        source = int(first.source_index[edge_index].item())
+        target = int(first.target_index[edge_index].item())
+        expected_sign = 1.0 if (source >= 1) == (target % 2 == 1) else -1.0
+        assert float(edge_sign[edge_index].item()) == expected_sign
+
+    model.prime_state(torch.tensor([[0.25]]))
+    assert torch.allclose(model.previous_first_raw, torch.tensor([0.25]))
+
+    rising = model.forward(torch.tensor([[0.75]]))
+    assert torch.allclose(rising.hidden[0], torch.tensor([0.50, 0.0]))
+    assert torch.allclose(model.previous_first_raw, torch.tensor([0.75]))
+
+    steady = model.forward(torch.tensor([[0.75]]))
+    assert torch.allclose(steady.hidden[0], torch.tensor([0.0, 0.0]))
+    assert torch.allclose(model.previous_first_raw, torch.tensor([0.75]))
+
+    falling = model.forward(torch.tensor([[0.20]]))
+    assert torch.allclose(falling.hidden[0], torch.tensor([0.0, 0.55]))
+
+
+def test_inhibitory_feedback_scene_calibration_balances_drives() -> None:
+    model = DeepMovingDotPredictor(
+        grid_size=4,
+        hidden_layer_count=2,
+        hidden_spatial_sides=(4, 4),
+        local_connectivity_fraction=0.25,
+        local_connectivity_sigma=0.2,
+        local_connectivity_scope="all",
+    )
+    generator = torch.Generator().manual_seed(19)
+    scenes = [
+        torch.stack(sample_trajectory(generator, model.grid_size, 6), dim=0)
+        for _ in range(12)
+    ]
+
+    fan_in = model.normalize_initial_active_fan_in(scenes, target_activity=0.10)
+    scales = model.normalize_initial_inhibitory_balance(scenes)
+
+    assert len(fan_in) == 3
+    assert all(value > 0 for value in fan_in)
+    assert len(scales) == 2
+    assert scales[0] > 1.0
+    assert torch.all(torch.isfinite(model.layers[0].bias))
+    assert torch.all(model.layers[0].weight <= model.maximum_weight)
+
+
+def test_layer_calibrate_biases_object_oriented() -> None:
+    from experiments.common.sparse_connections import (
+        OpponentFeedbackLayer,
+        SparseConnectionLayer,
+    )
+
+    generator = torch.Generator().manual_seed(42)
+    sparse_layer = SparseConnectionLayer(
+        source_count=4,
+        target_count=2,
+        generator=generator,
+        bias_low=0.0,
+        bias_high=0.0,
+    )
+    samples = torch.tensor(
+        [
+            [1.0, 2.0, 3.0, 4.0],
+            [2.0, 4.0, 6.0, 8.0],
+        ]
+    )
+    returned_samples, threshold = sparse_layer.calibrate_biases(
+        lambda: samples, quantile=0.5
+    )
+    assert torch.equal(returned_samples, samples)
+    assert torch.allclose(threshold, torch.tensor([1.5, 3.0, 4.5, 6.0]))
+    expected_bias = sparse_layer.weight * threshold[sparse_layer.source_index]
+    assert torch.allclose(sparse_layer.bias, expected_bias)
+
+    feedback_layer = OpponentFeedbackLayer(
+        sensory_source_count=2,
+        column_count=2,
+        generator=generator,
+    )
+    sensory_samples = torch.tensor([[0.2, 0.4], [0.6, 0.8]])
+    feedback_samples = torch.tensor([[0.1, 0.3], [0.5, 0.7]])
+    call_count = 0
+
+    def sample_feedback_sources() -> torch.Tensor:
+        nonlocal call_count
+        call_count += 1
+        return torch.cat([sensory_samples, feedback_samples], dim=1)
+
+    all_samples, full_threshold = feedback_layer.calibrate_biases(
+        sample_feedback_sources, quantile=0.5
+    )
+    assert call_count == 2
+    assert torch.allclose(full_threshold[:2], torch.tensor([0.4, 0.6]))
+    assert torch.allclose(full_threshold[2:], torch.tensor([0.0, 0.0]))
+    sensory_edges = feedback_layer.source_index < 2
+    feedback_edges = feedback_layer.source_index >= 2
+    assert torch.all(feedback_layer.bias[feedback_edges] == 0.0)
+    assert torch.all(feedback_layer.bias[sensory_edges] > 0.0)
+
+
+def test_model_calibrates_biases_polymorphically_at_higher_layers() -> None:
+    from experiments.common.sparse_connections import OpponentFeedbackLayer
+
+    model = DeepMovingDotPredictor(
+        grid_size=2,
+        hidden_layer_count=2,
+        hidden_size=4,
+        current_frame_input=True,
+    )
+    generator = torch.Generator().manual_seed(101)
+    # Give layer 1 feedback capabilities polymorphically
+    higher_feedback_layer = OpponentFeedbackLayer(
+        sensory_source_count=model.hidden_widths[0],
+        column_count=2,
+        generator=generator,
+    )
+    model.layers[1] = higher_feedback_layer
+    scenes = [
+        torch.stack(sample_trajectory(generator, model.grid_size, 4), dim=0)
+        for _ in range(6)
+    ]
+    median_thresholds = model.calibrate_biases(scenes, target_activity=0.2)
+    assert len(median_thresholds) == len(model.layers)
+    assert all(t >= 0.0 for t in median_thresholds)
+    feedback_edges = (
+        higher_feedback_layer.source_index >= higher_feedback_layer.sensory_source_count
+    )
+    assert torch.all(higher_feedback_layer.bias[feedback_edges] == 0.0)
+    assert higher_feedback_layer._initial_feedback_scale > 0.0

@@ -27,8 +27,10 @@ import torch
 from torch import Tensor
 
 from experiments.common.adaptive_correction import PICorrection
-from experiments.common.sparse_connections import SparseConnectionLayer
-from experiments.common.temporal import TemporalDifferenceLayer
+from experiments.common.sparse_connections import (
+    OpponentFeedbackLayer,
+    SparseConnectionLayer,
+)
 from experiments.moving_dot.shallow import (
     advance,
     frame_from_state,
@@ -178,7 +180,6 @@ class DeepMovingDotPredictor:
         hidden_widths: tuple[int, ...] | None = None,
         hidden_spatial_sides: tuple[int, ...] | None = None,
         seed: int = 3,
-        temporal_residual_gain: float = 1.0,
         weight_learning_rate: float = 5e-2,
         bias_proportional_gain: float = 1.5e-3,
         bias_integral_gain: float = 1.5e-4,
@@ -248,8 +249,6 @@ class DeepMovingDotPredictor:
             raise ValueError("First hidden width must be even for temporal pairs")
         if pixel_residual_input and current_frame_input:
             raise ValueError("Choose either pixel residual or current-frame input")
-        if temporal_residual_gain <= 0:
-            raise ValueError("Temporal residual gain must be positive")
         if not 0 < sliding_threshold_gain <= 1:
             raise ValueError("Sliding threshold gain must be in (0, 1]")
         if not 0 <= minimum_ais_gain_ratio <= 1:
@@ -316,9 +315,10 @@ class DeepMovingDotPredictor:
             if self.direct_first_hidden
             else self.hidden_widths[0] // 2
         )
+        self._initial_first_layer_feedback_scale = 1.0
+        self.first_layer_feedback_input_scale = torch.ones(self.first_raw_size)
         self.hidden_layer_count = hidden_layer_count
         self.output_size = 2 * self.pixel_count
-        self.temporal_residual_gain = temporal_residual_gain
         self.weight_learning_rate = weight_learning_rate
         self.bias_proportional_gain = bias_proportional_gain
         self.bias_integral_gain = bias_integral_gain
@@ -356,14 +356,26 @@ class DeepMovingDotPredictor:
             "bias_low": 0.005,
             "bias_high": 0.02,
         }
-        self.layers: list[SparseConnectionLayer] = [
-            SparseConnectionLayer(
+        if not self.direct_first_hidden:
+            first_layer = OpponentFeedbackLayer(
                 self.input_size,
                 self.first_raw_size,
                 generator=generator,
+                weight_low=hidden_arguments["weight_low"],
+                weight_high=hidden_arguments["weight_high"],
+                bias_low=hidden_arguments["bias_low"],
+                bias_high=hidden_arguments["bias_high"],
+                local_connectivity_fraction=local_connectivity_fraction,
+                local_connectivity_scope=local_connectivity_scope,
+            )
+        else:
+            first_layer = SparseConnectionLayer(
+                self.input_size,
+                self.hidden_widths[0],
+                generator=generator,
                 **hidden_arguments,
             )
-        ]
+        self.layers: list[SparseConnectionLayer] = [first_layer]
         self.hidden_layer_indices = [0]
         for stage in range(1, hidden_layer_count):
             self.layers.append(
@@ -524,6 +536,74 @@ class DeepMovingDotPredictor:
     def output_layer_index(self) -> int:
         return len(self.layers) - 1
 
+    @property
+    def first_layer_feedback_input_scale(self) -> Tensor:
+        if (
+            hasattr(self, "layers")
+            and self.layers
+            and hasattr(self.layers[0], "feedback_input_scale")
+        ):
+            return self.layers[0].feedback_input_scale
+        return getattr(
+            self,
+            "_first_layer_feedback_input_scale",
+            torch.ones(self.first_raw_size),
+        )
+
+    @first_layer_feedback_input_scale.setter
+    def first_layer_feedback_input_scale(self, value: Tensor) -> None:
+        if (
+            hasattr(self, "layers")
+            and self.layers
+            and hasattr(self.layers[0], "feedback_input_scale")
+        ):
+            self.layers[0].feedback_input_scale = value
+        self._first_layer_feedback_input_scale = value
+
+    @property
+    def _initial_first_layer_feedback_scale(self) -> float:
+        if (
+            hasattr(self, "layers")
+            and self.layers
+            and hasattr(self.layers[0], "_initial_feedback_scale")
+        ):
+            return self.layers[0]._initial_feedback_scale
+        return getattr(self, "__initial_first_layer_feedback_scale", 1.0)
+
+    @_initial_first_layer_feedback_scale.setter
+    def _initial_first_layer_feedback_scale(self, value: float) -> None:
+        if (
+            hasattr(self, "layers")
+            and self.layers
+            and hasattr(self.layers[0], "_initial_feedback_scale")
+        ):
+            self.layers[0]._initial_feedback_scale = value
+        self.__initial_first_layer_feedback_scale = value
+
+    @property
+    def previous_first_raw(self) -> Tensor:
+        if (
+            hasattr(self, "layers")
+            and self.layers
+            and hasattr(self.layers[0], "previous_feedback")
+        ):
+            return self.layers[0].previous_feedback
+        return getattr(
+            self,
+            "_previous_first_raw",
+            torch.zeros(self.first_raw_size),
+        )
+
+    @previous_first_raw.setter
+    def previous_first_raw(self, value: Tensor) -> None:
+        if (
+            hasattr(self, "layers")
+            and self.layers
+            and hasattr(self.layers[0], "previous_feedback")
+        ):
+            self.layers[0].previous_feedback = value
+        self._previous_first_raw = value
+
     def _local_connection_mask(
         self,
         layer_index: int,
@@ -546,13 +626,23 @@ class DeepMovingDotPredictor:
             dtype=torch.bool,
         )
         paired_source = (self.pixel_residual_input and layer_index == 0) or (
-            not self.direct_first_hidden and layer_index == 1
+            layer_index > 0
+            and getattr(self.layers[layer_index - 1], "has_feedback", False)
         )
         if layer_index == self.output_layer_index and self.output_from_all_hidden:
             source_position = torch.cat(
                 [
                     (torch.arange(width, dtype=torch.float32) + 0.5) / width
                     for width in self.hidden_widths
+                ]
+            )
+        elif getattr(layer, "has_feedback", False):
+            source_position = torch.cat(
+                [
+                    (torch.arange(self.input_size, dtype=torch.float32) + 0.5)
+                    / self.input_size,
+                    (torch.arange(self.first_raw_size, dtype=torch.float32) + 0.5)
+                    / self.first_raw_size,
                 ]
             )
         elif paired_source:
@@ -595,6 +685,33 @@ class DeepMovingDotPredictor:
                         2 * selected + group,
                         source,
                     ] = True
+        elif getattr(layer, "has_feedback", False):
+            target_position = (
+                torch.arange(
+                    self.first_raw_size,
+                    dtype=torch.float32,
+                )
+                + 0.5
+            ) / self.first_raw_size
+            neighbor_count = max(
+                1,
+                ceil(fraction * self.first_raw_size),
+            )
+            for source in range(self.input_size):
+                distance = (target_position - source_position[source]).abs()
+                probability = torch.exp(-(distance.square()) / (2 * sigma**2))
+                selected = torch.multinomial(
+                    probability,
+                    min(neighbor_count, self.first_raw_size),
+                    replacement=False,
+                    generator=generator,
+                )
+                pair_mask[2 * selected, source] = True
+                pair_mask[2 * selected + 1, source] = True
+            for column in range(self.first_raw_size):
+                feedback_source = self.input_size + column
+                pair_mask[2 * column, feedback_source] = True
+                pair_mask[2 * column + 1, feedback_source] = True
         else:
             neighbor_count = max(
                 1,
@@ -655,11 +772,20 @@ class DeepMovingDotPredictor:
         )
         if layer_index == 0:
             input_channels = self.channels * (2 if self.pixel_residual_input else 1)
-            source_coordinates = self._grid_coordinates(
+            sensory_coordinates = self._grid_coordinates(
                 self.grid_size,
                 self.grid_size,
                 input_channels,
             )
+            if getattr(layer, "has_feedback", False):
+                side = self.hidden_spatial_sides[0]
+                feedback_coordinates = self._grid_coordinates(side, side, 1)
+                source_coordinates = torch.cat(
+                    [sensory_coordinates, feedback_coordinates],
+                    dim=0,
+                )
+            else:
+                source_coordinates = sensory_coordinates
         elif layer_index == self.output_layer_index and self.output_from_all_hidden:
             source_coordinates = torch.cat(
                 [self._grid_coordinates(*shape) for shape in self.hidden_spatial_shapes]
@@ -695,6 +821,29 @@ class DeepMovingDotPredictor:
                         generator=generator,
                     )
                     pair_mask[2 * selected + group, source] = True
+        elif getattr(layer, "has_feedback", False):
+            side = self.hidden_spatial_sides[0]
+            target_coordinates = self._grid_coordinates(side, side, 1)
+            neighbor_count = max(1, ceil(fraction * self.first_raw_size))
+            for source in range(self.input_size):
+                distance_squared = (
+                    (target_coordinates - source_coordinates[source])
+                    .square()
+                    .sum(dim=1)
+                )
+                probability = torch.exp(-distance_squared / (2 * sigma**2))
+                selected = torch.multinomial(
+                    probability,
+                    min(neighbor_count, self.first_raw_size),
+                    replacement=False,
+                    generator=generator,
+                )
+                pair_mask[2 * selected, source] = True
+                pair_mask[2 * selected + 1, source] = True
+            for column in range(self.first_raw_size):
+                feedback_source = self.input_size + column
+                pair_mask[2 * column, feedback_source] = True
+                pair_mask[2 * column + 1, feedback_source] = True
         else:
             side = self.hidden_spatial_sides[layer_index]
             target_coordinates = self._grid_coordinates(side, side, 1)
@@ -716,6 +865,9 @@ class DeepMovingDotPredictor:
         return pair_mask[layer.target_index, layer.source_index]
 
     def reset_state(self) -> None:
+        for layer in self.layers:
+            if hasattr(layer, "reset_state"):
+                layer.reset_state()
         self.previous_first_raw = torch.zeros(
             self.first_raw_size,
             device=self.device,
@@ -889,6 +1041,23 @@ class DeepMovingDotPredictor:
             "ais_activity_homeostasis",
             False,
         )
+        self._initial_first_layer_feedback_scale = getattr(
+            self,
+            "_initial_first_layer_feedback_scale",
+            1.0,
+        )
+        feedback_input_scale = getattr(
+            self,
+            "first_layer_feedback_input_scale",
+            None,
+        )
+        if (
+            feedback_input_scale is None
+            or feedback_input_scale.numel() != self.first_raw_size
+        ):
+            self.first_layer_feedback_input_scale = self.layers[0].weight.new_ones(
+                self.first_raw_size
+            )
         thresholds = getattr(self, "ais_threshold", None)
         if thresholds is None or len(thresholds) != len(self.layers):
             thresholds = [
@@ -973,6 +1142,9 @@ class DeepMovingDotPredictor:
         self.output_source_sign = self.output_source_sign.to(self.device)
         self.previous_first_raw = self.previous_first_raw.to(self.device)
         self.previous_input_frame = self.previous_input_frame.to(self.device)
+        self.first_layer_feedback_input_scale = (
+            self.first_layer_feedback_input_scale.to(self.device)
+        )
         self.connection_update_scale = [
             scale.to(self.device) for scale in self.connection_update_scale
         ]
@@ -982,6 +1154,8 @@ class DeepMovingDotPredictor:
 
     def _edge_sign(self, layer_index: int) -> Tensor:
         layer = self.layers[layer_index]
+        if getattr(layer, "has_feedback", False):
+            return layer.edge_sign()
         if layer_index == 0:
             return layer.weight.new_ones(layer.edge_count)
         if layer_index == self.output_layer_index:
@@ -1020,6 +1194,47 @@ class DeepMovingDotPredictor:
         )
         return integrated, contribution
 
+    def _sensory_first_raw(
+        self,
+        source: Tensor,
+        contribution: Tensor | None = None,
+    ) -> Tensor:
+        """Return uninhibited sensory drive per Layer 0 spatial column."""
+        layer = self.layers[0]
+        if hasattr(layer, "uninhibited_sensory_drive"):
+            if not hasattr(self, "ais_threshold"):
+                self._ensure_ais_state()
+            return layer.uninhibited_sensory_drive(
+                source,
+                contribution=contribution,
+                ais_threshold=self.ais_threshold[0],
+                neuron_weight=self.neuron_weight[0],
+            )
+        if contribution is None:
+            contribution = layer.edge_contribution(source)
+        sensory_on_edge = (layer.source_index < self.input_size) & (
+            (layer.target_index % 2) == 0
+        )
+        sensory_drive = torch.zeros(
+            self.first_raw_size,
+            dtype=source.dtype,
+            device=source.device,
+        )
+        sensory_drive.scatter_add_(
+            0,
+            layer.target_index[sensory_on_edge] // 2,
+            contribution[sensory_on_edge],
+        )
+        if not hasattr(self, "ais_threshold"):
+            self._ensure_ais_state()
+        on_threshold = self.ais_threshold[0][0::2]
+        on_weight = self.neuron_weight[0][0::2]
+        activated = torch.relu(sensory_drive - on_threshold) * on_weight
+        scale = getattr(self, "first_layer_feedback_input_scale", None)
+        if scale is None or scale.numel() != self.first_raw_size:
+            return activated
+        return activated / scale.to(activated.device).clamp_min(1e-12)
+
     def prime_state(self, first_frame: Tensor) -> None:
         self.reset_state()
         if self.pixel_residual_input:
@@ -1027,8 +1242,24 @@ class DeepMovingDotPredictor:
             return
         if self.current_frame_input:
             return
-        raw, _, _ = self._forward_layer(0, first_frame.flatten())
-        self.previous_first_raw = raw.clone()
+        for layer_index, layer in enumerate(self.layers):
+            if getattr(layer, "has_feedback", False):
+                source = torch.cat([first_frame.flatten(), layer.previous_feedback])
+                _, _, contribution = self._forward_layer(layer_index, source)
+                layer.previous_feedback = layer.uninhibited_sensory_drive(
+                    source,
+                    contribution,
+                    ais_threshold=(
+                        self.ais_threshold[layer_index]
+                        if hasattr(self, "ais_threshold")
+                        else None
+                    ),
+                    neuron_weight=(
+                        self.neuron_weight[layer_index]
+                        if hasattr(self, "neuron_weight")
+                        else None
+                    ),
+                ).clone()
 
     def forward(self, current_frame: Tensor) -> DeepVideoRecord:
         self._integrals_advanced = False
@@ -1055,6 +1286,9 @@ class DeepMovingDotPredictor:
         edge_contribution: list[Tensor] = []
 
         for stage, layer_index in enumerate(self.hidden_layer_indices):
+            layer = self.layers[layer_index]
+            if getattr(layer, "has_feedback", False):
+                source = torch.cat([source, layer.previous_feedback])
             layer_source.append(source)
             raw, active, contribution = self._forward_layer(
                 layer_index,
@@ -1064,17 +1298,24 @@ class DeepMovingDotPredictor:
             raw_hidden.append(raw)
             edge_active.append(active)
             edge_contribution.append(contribution)
-            if stage == 0 and not self.direct_first_hidden:
-                state = TemporalDifferenceLayer.forward(
-                    raw,
-                    previous_first_raw,
-                    gain=self.temporal_residual_gain,
-                )
+            state = raw
+            if getattr(layer, "has_feedback", False):
+                layer.previous_feedback = layer.uninhibited_sensory_drive(
+                    source,
+                    contribution,
+                    ais_threshold=(
+                        self.ais_threshold[layer_index]
+                        if hasattr(self, "ais_threshold")
+                        else None
+                    ),
+                    neuron_weight=(
+                        self.neuron_weight[layer_index]
+                        if hasattr(self, "neuron_weight")
+                        else None
+                    ),
+                ).clone()
+            elif stage == 0:
                 self.previous_first_raw = raw.clone()
-            else:
-                state = raw
-                if stage == 0:
-                    self.previous_first_raw = raw.clone()
             hidden.append(state)
             source = state
 
@@ -1116,6 +1357,97 @@ class DeepMovingDotPredictor:
         self.previous_input_frame = saved_input_frame
         return record
 
+    def record_from_scenes(
+        self,
+        scenes: list[Tensor] | list[tuple[Tensor, Tensor]],
+    ) -> list[DeepVideoRecord]:
+        """Record forward transitions across multi-frame scenes or 2-frame pairs."""
+        saved_state = self.previous_first_raw.clone()
+        saved_input_frame = self.previous_input_frame.clone()
+        records: list[DeepVideoRecord] = []
+        try:
+            for scene in scenes:
+                if isinstance(scene, tuple):
+                    previous, current = scene
+                    frames = torch.stack(
+                        [previous.to(self.device), current.to(self.device)],
+                        dim=0,
+                    )
+                else:
+                    frames = scene.to(self.device)
+                if frames.shape[0] < 2:
+                    raise ValueError("Each calibration scene needs at least two frames")
+                self.prime_state(frames[0])
+                for frame_index in range(1, frames.shape[0]):
+                    records.append(self.forward(frames[frame_index]))
+        finally:
+            self.previous_first_raw = saved_state
+            self.previous_input_frame = saved_input_frame
+        return records
+
+    def _calibrate_first_layer_feedback_thresholds(
+        self,
+        scenes: list[Tensor] | list[tuple[Tensor, Tensor]],
+        quantile: float,
+    ) -> tuple[Tensor, Tensor]:
+        """Calibrate sensory thresholds and recurrent interneuron gain across scenes."""
+        layer = self.layers[0]
+        if hasattr(layer, "calibrate_biases"):
+
+            def sample_sources() -> Tensor:
+                records = self.record_from_scenes(scenes)
+                return torch.stack(
+                    [self._recorded_source(record, 0) for record in records]
+                )
+
+            return layer.calibrate_biases(sample_sources, quantile)
+        sensory_edge = layer.source_index < self.input_size
+        feedback_edge = layer.source_index >= self.input_size
+        layer.bias[feedback_edge] = float("inf")
+        sensory_records = self.record_from_scenes(scenes)
+        sensory_samples = torch.stack(
+            [
+                self._recorded_source(record, 0)[: self.input_size]
+                for record in sensory_records
+            ]
+        )
+        sensory_threshold = torch.quantile(
+            sensory_samples,
+            quantile,
+            dim=0,
+        )
+        layer.bias[sensory_edge] = (
+            layer.weight[sensory_edge]
+            * sensory_threshold[layer.source_index[sensory_edge]]
+        )
+        layer.bias[feedback_edge] = 0.0
+        self._balance_first_layer_feedback()
+        feedback_records = self.record_from_scenes(scenes)
+        feedback_samples = torch.stack(
+            [
+                self._recorded_source(record, 0)[self.input_size :]
+                for record in feedback_records
+            ]
+        )
+        feedback_threshold = torch.zeros(
+            self.first_raw_size,
+            dtype=layer.weight.dtype,
+            device=self.device,
+        )
+        source_samples = torch.cat([sensory_samples, feedback_samples], dim=1)
+        source_threshold = torch.cat([sensory_threshold, feedback_threshold], dim=0)
+        return source_samples, source_threshold
+
+    def _balance_first_layer_feedback(
+        self,
+        source_samples: Tensor | None = None,
+    ) -> float:
+        """Align Layer 0 interneuron input scale so feedback matches sensory drive."""
+        layer = self.layers[0]
+        if hasattr(layer, "balance_feedback"):
+            return layer.balance_feedback(source_samples)
+        return 1.0
+
     def _calibrate_bcm_activity(
         self,
         layer_index: int,
@@ -1138,36 +1470,29 @@ class DeepMovingDotPredictor:
 
     def calibrate_biases(
         self,
-        frame_pairs: list[tuple[Tensor, Tensor]],
+        scenes: list[Tensor] | list[tuple[Tensor, Tensor]],
         *,
         target_activity: float = 0.05,
     ) -> tuple[float, ...]:
         """Set gate thresholds from unlabeled source-activation quantiles."""
-        if not frame_pairs:
-            raise ValueError("Bias calibration requires frame pairs")
+        if not scenes:
+            raise ValueError("Bias calibration requires calibration scenes")
         if not 0 < target_activity < 1:
             raise ValueError("target_activity must be between zero and one")
         quantile = 1.0 - target_activity
         median_thresholds: list[float] = []
         for layer_index, layer in enumerate(self.layers):
-            source_samples = torch.stack(
-                [
-                    self._recorded_source(
-                        self.record_from_pair(
-                            previous.to(self.device),
-                            current.to(self.device),
-                        ),
-                        layer_index,
-                    )
-                    for previous, current in frame_pairs
-                ]
-            )
-            source_threshold = torch.quantile(
-                source_samples,
+
+            def sample_sources() -> Tensor:
+                records = self.record_from_scenes(scenes)
+                return torch.stack(
+                    [self._recorded_source(record, layer_index) for record in records]
+                )
+
+            source_samples, source_threshold = layer.calibrate_biases(
+                sample_sources,
                 quantile,
-                dim=0,
             )
-            layer.bias.copy_(layer.weight * source_threshold[layer.source_index])
             self.initial_bias[layer_index] = layer.bias.clone()
             self._calibrate_bcm_activity(
                 layer_index,
@@ -1178,130 +1503,65 @@ class DeepMovingDotPredictor:
 
     def normalize_initial_active_fan_in(
         self,
-        frame_pairs: list[tuple[Tensor, Tensor]],
+        scenes: list[Tensor] | list[tuple[Tensor, Tensor]],
         *,
         target_activity: float = 0.05,
     ) -> tuple[float, ...]:
         """Normalize expected active fan-in while walking layers in order."""
-        if not frame_pairs:
-            raise ValueError("Fan-in normalization requires frame pairs")
+        if not scenes:
+            raise ValueError("Fan-in normalization requires calibration scenes")
         if not 0 < target_activity < 1:
             raise ValueError("target_activity must be between zero and one")
         quantile = 1.0 - target_activity
         mean_active_fan_in: list[float] = []
         for layer_index, layer in enumerate(self.layers):
-            source_samples = torch.stack(
-                [
-                    self._recorded_source(
-                        self.record_from_pair(
-                            previous.to(self.device),
-                            current.to(self.device),
-                        ),
-                        layer_index,
-                    )
-                    for previous, current in frame_pairs
-                ]
-            )
-            source_threshold = torch.quantile(
-                source_samples,
+
+            def sample_sources() -> Tensor:
+                records = self.record_from_scenes(scenes)
+                return torch.stack(
+                    [self._recorded_source(record, layer_index) for record in records]
+                )
+
+            source_samples, _ = layer.calibrate_biases(
+                sample_sources,
                 quantile,
-                dim=0,
             )
-            layer.bias.copy_(layer.weight * source_threshold[layer.source_index])
-            active_probability = (
-                (source_samples[:, layer.source_index] * layer.weight > layer.bias)
-                .to(layer.weight.dtype)
-                .mean(dim=0)
+            scale_fan_in = layer_index not in {0, self.output_layer_index}
+            _, mean_fan_in = layer.normalize_active_fan_in(
+                source_samples,
+                scale_fan_in=scale_fan_in,
             )
-            target_active_fan_in = torch.zeros(
-                layer.target_count,
-                dtype=layer.weight.dtype,
-                device=self.device,
-            )
-            target_active_fan_in.scatter_add_(
-                0,
-                layer.target_index,
-                active_probability,
-            )
-            if layer_index in {0, self.output_layer_index}:
-                target_scale = torch.ones_like(target_active_fan_in)
-            else:
-                target_scale = target_active_fan_in.clamp_min(1.0).reciprocal()
-            edge_scale = target_scale[layer.target_index]
-            layer.weight.mul_(edge_scale)
-            layer.bias.mul_(edge_scale)
+            if getattr(layer, "has_feedback", False):
+                layer.balance_feedback(source_samples)
             self.initial_weight[layer_index] = layer.weight.clone()
             self.initial_bias[layer_index] = layer.bias.clone()
             self._calibrate_bcm_activity(
                 layer_index,
                 source_samples,
             )
-            mean_active_fan_in.append(float(target_active_fan_in.mean().item()))
+            mean_active_fan_in.append(mean_fan_in)
         self.initial_active_fan_in = tuple(mean_active_fan_in)
         return self.initial_active_fan_in
 
     def normalize_initial_inhibitory_balance(
         self,
-        frame_pairs: list[tuple[Tensor, Tensor]],
+        scenes: list[Tensor] | list[tuple[Tensor, Tensor]],
     ) -> tuple[float, ...]:
         """Balance sampled excitatory and inhibitory input at each signed layer."""
-        if not frame_pairs:
-            raise ValueError("Inhibitory normalization requires frame pairs")
+        if not scenes:
+            raise ValueError("Inhibitory normalization requires calibration scenes")
         median_scales: list[float] = []
         for layer_index, layer in enumerate(self.layers[:-1]):
-            edge_sign = self._edge_sign(layer_index)
-            if torch.all(edge_sign > 0):
-                median_scales.append(1.0)
-                continue
+            records = self.record_from_scenes(scenes)
             source_samples = torch.stack(
-                [
-                    self._recorded_source(
-                        self.record_from_pair(
-                            previous.to(self.device),
-                            current.to(self.device),
-                        ),
-                        layer_index,
-                    )
-                    for previous, current in frame_pairs
-                ]
+                [self._recorded_source(record, layer_index) for record in records]
             )
-            contribution = torch.stack(
-                [layer.edge_contribution(source) for source in source_samples]
-            )
-            target_index = layer.target_index.expand(contribution.shape[0], -1)
-            excitatory = contribution.new_zeros(
-                contribution.shape[0],
-                layer.target_count,
-            )
-            excitatory.scatter_add_(
-                1,
-                target_index,
-                contribution * (edge_sign > 0),
-            )
-            excitatory_mean = excitatory.mean(dim=0)
-            inhibitory = contribution.new_zeros(
-                contribution.shape[0],
-                layer.target_count,
-            )
-            inhibitory.scatter_add_(
-                1,
-                target_index,
-                contribution * (edge_sign < 0),
-            )
-            inhibitory_mean = inhibitory.mean(dim=0)
-            target_scale = torch.where(
-                inhibitory_mean > 1e-12,
-                excitatory_mean / inhibitory_mean.clamp_min(1e-12),
-                torch.ones_like(inhibitory_mean),
-            )
-            inhibitory_edge = edge_sign < 0
-            edge_scale = target_scale[layer.target_index[inhibitory_edge]]
-            layer.weight[inhibitory_edge] *= edge_scale
-            layer.bias[inhibitory_edge] *= edge_scale
+            edge_sign = self._edge_sign(layer_index)
+            scale = layer.normalize_inhibitory_balance(source_samples, edge_sign)
             self.initial_weight[layer_index] = layer.weight.clone()
             self.initial_bias[layer_index] = layer.bias.clone()
             self._calibrate_bcm_activity(layer_index, source_samples)
-            median_scales.append(float(target_scale.median().item()))
+            median_scales.append(scale)
         return tuple(median_scales)
 
     def _source_request_from_plasticity(
@@ -1346,17 +1606,6 @@ class DeepMovingDotPredictor:
         layer_index: int,
     ) -> Tensor:
         return record.layer_target[layer_index]
-
-    def _first_raw_target(
-        self,
-        desired_first_hidden: Tensor,
-        previous_first_raw: Tensor,
-    ) -> Tensor:
-        return TemporalDifferenceLayer.inverse(
-            desired_first_hidden,
-            previous_first_raw,
-            gain=self.temporal_residual_gain,
-        ).clamp_min(0.0)
 
     def _update_bcm_activity(self, record: DeepVideoRecord) -> None:
         """Track recent activity and a slower neuron-owned reference."""
@@ -1624,14 +1873,7 @@ class DeepMovingDotPredictor:
                 record,
                 layer_index,
             )
-            if stage == 0 and not self.direct_first_hidden:
-                desired_for_update = self._first_raw_target(
-                    desired_hidden,
-                    record.previous_first_raw,
-                )
-            else:
-                desired_for_update = desired_hidden
-            target_correction = desired_for_update - recorded_target
+            target_correction = desired_hidden - recorded_target
 
             requested_weight_update: Tensor | None = None
             if self.update_hidden:
@@ -1690,14 +1932,7 @@ class DeepMovingDotPredictor:
                 )
 
             layer_index = self.hidden_layer_indices[stage]
-            if stage == 0 and not self.direct_first_hidden:
-                desired_for_update = self._first_raw_target(
-                    combined_desired,
-                    record.previous_first_raw,
-                )
-            else:
-                desired_for_update = combined_desired
-            target_correction = desired_for_update - self._recorded_target(
+            target_correction = combined_desired - self._recorded_target(
                 record, layer_index
             )
             requested_weight_update: Tensor | None = None
@@ -1850,12 +2085,15 @@ class DeepMovingDotPredictor:
         summaries: list[NeuronClassConnectivity] = []
         for layer_index, inhibitory in enumerate(self.hidden_inhibitory):
             neuron_count = inhibitory.numel()
+            target_index = self.layers[layer_index].target_index
+            if getattr(self.layers[layer_index], "has_feedback", False):
+                target_index = target_index // 2
             incoming = torch.bincount(
-                self.layers[layer_index].target_index,
+                target_index,
                 minlength=neuron_count,
             )
             outgoing_source = self.layers[layer_index + 1].source_index
-            if layer_index == 0 and not self.direct_first_hidden:
+            if getattr(self.layers[layer_index], "has_feedback", False):
                 outgoing_source = outgoing_source // 2
             outgoing = torch.bincount(
                 outgoing_source,
@@ -2031,20 +2269,19 @@ def run_online_experiment(
     generator = torch.Generator().manual_seed(seed + 1)
     if normalize_hidden_active_fan_in:
         calibration_generator = torch.Generator().manual_seed(seed + 2)
-        calibration_pairs: list[tuple[Tensor, Tensor]] = []
-        for _ in range(256):
-            previous_state = random_state(
-                calibration_generator,
-                model.grid_size,
+        scene_count = max(1, ceil(256 / max(trajectory_frame_count - 1, 1)))
+        calibration_scenes = [
+            torch.stack(
+                sample_trajectory(
+                    calibration_generator,
+                    model.grid_size,
+                    trajectory_frame_count,
+                ),
+                dim=0,
             )
-            current_state = advance(previous_state, model.grid_size)
-            calibration_pairs.append(
-                (
-                    frame_from_state(previous_state, model.grid_size),
-                    frame_from_state(current_state, model.grid_size),
-                )
-            )
-        model.normalize_initial_active_fan_in(calibration_pairs)
+            for _ in range(scene_count)
+        ]
+        model.normalize_initial_active_fan_in(calibration_scenes)
     initial_mse, _, initial_accuracy = evaluation_metrics(model)
     history = [
         (

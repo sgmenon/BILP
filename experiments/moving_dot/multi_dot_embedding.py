@@ -108,29 +108,37 @@ def never_active_threshold(observations: int) -> float:
     return 1.0 / observations
 
 
-def calibration_pairs(
+def calibration_scenes(
     clips: list[MultiDotClip],
-    maximum_pairs: int,
-) -> list[tuple[Tensor, Tensor]]:
-    pairs: list[tuple[Tensor, Tensor]] = []
-    per_clip = max(1, maximum_pairs // len(clips))
+    maximum_transitions: int = 256,
+) -> list[Tensor]:
+    """Extract multi-frame scene trajectories up to a transition budget."""
+    scenes: list[Tensor] = []
+    transitions = 0
     for clip in clips:
         available = clip.frames.shape[0] - 1
-        count = min(per_clip, available)
-        indices = torch.linspace(0, available - 1, count).round().long()
-        pairs.extend(
-            (clip.frames[index], clip.frames[index + 1]) for index in indices.tolist()
-        )
-    return pairs[:maximum_pairs]
+        if available < 1:
+            continue
+        remaining = maximum_transitions - transitions
+        if remaining <= 0:
+            break
+        take_transitions = min(available, remaining)
+        scenes.append(clip.frames[: take_transitions + 1])
+        transitions += take_transitions
+    return scenes
 
 
 def hidden_samples(
     model: DeepMovingDotPredictor,
-    pairs: list[tuple[Tensor, Tensor]],
+    scenes: list[tuple[Tensor, Tensor]] | list[Tensor],
+    *,
+    maximum_samples: int | None = None,
 ) -> list[tuple[Tensor, ...]]:
+    records = model.record_from_scenes(scenes)
+    if maximum_samples is not None:
+        records = records[:maximum_samples]
     return [
-        tuple(value.detach().clone() for value in model.record_from_pair(a, b).hidden)
-        for a, b in pairs
+        tuple(value.detach().clone() for value in record.hidden) for record in records
     ]
 
 
@@ -509,14 +517,7 @@ def save_task_focus_animation(
             output_weight=feature_weight,
             correction_gain=task_correction_gain,
         )
-        desired_first = (
-            desired_hidden[0]
-            if model.direct_first_hidden
-            else model._first_raw_target(
-                desired_hidden[0],
-                record.previous_first_raw,
-            )
-        )
+        desired_first = desired_hidden[0]
         target_correction = (desired_first - record.layer_target[0]).abs()
         contribution = record.edge_contribution[0]
         contribution_sum = contribution.new_zeros(first_layer.target_count)
@@ -858,14 +859,14 @@ def main() -> None:
             )
             for _ in range(32)
         ]
-        pairs = calibration_pairs(calibration_clips, 256)
+        scenes = calibration_scenes(calibration_clips, 256)
         trunk_fan_in = model.normalize_initial_active_fan_in(
-            pairs,
+            scenes,
             target_activity=0.10,
         )
-        inhibitory_scales = model.normalize_initial_inhibitory_balance(pairs)
+        inhibitory_scales = model.normalize_initial_inhibitory_balance(scenes)
         task_fan_in = readout.normalize_initial_active_fan_in(
-            hidden_samples(model, pairs[:64]),
+            hidden_samples(model, scenes, maximum_samples=64),
             target_activity=0.10,
         )
         print(

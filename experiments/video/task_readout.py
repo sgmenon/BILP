@@ -10,7 +10,6 @@ from torch import Tensor
 
 from experiments.common.adaptive_correction import PICorrection
 from experiments.common.sparse_connections import SparseConnectionLayer
-from experiments.common.temporal import TemporalDifferenceLayer
 from experiments.moving_dot.deep import (
     DeepMovingDotPredictor,
     DeepVideoRecord,
@@ -242,10 +241,11 @@ class LayerTapReadout:
             torch.zeros_like(combined),
         ).clone()
         if self._temporal_output_indices():
-            temporal_combined = TemporalDifferenceLayer.forward(
-                combined,
-                previous_combined,
-            )
+            difference = combined - previous_combined
+            temporal_combined = torch.stack(
+                [torch.relu(difference), torch.relu(-difference)],
+                dim=-1,
+            ).flatten()
             output_source = torch.cat([combined, temporal_combined])
             self.previous_combined = combined.clone()
         else:
@@ -496,10 +496,14 @@ class LayerTapReadout:
         combined_size = record.combined.numel()
         desired_combined = desired_output_source[:combined_size]
         if self._temporal_output_indices():
-            desired_temporal = desired_output_source[combined_size:]
-            desired_from_temporal = TemporalDifferenceLayer.inverse(
-                desired_temporal,
-                record.previous_combined,
+            desired_temporal = desired_output_source[combined_size:].reshape(
+                combined_size,
+                2,
+            )
+            desired_from_temporal = (
+                record.previous_combined
+                + desired_temporal[:, 0]
+                - desired_temporal[:, 1]
             ).clamp_min(0.0)
             desired_combined = (
                 record.combined

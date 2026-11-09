@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import torch
 from torch import Tensor
 
 
 class SparseConnectionLayer:
     """A flat edge list with a ReLU gate and bias on every connection."""
+
+    has_feedback: bool = False
 
     def __init__(
         self,
@@ -88,6 +92,87 @@ class SparseConnectionLayer:
         mask[self.target_index, self.source_index] = True
         return mask
 
+    def edge_sign(self, source_sign: Tensor | None = None) -> Tensor:
+        """Return outgoing sign for each connection edge (+1 or -1)."""
+        if source_sign is None:
+            return self.weight.new_ones(self.edge_count)
+        return source_sign[self.source_index]
+
+    def calibrate_biases(
+        self,
+        sample_sources: Callable[[], Tensor] | Tensor,
+        quantile: float,
+    ) -> tuple[Tensor, Tensor]:
+        """Set gate thresholds from unlabeled source-activation quantiles.
+
+        Returns (source_samples, source_threshold).
+        """
+        source_samples = (
+            sample_sources() if callable(sample_sources) else sample_sources
+        )
+        source_threshold = torch.quantile(source_samples, quantile, dim=0)
+        self.bias.copy_(self.weight * source_threshold[self.source_index])
+        return source_samples, source_threshold
+
+    def normalize_active_fan_in(
+        self,
+        source_samples: Tensor,
+        scale_fan_in: bool = True,
+    ) -> tuple[Tensor, float]:
+        """Normalize expected active fan-in across samples."""
+        active_probability = (
+            (source_samples[:, self.source_index] * self.weight > self.bias)
+            .to(self.weight.dtype)
+            .mean(dim=0)
+        )
+        target_active_fan_in = torch.zeros(
+            self.target_count,
+            dtype=self.weight.dtype,
+            device=self.weight.device,
+        )
+        target_active_fan_in.scatter_add_(
+            0,
+            self.target_index,
+            active_probability,
+        )
+        if scale_fan_in:
+            target_scale = target_active_fan_in.clamp_min(1.0).reciprocal()
+            edge_scale = target_scale[self.target_index]
+            self.weight.mul_(edge_scale)
+            self.bias.mul_(edge_scale)
+        return target_active_fan_in, float(target_active_fan_in.mean().item())
+
+    def normalize_inhibitory_balance(
+        self,
+        source_samples: Tensor,
+        edge_sign: Tensor,
+    ) -> float:
+        """Scale inhibitory connections so mean inhibitory contribution equals excitatory."""
+        if torch.all(edge_sign > 0):
+            return 1.0
+        contribution = torch.stack(
+            [self.edge_contribution(source) for source in source_samples]
+        )
+        target_index = self.target_index.expand(contribution.shape[0], -1)
+        excitatory = contribution.new_zeros(contribution.shape[0], self.target_count)
+        excitatory.scatter_add_(1, target_index, contribution * (edge_sign > 0))
+        excitatory_mean = excitatory.mean(dim=0)
+
+        inhibitory = contribution.new_zeros(contribution.shape[0], self.target_count)
+        inhibitory.scatter_add_(1, target_index, contribution * (edge_sign < 0))
+        inhibitory_mean = inhibitory.mean(dim=0)
+
+        target_scale = torch.where(
+            inhibitory_mean > 1e-12,
+            excitatory_mean / inhibitory_mean.clamp_min(1e-12),
+            torch.ones_like(inhibitory_mean),
+        )
+        inhibitory_edge = edge_sign < 0
+        edge_scale = target_scale[self.target_index[inhibitory_edge]]
+        self.weight[inhibitory_edge] *= edge_scale
+        self.bias[inhibitory_edge] *= edge_scale
+        return float(target_scale.median().item())
+
     def to(self, device: torch.device | str) -> SparseConnectionLayer:
         """Move edge topology and learned state to one compute device."""
         self.source_index = self.source_index.to(device)
@@ -95,3 +180,196 @@ class SparseConnectionLayer:
         self.weight = self.weight.to(device)
         self.bias = self.bias.to(device)
         return self
+
+
+class OpponentFeedbackLayer(SparseConnectionLayer):
+    """Layer with interleaved opponent ON/OFF columns and delayed feedback."""
+
+    has_feedback: bool = True
+
+    def __init__(
+        self,
+        sensory_source_count: int,
+        column_count: int,
+        *,
+        generator: torch.Generator,
+        weight_low: float = 0.08,
+        weight_high: float = 0.20,
+        bias_low: float = 0.005,
+        bias_high: float = 0.02,
+        local_connectivity_fraction: float | None = None,
+        local_connectivity_scope: str = "hidden",
+    ) -> None:
+        self.sensory_source_count = sensory_source_count
+        self.feedback_source_count = column_count
+        self.column_count = column_count
+        source_count = sensory_source_count + column_count
+        target_count = 2 * column_count
+        super().__init__(
+            source_count,
+            target_count,
+            generator=generator,
+            weight_low=weight_low,
+            weight_high=weight_high,
+            bias_low=bias_low,
+            bias_high=bias_high,
+        )
+        weight_pairs = self.weight.view(column_count, 2, source_count)
+        bias_pairs = self.bias.view(column_count, 2, source_count)
+        weight_pairs[:, 1, :].copy_(weight_pairs[:, 0, :])
+        bias_pairs[:, 1, :].copy_(bias_pairs[:, 0, :])
+        sensory_keep = self.source_index < sensory_source_count
+        feedback_keep = (self.source_index >= sensory_source_count) & (
+            (self.source_index - sensory_source_count) == (self.target_index // 2)
+        )
+        self.filter_edges(sensory_keep | feedback_keep)
+        self.feedback_input_scale = torch.ones(column_count)
+        self._initial_feedback_scale = 1.0
+        self.previous_feedback = torch.zeros(column_count)
+
+    def reset_state(self) -> None:
+        self.previous_feedback = torch.zeros(
+            self.column_count,
+            device=self.weight.device,
+        )
+
+    def to(self, device: torch.device | str) -> OpponentFeedbackLayer:
+        super().to(device)
+        self.feedback_input_scale = self.feedback_input_scale.to(device)
+        self.previous_feedback = self.previous_feedback.to(device)
+        return self
+
+    def edge_sign(self, source_sign: Tensor | None = None) -> Tensor:
+        """Return intrinsic opponent edge signs:
+
+        Sensory (i < sensory_source_count):
+            +1 for ON (j = 2k)
+            -1 for OFF (j = 2k + 1)
+        Delayed feedback (i >= sensory_source_count):
+            -1 for ON (j = 2k)
+            +1 for OFF (j = 2k + 1)
+        """
+        is_feedback = self.source_index >= self.sensory_source_count
+        is_off_target = (self.target_index % 2) == 1
+        return torch.where(
+            is_feedback == is_off_target,
+            self.weight.new_ones(self.edge_count),
+            -self.weight.new_ones(self.edge_count),
+        )
+
+    def uninhibited_sensory_drive(
+        self,
+        source: Tensor,
+        contribution: Tensor | None = None,
+        ais_threshold: Tensor | None = None,
+        neuron_weight: Tensor | None = None,
+    ) -> Tensor:
+        """Return uninhibited sensory drive per column normalized by feedback_input_scale."""
+        if contribution is None:
+            contribution = self.edge_contribution(source)
+        sensory_on_edge = (self.source_index < self.sensory_source_count) & (
+            (self.target_index % 2) == 0
+        )
+        sensory_drive = torch.zeros(
+            self.column_count,
+            dtype=source.dtype,
+            device=source.device,
+        )
+        sensory_drive.scatter_add_(
+            0,
+            self.target_index[sensory_on_edge] // 2,
+            contribution[sensory_on_edge],
+        )
+        if ais_threshold is not None:
+            on_threshold = ais_threshold[0::2]
+            activated = torch.relu(sensory_drive - on_threshold)
+        else:
+            activated = torch.relu(sensory_drive)
+        if neuron_weight is not None:
+            activated = activated * neuron_weight[0::2]
+        return activated / self.feedback_input_scale.to(activated.device).clamp_min(
+            1e-12
+        )
+
+    def balance_feedback(self, source_samples: Tensor | None = None) -> float:
+        """Align column feedback input scale to match sensory drive."""
+        feedback_edge = self.source_index >= self.sensory_source_count
+        if not torch.any(feedback_edge):
+            return 1.0
+        feedback_columns = self.source_index[feedback_edge] - self.sensory_source_count
+        column_weight_sum = self.weight.new_zeros(self.column_count)
+        column_weight_count = self.weight.new_zeros(self.column_count)
+        column_weight_sum.scatter_add_(0, feedback_columns, self.weight[feedback_edge])
+        column_weight_count.scatter_add_(
+            0, feedback_columns, torch.ones_like(self.weight[feedback_edge])
+        )
+        mean_feedback_weight = column_weight_sum / column_weight_count.clamp_min(1.0)
+        scale = torch.where(
+            column_weight_count > 0,
+            mean_feedback_weight.clamp_min(1e-12),
+            torch.ones_like(mean_feedback_weight),
+        )
+        self.feedback_input_scale = scale.to(self.weight.device)
+        self._initial_feedback_scale = float(scale.reciprocal().median().item())
+        return self._initial_feedback_scale
+
+    def calibrate_biases(
+        self,
+        sample_sources: Callable[[], Tensor] | Tensor,
+        quantile: float,
+    ) -> tuple[Tensor, Tensor]:
+        """Calibrate sensory thresholds and feedback gain using the provided source sampler."""
+        if not callable(sample_sources):
+            source_samples = sample_sources
+            sensory_samples = source_samples[:, : self.sensory_source_count]
+            sensory_threshold = torch.quantile(sensory_samples, quantile, dim=0)
+            sensory_edge = self.source_index < self.sensory_source_count
+            self.bias[sensory_edge] = (
+                self.weight[sensory_edge]
+                * sensory_threshold[self.source_index[sensory_edge]]
+            )
+            feedback_edge = self.source_index >= self.sensory_source_count
+            self.bias[feedback_edge] = 0.0
+            self.balance_feedback(source_samples)
+            feedback_threshold = torch.zeros(
+                self.column_count,
+                dtype=self.weight.dtype,
+                device=self.weight.device,
+            )
+            source_threshold = torch.cat([sensory_threshold, feedback_threshold], dim=0)
+            return source_samples, source_threshold
+
+        sensory_edge = self.source_index < self.sensory_source_count
+        feedback_edge = self.source_index >= self.sensory_source_count
+
+        self.bias[feedback_edge] = float("inf")
+        sensory_records = sample_sources()
+        sensory_samples = sensory_records[:, : self.sensory_source_count]
+        sensory_threshold = torch.quantile(sensory_samples, quantile, dim=0)
+        self.bias[sensory_edge] = (
+            self.weight[sensory_edge]
+            * sensory_threshold[self.source_index[sensory_edge]]
+        )
+        self.bias[feedback_edge] = 0.0
+        self.balance_feedback()
+
+        feedback_records = sample_sources()
+        feedback_samples = feedback_records[:, self.sensory_source_count :]
+        feedback_threshold = torch.zeros(
+            self.column_count,
+            dtype=self.weight.dtype,
+            device=self.weight.device,
+        )
+        source_samples = torch.cat([sensory_samples, feedback_samples], dim=1)
+        source_threshold = torch.cat([sensory_threshold, feedback_threshold], dim=0)
+        return source_samples, source_threshold
+
+    def normalize_inhibitory_balance(
+        self,
+        source_samples: Tensor,
+        edge_sign: Tensor,
+    ) -> float:
+        """For an opponent feedback layer, feedback scale is already balanced."""
+        if self._initial_feedback_scale != 1.0:
+            return self._initial_feedback_scale
+        return self.balance_feedback(source_samples)
