@@ -24,6 +24,7 @@ from experiments.moving_dot.deep import (
 from experiments.moving_dot.multi_dot_data import (
     MultiDotClip,
     MultiDotEmbeddingSpec,
+    MultiDotSceneOptions,
     MultiDotState,
     sample_multi_dot_clip,
 )
@@ -42,6 +43,7 @@ class MultiDotMetrics:
     count_mae: float
     velocity_accuracy: float
     velocity_mae: float
+    continuous_velocity_mae: float
     opacity_mae: float
     physics_accuracy: float
     feature_mae: float
@@ -152,6 +154,7 @@ def train(
     task_correction_budget: float,
     update_trunk_from_task: bool,
     seed: int,
+    scene_options: MultiDotSceneOptions = MultiDotSceneOptions(),
     start_observation: int = 0,
     generator: torch.Generator | None = None,
     progress_interval: int | None = None,
@@ -176,6 +179,7 @@ def train(
             minimum_dots=minimum_dots,
             maximum_dots=spec.max_dots,
             maximum_speed=spec.maximum_speed,
+            options=scene_options,
         )
         frames = clip.frames.to(model.device)
         model.begin_scene()
@@ -274,7 +278,7 @@ def _velocity_values(
     spec: MultiDotEmbeddingSpec,
     slot: int,
 ) -> Tensor:
-    start = 1 + 8 * slot + 2
+    start = 1 + spec.slot_size * slot + 4
     encoded = output[start : start + 4] * spec.maximum_speed
     return torch.stack([encoded[2] - encoded[3], encoded[0] - encoded[1]])
 
@@ -287,6 +291,7 @@ def evaluate(
     clips: int = 64,
     frame_count: int = 12,
     minimum_dots: int = 2,
+    scene_options: MultiDotSceneOptions = MultiDotSceneOptions(),
     rollout_horizon: int = 8,
     seed: int = 30_003,
 ) -> MultiDotMetrics:
@@ -303,6 +308,7 @@ def evaluate(
     count_error = 0.0
     velocity_correct = 0
     velocity_error = 0.0
+    continuous_velocity_error = 0.0
     velocity_count = 0
     opacity_error = 0.0
     opacity_count = 0
@@ -322,6 +328,7 @@ def evaluate(
             minimum_dots=minimum_dots,
             maximum_dots=spec.max_dots,
             maximum_speed=spec.maximum_speed,
+            options=scene_options,
         )
         frames = clip.frames.to(model.device)
         model.prime_state(frames[0])
@@ -361,7 +368,8 @@ def evaluate(
                 float(output[0].item()) * spec.max_dots - len(clip.states[frame_index])
             )
             for state, slot in zip(clip.states[frame_index], slots):
-                predicted_velocity = _velocity_values(output, spec, slot).round()
+                continuous_velocity = _velocity_values(output, spec, slot)
+                predicted_velocity = continuous_velocity.round()
                 desired_velocity = torch.tensor(
                     [state.row_velocity, state.column_velocity],
                     device=output.device,
@@ -372,13 +380,16 @@ def evaluate(
                 velocity_error += float(
                     (predicted_velocity - desired_velocity).abs().mean().item()
                 )
+                continuous_velocity_error += float(
+                    (continuous_velocity - desired_velocity).abs().mean().item()
+                )
                 velocity_count += 1
-                cursor = 1 + 8 * slot
+                cursor = 1 + spec.slot_size * slot
                 predicted_opacity = output[cursor + 1].clamp(0.0, 1.0)
                 desired_opacity = (state.intensity - 200) / 55.0
                 opacity_error += abs(float(predicted_opacity.item()) - desired_opacity)
                 opacity_count += 1
-                predicted_wraps = int(output[cursor + 6 : cursor + 8].argmax()) == 1
+                predicted_wraps = int(output[cursor + 8 : cursor + 10].argmax()) == 1
                 physics_correct += int(predicted_wraps == state.wraps)
                 physics_count += 1
 
@@ -402,12 +413,13 @@ def evaluate(
         persistence_mse=persistence_error / one_step_count,
         rollout_mse=rollout_error / rollout_count,
         rollout_persistence_mse=rollout_persistence / rollout_count,
-        bouncing_target_mae=rule_error[False] / rule_count[False],
-        wrapping_target_mae=rule_error[True] / rule_count[True],
+        bouncing_target_mae=rule_error[False] / max(rule_count[False], 1),
+        wrapping_target_mae=rule_error[True] / max(rule_count[True], 1),
         count_accuracy=count_correct / one_step_count,
         count_mae=count_error / one_step_count,
         velocity_accuracy=velocity_correct / velocity_count,
         velocity_mae=velocity_error / velocity_count,
+        continuous_velocity_mae=continuous_velocity_error / velocity_count,
         opacity_mae=opacity_error / opacity_count,
         physics_accuracy=physics_correct / physics_count,
         feature_mae=feature_error / feature_count,
@@ -420,7 +432,7 @@ def evaluate_preserving_state(
     model: DeepMovingDotPredictor,
     readout: LayerTapReadout,
     spec: MultiDotEmbeddingSpec,
-    **arguments: int,
+    **arguments: int | MultiDotSceneOptions,
 ) -> MultiDotMetrics:
     """Evaluate without disturbing temporal state inside a training clip."""
     saved_first_raw = model.previous_first_raw.clone()
@@ -448,6 +460,7 @@ def save_task_focus_animation(
     minimum_dots: int,
     task_correction_gain: float,
     seed: int,
+    scene_options: MultiDotSceneOptions = MultiDotSceneOptions(),
 ) -> str:
     """Visualize prediction and the first-layer request induced by task feedback."""
     cache = Path(path).parent / ".visualization-cache"
@@ -468,6 +481,7 @@ def save_task_focus_animation(
         minimum_dots=minimum_dots,
         maximum_dots=spec.max_dots,
         maximum_speed=spec.maximum_speed,
+        options=scene_options,
     )
     frames = clip.frames.to(model.device)
     feature_weight = spec.group_weights().to(model.device)
@@ -525,7 +539,9 @@ def save_task_focus_animation(
                 current.cpu(),
                 following.cpu(),
                 predicted.cpu(),
-                input_request.reshape(model.grid_size, model.grid_size).cpu(),
+                input_request[: model.pixel_count]
+                .reshape(model.grid_size, model.grid_size)
+                .cpu(),
                 (following - current).cpu(),
                 record.predicted_delta.cpu(),
                 (following - current).abs().cpu(),
@@ -585,6 +601,14 @@ def main() -> None:
     parser.add_argument("--minimum-dots", type=int, default=2)
     parser.add_argument("--maximum-dots", type=int, default=6)
     parser.add_argument("--maximum-speed", type=int, default=3)
+    parser.add_argument("--fixed-intensity", action="store_true")
+    parser.add_argument(
+        "--boundary-mode",
+        choices=("mixed", "reflect", "wrap"),
+        default="mixed",
+    )
+    parser.add_argument("--fixed-velocities", action="store_true")
+    parser.add_argument("--disallow-overlaps", action="store_true")
     parser.add_argument("--frame-count", type=int, default=12)
     parser.add_argument(
         "--hidden-size",
@@ -693,10 +717,21 @@ def main() -> None:
         parser.error("--output-connectivity must be in (0, 1]")
     if args.input_connectivity is not None and not (0 < args.input_connectivity <= 1):
         parser.error("--input-connectivity must be in (0, 1]")
+    if args.fixed_velocities and args.maximum_dots > 2:
+        parser.error("--fixed-velocities supports at most two dots")
+    scene_options = MultiDotSceneOptions(
+        fixed_intensity=args.fixed_intensity,
+        boundary_mode=args.boundary_mode,
+        fixed_velocities=args.fixed_velocities,
+        allow_overlaps=not args.disallow_overlaps,
+    )
     if args.load_checkpoint:
         checkpoint = load_experiment_checkpoint(args.load_checkpoint)
-        if checkpoint.get("format_version") != 1:
-            raise ValueError("Unsupported experiment checkpoint format")
+        if checkpoint.get("format_version") != 2:
+            raise ValueError(
+                "Checkpoint predates the position-aware Purkinje embedding and "
+                "cannot continue with the changed embedding"
+            )
         model = checkpoint["model"]
         readout = checkpoint["readout"]
         spec = checkpoint["spec"]
@@ -722,9 +757,19 @@ def main() -> None:
             "minimum_dendritic_gain_ratio",
             "maximum_dendritic_gain_ratio",
             "output_from_all_hidden",
+            "fixed_intensity",
+            "boundary_mode",
+            "fixed_velocities",
+            "disallow_overlaps",
         ):
             if name in saved_arguments:
                 setattr(args, name, saved_arguments[name])
+        scene_options = MultiDotSceneOptions(
+            fixed_intensity=args.fixed_intensity,
+            boundary_mode=args.boundary_mode,
+            fixed_velocities=args.fixed_velocities,
+            allow_overlaps=not args.disallow_overlaps,
+        )
         if (
             "minimum_ais_gain_ratio" not in saved_arguments
             and "minimum_homeostatic_gain_ratio" in saved_arguments
@@ -757,6 +802,7 @@ def main() -> None:
         spec = MultiDotEmbeddingSpec(
             max_dots=args.maximum_dots,
             maximum_speed=args.maximum_speed,
+            grid_size=args.grid_size,
         )
         hidden_sides = contracting_hidden_sides(
             args.grid_size,
@@ -808,6 +854,7 @@ def main() -> None:
                 minimum_dots=args.minimum_dots,
                 maximum_dots=args.maximum_dots,
                 maximum_speed=args.maximum_speed,
+                options=scene_options,
             )
             for _ in range(32)
         ]
@@ -848,6 +895,7 @@ def main() -> None:
             clips=args.evaluation_clips,
             frame_count=args.frame_count,
             minimum_dots=args.minimum_dots,
+            scene_options=scene_options,
         )
         maturation = MaturationGate()
         plateau = PlateauDetector()
@@ -865,7 +913,7 @@ def main() -> None:
         save_experiment_checkpoint(
             output_path,
             {
-                "format_version": 1,
+                "format_version": 2,
                 "model": model,
                 "readout": readout,
                 "spec": spec,
@@ -886,6 +934,7 @@ def main() -> None:
             clips=args.progress_evaluation_clips,
             frame_count=args.frame_count,
             minimum_dots=args.minimum_dots,
+            scene_options=scene_options,
         )
         granule_score = 1.0 - (progress.residual_mse / progress.persistence_mse)
         purkinje_accuracy = 1.0 - progress.feature_mae
@@ -927,6 +976,7 @@ def main() -> None:
             observations=args.observations,
             frame_count=args.frame_count,
             minimum_dots=args.minimum_dots,
+            scene_options=scene_options,
             task_samples=args.task_samples,
             task_correction_budget=args.task_correction_budget,
             update_trunk_from_task=not args.frozen_task_boundary,
@@ -965,6 +1015,7 @@ def main() -> None:
         clips=args.evaluation_clips,
         frame_count=args.frame_count,
         minimum_dots=args.minimum_dots,
+        scene_options=scene_options,
     )
     persistence_gain = 1.0 - metrics.residual_mse / metrics.persistence_mse
     feature_accuracy = 1.0 - metrics.feature_mae
@@ -985,6 +1036,7 @@ def main() -> None:
     print(f"Count MAE:              {metrics.count_mae:.3f}")
     print(f"Velocity accuracy:      {metrics.velocity_accuracy:.1%}")
     print(f"Velocity MAE:           {metrics.velocity_mae:.3f}")
+    print(f"Continuous velocity MAE:{metrics.continuous_velocity_mae:>8.3f}")
     print(f"Opacity MAE:            {metrics.opacity_mae:.3f}")
     print(f"Physics accuracy:       {metrics.physics_accuracy:.1%}")
     print(f"Purkinje accuracy:      {feature_accuracy:.1%}")
@@ -995,6 +1047,7 @@ def main() -> None:
         f"count-mae={initial.count_mae:.3f} "
         f"velocity={initial.velocity_accuracy:.1%} "
         f"velocity-mae={initial.velocity_mae:.3f} "
+        f"continuous-velocity-mae={initial.continuous_velocity_mae:.3f} "
         f"opacity-mae={initial.opacity_mae:.3f} "
         f"physics={initial.physics_accuracy:.1%} "
         f"feature-accuracy={1.0 - initial.feature_mae:.1%}"
@@ -1061,6 +1114,7 @@ def main() -> None:
             task_correction_gain=args.task_correction_budget
             / max(args.task_samples, 1),
             seed=args.seed + 40_000,
+            scene_options=scene_options,
         )
         print(f"Task focus animation:   {path}")
 

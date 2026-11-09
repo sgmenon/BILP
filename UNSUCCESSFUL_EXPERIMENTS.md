@@ -464,6 +464,35 @@ uses the fast/slow ratio as a bounded multiplier on correction-gated threshold
 plasticity. It rejects only using activity mismatch itself as a continuously
 integrated task-independent actuator.
 
+## Diffuse Purkinje embedding feedback into granule cells
+
+A position-aware task embedding was delayed by one cycle and projected
+globally into the first granule map. This was a deliberately coarse model of
+external contextual feedback, not a claim that Purkinje cells directly
+innervate granule cells. The hypothesis was that previous object position and
+velocity could preserve dot identity.
+
+Without feedback, the matched side-50 model reached `76.7%` granule score,
+`83.0%` Purkinje-like accuracy, `98.1%` count accuracy, and `11.0%` hidden
+activity after 20,000 observations. A 0.2% projection preserved the granule
+score and raised Purkinje-like accuracy to `84.1%`, but reduced count accuracy
+to `93.1%` and left velocity at `0%`.
+
+A 2% projection degraded the working predictor: bounded feedback produced
+`72.6%` granule score and `21.9%` hidden activity. Recurrent biases were then
+initialized from random 85th–95th percentiles of open-loop predicted
+embeddings. This correctly produced `10.1%` initial edge activity and only
+`0.04` mean active recurrent fan-in, but the final result remained `72.3%`
+granule score, `21.9%` hidden activity, and `0%` velocity. Continuous velocity
+MAE was `0.751`, indistinguishable from the zero predictor's `0.750`.
+
+A calibrated 20% saturation run reached only `12.0%` granule score and `45.6%`
+hidden activity at 5,000 observations and was terminated. Direct diffuse
+feedback was removed. The experiment indicates that context should select
+which spatial evidence enters persistent object slots rather than perturbing
+the granule predictor globally. A recurrent attention or object-file pathway
+remains a separate design.
+
 ## Related references
 
 - Evci, U. et al. (2020). [Rigging the Lottery: Making All Tickets

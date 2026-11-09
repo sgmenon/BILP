@@ -9,6 +9,7 @@ from experiments.common.checkpoints import (
 from experiments.moving_dot.deep import DeepMovingDotPredictor
 from experiments.moving_dot.multi_dot_data import (
     MultiDotEmbeddingSpec,
+    MultiDotSceneOptions,
     MultiDotState,
     advance_dot,
     frame_from_dots,
@@ -53,6 +54,54 @@ def test_scene_has_variable_intensity_unique_speeds_and_both_rules() -> None:
         ]
 
 
+def test_single_dot_control_uses_requested_fixed_scene_factors() -> None:
+    clip = sample_multi_dot_clip(
+        torch.Generator().manual_seed(4),
+        frame_count=8,
+        minimum_dots=1,
+        maximum_dots=1,
+        maximum_speed=1,
+        options=MultiDotSceneOptions(
+            fixed_intensity=True,
+            boundary_mode="reflect",
+            fixed_velocities=True,
+            allow_overlaps=False,
+        ),
+    )
+
+    assert all(len(states) == 1 for states in clip.states)
+    assert clip.states[0][0].intensity == 255
+    assert not clip.states[0][0].wraps
+    assert (
+        clip.states[0][0].row_velocity,
+        clip.states[0][0].column_velocity,
+    ) == (0, 1)
+
+
+def test_two_dot_control_can_exclude_overlap() -> None:
+    clip = sample_multi_dot_clip(
+        torch.Generator().manual_seed(9),
+        frame_count=12,
+        minimum_dots=2,
+        maximum_dots=2,
+        maximum_speed=1,
+        options=MultiDotSceneOptions(
+            fixed_intensity=True,
+            boundary_mode="reflect",
+            fixed_velocities=True,
+            allow_overlaps=False,
+        ),
+    )
+
+    assert {
+        (state.row_velocity, state.column_velocity) for state in clip.states[0]
+    } == {(0, 1), (1, 0)}
+    assert all(
+        len({(state.row, state.column) for state in states}) == 2
+        for states in clip.states
+    )
+
+
 def test_overlapping_dots_use_maximum_intensity() -> None:
     frame = frame_from_dots(
         (
@@ -83,7 +132,7 @@ def test_dots_pass_through_each_other_without_changing_velocity() -> None:
     ]
 
 
-def test_embedding_contains_count_opacity_velocity_and_physics() -> None:
+def test_embedding_contains_count_appearance_position_velocity_and_physics() -> None:
     spec = MultiDotEmbeddingSpec(max_dots=3, maximum_speed=3)
     states = (
         MultiDotState(1, 2, -2, 3, 255, False),
@@ -95,15 +144,15 @@ def test_embedding_contains_count_opacity_velocity_and_physics() -> None:
     assert values.shape == (spec.output_size,)
     assert values[0] == 2 / 3
     assert torch.allclose(
-        values[1:9],
-        torch.tensor([1.0, 1.0, 1.0, 0.0, 0.0, 2 / 3, 1.0, 0.0]),
+        values[1:11],
+        torch.tensor([1.0, 1.0, 2 / 15, 1 / 15, 1.0, 0.0, 0.0, 2 / 3, 1.0, 0.0]),
     )
     assert torch.allclose(
-        values[9:17],
-        torch.tensor([1.0, 0.0, 0.0, 1 / 3, 1 / 3, 0.0, 0.0, 1.0]),
+        values[11:21],
+        torch.tensor([1.0, 0.0, 4 / 15, 3 / 15, 0.0, 1 / 3, 1 / 3, 0.0, 0.0, 1.0]),
     )
-    assert valid[17]
-    assert not valid[18]
+    assert valid[21]
+    assert not valid[22]
 
 
 def test_embedding_assignment_is_permutation_invariant() -> None:
@@ -111,8 +160,8 @@ def test_embedding_assignment_is_permutation_invariant() -> None:
     first = MultiDotState(1, 2, -2, 3, 255, False)
     second = MultiDotState(3, 4, 1, -1, 200, True)
     prediction = torch.zeros(spec.output_size)
-    prediction[1:9] = spec._object_tensor(second, spec.maximum_speed)
-    prediction[9:17] = spec._object_tensor(first, spec.maximum_speed)
+    prediction[1:11] = spec._object_tensor(second)
+    prediction[11:21] = spec._object_tensor(first)
 
     forward, forward_valid = spec.target((first, second), prediction)
     reversed_target, reversed_valid = spec.target((second, first), prediction)

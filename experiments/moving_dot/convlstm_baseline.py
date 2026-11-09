@@ -130,13 +130,15 @@ def structured_embedding_loss(
 ) -> Tensor:
     """Balance semantic groups and sparse signed velocity classes."""
     appearance_indices = []
+    position_indices = []
     velocity_indices = []
     physics_indices = []
     for slot in range(spec.max_dots):
-        cursor = 1 + 8 * slot
+        cursor = 1 + spec.slot_size * slot
         appearance_indices.extend((cursor, cursor + 1))
-        velocity_indices.extend(range(cursor + 2, cursor + 6))
-        physics_indices.extend((cursor + 6, cursor + 7))
+        position_indices.extend((cursor + 2, cursor + 3))
+        velocity_indices.extend(range(cursor + 4, cursor + 8))
+        physics_indices.extend((cursor + 8, cursor + 9))
 
     def masked_mean(value: Tensor, indices: list[int]) -> Tensor:
         selected_valid = valid[:, indices]
@@ -147,6 +149,7 @@ def structured_embedding_loss(
     square_error = (prediction - target).square()
     count_loss = square_error[:, 0].mean()
     appearance_loss = masked_mean(square_error, appearance_indices)
+    position_loss = masked_mean(square_error, position_indices)
     velocity_bce = nn.functional.binary_cross_entropy(
         prediction[:, velocity_indices],
         target[:, velocity_indices],
@@ -169,7 +172,9 @@ def structured_embedding_loss(
     physics_loss = (physics_bce * physics_valid).sum() / physics_valid.sum().clamp_min(
         1
     )
-    return (count_loss + appearance_loss + velocity_loss + physics_loss) / 4
+    return (
+        count_loss + appearance_loss + position_loss + velocity_loss + physics_loss
+    ) / 5
 
 
 def train(
@@ -261,7 +266,7 @@ class ConvLSTMMetrics:
 
 
 def _velocity(output: Tensor, spec: MultiDotEmbeddingSpec, slot: int) -> Tensor:
-    start = 1 + 8 * slot + 2
+    start = 1 + spec.slot_size * slot + 4
     encoded = output[start : start + 4] * spec.maximum_speed
     return torch.stack([encoded[2] - encoded[3], encoded[0] - encoded[1]])
 
@@ -340,12 +345,12 @@ def evaluate(
                     .item()
                 )
                 velocity_count += 1
-                cursor = 1 + 8 * slot
+                cursor = 1 + spec.slot_size * slot
                 opacity_error += abs(
                     float(embedding[cursor + 1].item()) - (dot.intensity - 200) / 55.0
                 )
                 opacity_count += 1
-                predicted_wraps = int(embedding[cursor + 6 : cursor + 8].argmax()) == 1
+                predicted_wraps = int(embedding[cursor + 8 : cursor + 10].argmax()) == 1
                 physics_correct += int(predicted_wraps == dot.wraps)
                 physics_count += 1
     return ConvLSTMMetrics(
@@ -380,6 +385,7 @@ def main() -> None:
     spec = MultiDotEmbeddingSpec(
         max_dots=args.maximum_dots,
         maximum_speed=args.maximum_speed,
+        grid_size=args.grid_size,
     )
     model = parameter_matched_model(
         target_parameters=args.target_parameters,

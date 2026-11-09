@@ -41,8 +41,8 @@ def test_parameter_matching_selects_nearest_channel_count() -> None:
 
 def test_convlstm_training_updates_parameters() -> None:
     torch.manual_seed(3)
-    model = MultiDotConvLSTM(hidden_channels=2, embedding_size=17)
-    spec = MultiDotEmbeddingSpec(max_dots=2, maximum_speed=1)
+    spec = MultiDotEmbeddingSpec(max_dots=2, maximum_speed=1, grid_size=8)
+    model = MultiDotConvLSTM(hidden_channels=2, embedding_size=spec.output_size)
     before = [parameter.detach().clone() for parameter in model.parameters()]
 
     completed = train(

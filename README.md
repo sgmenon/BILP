@@ -1,7 +1,7 @@
 # Backout Backprop
 
-Backout Backprop is a computational hypothesis for how a cerebellum-inspired
-network could learn continuously from local biological mechanisms. It is a
+Backout Backprop is a computational hypothesis for how a biologically inspired
+network could learn continuously from local mechanisms. It is a
 different neural-network paradigm rather than an argument that
 backpropagation should be discarded. The implementation asks whether sparse
 prediction can be learned without automatic differentiation, a separate
@@ -268,13 +268,17 @@ The multi-dot embedding contains:
 
 - normalized object count;
 - object presence and opacity;
+- normalized horizontal and vertical position;
 - signed row and column velocity;
 - reflecting or wrapping boundary behavior.
 
 Object slots are unordered. Minimum-cost assignment matches predicted slots
-to target dots before correction. The readout is called Purkinje-like because
-it is a broad task-sensitive projection from predictive features. It is not
-an anatomical model of a Purkinje cell or cerebellar circuit.
+to target dots before correction. Position makes identity through time
+observable to a future context mechanism, while velocity can disambiguate dots
+that meet or cross. The current model does not feed the embedding diffusely
+back into the granule predictor. The readout is called Purkinje-like because
+it is a broad task-sensitive projection from predictive features; it is not
+an anatomical model of one Purkinje cell.
 
 ## Local learning rule
 
@@ -821,6 +825,73 @@ second. Rollout remained catastrophically below persistence (`-406.6%` for
 one layer and `-392.6%` with the skip), and velocity remained `0%`. Width
 therefore supplied one-step representational capacity, but neither width nor
 the extra nonlinear map supplied temporal state.
+
+Increasing the one-layer side from 100 to 200 created 80,000 temporal granule
+outputs. Output connectivity was reduced again from 4% to 1%, preserving
+roughly the same active output fan-in. The side-100 base weight gain of `0.1`
+became unstable after about 4,000 observations, despite the preserved fan-in.
+A width-scaled gain of `0.025` was stable and plateaued at `78.1%`; an
+intermediate `0.05` plateaued at `77.4%`. Their best progress probes were
+`79.1%` and `79.6%`, both below side 100's `82.3%`.
+
+Side 200 therefore supplies no measured accuracy benefit on this task and
+requires a smaller absolute correction gain. Its stable run processed about
+`11.8` observations per second, versus `29.25` for side 100. Wider remains a
+capacity and possible generalization hypothesis, not a monotonic accuracy
+rule; side 100 is the current practical point for this benchmark.
+
+### What makes the two-dot task difficult
+
+The one-dot and two-dot results are not a pure object-count comparison. The
+original one-dot task has one fixed-intensity pixel, unit-speed motion, and
+reflection. The two-dot task adds independently sampled directions, axial and
+diagonal motion, variable intensity, possible occlusion, and two boundary
+rules. Its spatial weights are local but location-specific, so it cannot reuse
+a learned motion feature everywhere as a convolution would.
+
+A 20,000-observation screen added these factors in stages while holding the
+one-layer side-50 trunk, seed, and learning parameters fixed:
+
+- one fixed-intensity dot with fixed initial velocity and reflection: `99.1%`
+  granule score;
+- two such dots: `92.6%`;
+- randomized axial/diagonal velocities and directions: `75.6%`;
+- variable intensity: `73.9%`;
+- allowing overlap with maximum-intensity rendering: `74.0%`;
+- mixed reflection and wrapping: `68.4%`.
+
+These are early matched trajectories, not claims about steady-state ceilings.
+They nevertheless isolate the dominant immediate cost: motion diversity
+caused a 17-point drop, larger than the 6.5-point cost of adding the second
+fixed-motion dot. Variable intensity was a smaller cost, overlap was
+indistinguishable at this observation budget, and mixed boundary physics cost
+another 5.6 points. This explains why merely adding parameters did not recover
+one-dot accuracy: the harder task asks location-specific paths to cover many
+more motion and transition cases.
+
+All six Purkinje-like readouts still reported `0%` exact velocity accuracy.
+Even the fixed-velocity controls decoded zero velocity, with the exact
+zero-predictor MAE (`0.5` for the fixed axial controls and `0.75` after adding
+one diagonal motion). Granule accuracy is therefore not the only missing
+ingredient. The present ten-neuron task tap and its temporal-difference output
+have not formed an effective velocity pathway even when the predictive trunk
+is `99.1%` better than persistence.
+
+Increasing the tap from 10 to 25 and 50 neurons tested whether this was only a
+Purkinje-width bottleneck. On the fixed one-dot control, all three trunks
+reached about `99.1–99.2%`. Wider taps substantially improved the aggregate
+task embedding: Purkinje accuracy rose from `66.4%` to `76.8%` and `82.8%`,
+and count accuracy rose from `63.1%` to `93.8%` and `100%`. Velocity,
+however, remained exactly `0%` with a rounded velocity MAE of `0.5` in every
+case. More task neurons help static feature capacity but do not by themselves
+repair the temporal pathway.
+
+Diffuse embedding-to-granule recurrence was tested and removed because it
+degraded the working predictor without producing velocity. Its initialization
+controls and quantitative results are retained in
+`UNSUCCESSFUL_EXPERIMENTS.md`. Future context work should preserve the granule
+predictor and use previous object slots to select spatial evidence inside the
+Purkinje-like pathway.
 
 The result also reveals a major unresolved trade-off: autoregressive rollout
 is much worse than persistence and velocity remains `0%`. The shallow model
