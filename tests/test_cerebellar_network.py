@@ -1,0 +1,172 @@
+"""Unit tests for the modular cerebellar predictive network."""
+
+import torch
+
+from experiments.moving_dot.cerebellar_network import (
+    CerebellarMovingDotPredictor,
+    TwoInputComparatorLayer,
+)
+from experiments.moving_dot.shallow import sample_trajectory
+
+
+def test_two_input_comparator_layer_computes_opponent_discrepancies() -> None:
+    generator = torch.Generator().manual_seed(42)
+    comparator = TwoInputComparatorLayer(stream_size=3, generator=generator)
+    comparator.weight.fill_(1.0)
+    comparator.bias.zero_()
+
+    stream_a = torch.tensor([1.0, 0.5, 2.0])
+    stream_b = torch.tensor([0.2, 0.8, 2.0])
+
+    # Target pairs:
+    # ON_k: a_k - b_k
+    # OFF_k: b_k - a_k
+    target, _ = comparator.forward(stream_a, stream_b)
+    # k=0: 1.0 - 0.2 = 0.8 (ON=0.8, OFF=0.0)
+    # k=1: 0.5 - 0.8 = -0.3 (ON=0.0, OFF=0.3)
+    # k=2: 2.0 - 2.0 = 0.0 (ON=0.0, OFF=0.0)
+    expected = torch.tensor([0.8, 0.0, 0.0, 0.3, 0.0, 0.0])
+    assert torch.allclose(target, expected, atol=1e-5)
+
+
+def test_cerebellar_network_forward_block_shapes() -> None:
+    grid_size = 3
+    model = CerebellarMovingDotPredictor(
+        grid_size=grid_size,
+        embedding_size=16,
+        granule_size=32,
+    )
+    frame = torch.rand(grid_size, grid_size)
+    model.prime_state(frame)
+    next_frame = torch.rand(grid_size, grid_size)
+    record = model.forward(next_frame)
+
+    assert record.velocity_l0.shape == (2 * 9,)
+    assert record.acceleration_l1.shape == (4 * 9,)
+    assert record.comparator_lfb.shape == (4 * 9,)
+    assert record.embedding_l2.shape == (16,)
+    assert record.granule_lg.shape == (32,)
+    assert record.purkinje_lp.shape == (2 * 9,)
+    assert record.predicted_velocity_l0.shape == (2 * 9,)
+
+
+def test_discrete_time_purkinje_feedback_delay() -> None:
+    grid_size = 2
+    model = CerebellarMovingDotPredictor(grid_size=grid_size)
+    frame_0 = torch.tensor([[0.1, 0.2], [0.3, 0.4]])
+    frame_1 = torch.tensor([[0.5, 0.2], [0.8, 0.4]])
+    frame_2 = torch.tensor([[0.9, 0.1], [0.2, 0.6]])
+
+    model.prime_state(frame_0)
+    assert torch.equal(model.previous_lp, torch.zeros_like(model.previous_lp))
+
+    record_1 = model.forward(frame_1)
+    lp_1 = record_1.purkinje_lp.clone()
+    assert torch.equal(model.previous_lp, lp_1)
+
+    record_2 = model.forward(frame_2)
+    # Lfb at step 2 must have received lp_1 from step 1
+    # Check that comparator forward used previous_lp = lp_1
+    expected_lfb, _ = model.lfb.forward(record_2.velocity_l0, lp_1)
+    assert torch.allclose(record_2.comparator_lfb, expected_lfb)
+
+
+def test_self_supervised_correction_and_cerebellar_isolation() -> None:
+    grid_size = 2
+    model = CerebellarMovingDotPredictor(grid_size=grid_size)
+    frame_0 = torch.tensor([[0.1, 0.2], [0.3, 0.4]])
+    frame_1 = torch.tensor([[0.5, 0.2], [0.8, 0.4]])
+    frame_2 = torch.tensor([[0.9, 0.1], [0.2, 0.6]])
+
+    model.prime_state(frame_0)
+    record_1 = model.forward(frame_1)
+    record_2 = model.forward(frame_2)
+
+    l2_weight_before = model.l2.weight.clone()
+    l2_bias_before = model.l2.bias.clone()
+    lp_weight_before = model.lp.weight.clone()
+
+    observed_next_velocity = record_2.velocity_l0
+    loss = model.correct(record_1, observed_next_velocity)
+    assert loss >= 0.0
+
+    # Lp weights should be updated by the error
+    assert not torch.equal(model.lp.weight, lp_weight_before)
+
+    # Cerebellar isolation: L2 weights and biases must NOT be mutated by granule/purkinje error
+    assert torch.equal(model.l2.weight, l2_weight_before)
+    assert torch.equal(model.l2.bias, l2_bias_before)
+
+
+def test_sequential_scene_calibration() -> None:
+    grid_size = 3
+    model = CerebellarMovingDotPredictor(
+        grid_size=grid_size,
+        embedding_size=8,
+        granule_size=16,
+    )
+    generator = torch.Generator().manual_seed(99)
+    scenes = [
+        torch.stack(sample_trajectory(generator, grid_size, 5), dim=0) for _ in range(4)
+    ]
+    model.calibrate(scenes, quantile=0.8)
+
+    for layer in model.layers:
+        assert torch.all(torch.isfinite(layer.bias))
+        assert torch.all(torch.isfinite(layer.weight))
+        assert torch.all(layer.bias >= 0.0)
+
+
+def test_cerebellar_network_sparse_connectivity_ratio() -> None:
+    grid_size = 3
+    model_dense = CerebellarMovingDotPredictor(
+        grid_size=grid_size,
+        embedding_size=16,
+        granule_size=32,
+        connectivity_ratio=1.0,
+    )
+    model_sparse = CerebellarMovingDotPredictor(
+        grid_size=grid_size,
+        embedding_size=16,
+        granule_size=32,
+        connectivity_ratio=0.3,
+    )
+
+    # Sparse granule layer should have strictly fewer edges than dense
+    assert model_sparse.lg.edge_count < model_dense.lg.edge_count
+    assert model_sparse.lg.edge_count > 0
+
+    frame = torch.rand(grid_size, grid_size)
+    model_sparse.prime_state(frame)
+    next_frame = torch.rand(grid_size, grid_size)
+    record = model_sparse.forward(next_frame)
+    assert record.granule_lg.shape == (32,)
+    assert record.predicted_velocity_l0.shape == (2 * 9,)
+
+
+def test_cerebellar_sweep_trial_runner() -> None:
+    from experiments.moving_dot.cerebellar_sweep import TrialConfig, run_trial
+
+    config = TrialConfig(
+        grid_size=2,
+        embedding_size=8,
+        granule_size=16,
+        connectivity_ratio=0.5,
+        bias_proportional_gain=1e-3,
+        bias_integral_gain=1e-4,
+        weight_learning_rate=0.05,
+        calibration_scenes=4,
+        calibration_frames=4,
+    )
+    summary, history = run_trial(
+        config,
+        observations=50,
+        eval_interval=25,
+        trajectory_length=6,
+        verbose=False,
+    )
+    assert len(history) == 3  # step 0, 25, 50
+    assert "final_gain_percent" in summary
+    assert "peak_gain_percent" in summary
+    assert summary["embedding_size"] == 8
+    assert summary["granule_size"] == 16

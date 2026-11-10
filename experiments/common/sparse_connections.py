@@ -23,6 +23,7 @@ class SparseConnectionLayer:
         weight_high: float = 0.20,
         bias_low: float,
         bias_high: float,
+        connectivity_ratio: float = 1.0,
     ) -> None:
         self.source_count = source_count
         self.target_count = target_count
@@ -39,6 +40,23 @@ class SparseConnectionLayer:
         )
         self.weight.requires_grad_(False)
         self.bias.requires_grad_(False)
+        if connectivity_ratio < 1.0:
+            keep = torch.rand(edge_count, generator=generator) < connectivity_ratio
+            # Guarantee every target has at least one incoming connection
+            has_edge = torch.zeros(target_count, dtype=torch.bool)
+            has_edge.scatter_(0, self.target_index[keep], True)
+            if not has_edge.all():
+                orphaned = torch.nonzero(~has_edge).squeeze(-1)
+                for tgt in orphaned:
+                    tgt_mask = torch.nonzero(self.target_index == tgt).squeeze(-1)
+                    if tgt_mask.numel() > 0:
+                        chosen = tgt_mask[
+                            torch.randint(
+                                0, tgt_mask.numel(), (1,), generator=generator
+                            )
+                        ]
+                        keep[chosen] = True
+            self.filter_edges(keep)
 
     @property
     def edge_count(self) -> int:
@@ -256,6 +274,20 @@ class OpponentFeedbackLayer(SparseConnectionLayer):
             self.weight.new_ones(self.edge_count),
             -self.weight.new_ones(self.edge_count),
         )
+
+    def forward(self, source: Tensor) -> tuple[Tensor, Tensor]:
+        """Compute opponent forward activation taking edge signs into account."""
+        contribution = self.edge_contribution(source)
+        active = contribution > 0
+        edge_sign = self.edge_sign()
+        integrated = torch.zeros(
+            self.target_count,
+            dtype=source.dtype,
+            device=source.device,
+        )
+        integrated.scatter_add_(0, self.target_index, edge_sign * contribution)
+        target = torch.relu(integrated)
+        return target, active
 
     def uninhibited_sensory_drive(
         self,
