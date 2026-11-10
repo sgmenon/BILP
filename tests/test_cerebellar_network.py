@@ -1,4 +1,6 @@
-"""Unit tests for the modular cerebellar predictive network."""
+from __future__ import annotations
+
+from pathlib import Path
 
 import torch
 
@@ -170,3 +172,28 @@ def test_cerebellar_sweep_trial_runner() -> None:
     assert "peak_gain_percent" in summary
     assert summary["embedding_size"] == 8
     assert summary["granule_size"] == 16
+
+
+def test_generate_prediction_gif(tmp_path: Path) -> None:
+    from pathlib import Path
+
+    from experiments.moving_dot.cerebellar_visualization import generate_prediction_gif
+
+    grid_size = 2
+    model = CerebellarMovingDotPredictor(
+        grid_size=grid_size,
+        embedding_side=2,
+        granule_side=3,
+    )
+    generator = torch.Generator().manual_seed(42)
+    trajectory = sample_trajectory(generator, grid_size, 4)
+
+    gif_file = tmp_path / "test.gif"
+    result_path = generate_prediction_gif(
+        model,
+        trajectory,
+        gif_file,
+        duration_ms=100,
+    )
+    assert result_path.exists()
+    assert result_path.stat().st_size > 0

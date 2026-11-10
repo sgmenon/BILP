@@ -189,19 +189,21 @@ class CerebellarMovingDotPredictor:
 
         generator = torch.Generator().manual_seed(seed)
 
-        # L0: Velocity layer (raw frame -> ON/OFF velocity pairs)
+        # L0: Velocity layer (raw frame -> ON/OFF velocity pairs, channel-local)
         self.l0 = OpponentFeedbackLayer(
             sensory_source_count=self.pixel_count,
             column_count=self.pixel_count,
             generator=generator,
+            channel_local=True,
         )
         self.l0_size = 2 * self.pixel_count
 
-        # L1: Acceleration layer (velocity L0 -> ON/OFF acceleration pairs)
+        # L1: Acceleration layer (velocity L0 -> ON/OFF acceleration pairs, channel-local)
         self.l1 = OpponentFeedbackLayer(
             sensory_source_count=self.l0_size,
             column_count=self.l0_size,
             generator=generator,
+            channel_local=True,
         )
         self.l1_size = 2 * self.l0_size
 
@@ -353,6 +355,26 @@ class CerebellarMovingDotPredictor:
             granule_lg=lg_out,
             purkinje_lp=lp_out,
             predicted_velocity_l0=predicted_velocity,
+        )
+
+    def predict_next_frame(
+        self,
+        current_frame: Tensor,
+        predicted_velocity_l0: Tensor,
+    ) -> Tensor:
+        """Reconstruct the predicted next sensory image frame from velocity prediction.
+
+        predicted_delta = ON - OFF (scaled back to sensory range)
+        x̂[t+1] = clamp(x[t] + predicted_delta, 0, 1)
+        """
+        pairs = predicted_velocity_l0.reshape(self.pixel_count, 2)
+        scale = max(float(self.l0.weight.mean().item()), 1e-6)
+        predicted_delta = (pairs[:, 0] - pairs[:, 1]) / scale
+        flat_curr = current_frame.flatten().to(predicted_velocity_l0.device)
+        return (
+            (flat_curr + predicted_delta)
+            .clamp(0.0, 1.0)
+            .view(self.grid_size, self.grid_size)
         )
 
     def correct(
@@ -528,14 +550,13 @@ class CerebellarMovingDotPredictor:
         self.l2.calibrate_biases(lambda: l2_tensor, quantile)
         self.l2.normalize_active_fan_in(l2_tensor)
 
-        # 4. Calibrate Lg (Granule expansion: high quantile for sparse representations)
+        # 4. Calibrate Lg (Granule expansion)
         lg_samples: list[Tensor] = []
         for s in l2_tensor:
             l2_out, _ = self.l2.forward(s)
             lg_samples.append(l2_out)
         lg_tensor = torch.stack(lg_samples)
-        granule_sparse_quantile = max(0.85, quantile)
-        self.lg.calibrate_biases(lambda: lg_tensor, granule_sparse_quantile)
+        self.lg.calibrate_biases(lambda: lg_tensor, quantile)
         self.lg.normalize_active_fan_in(lg_tensor)
 
         # 5. Calibrate Lp

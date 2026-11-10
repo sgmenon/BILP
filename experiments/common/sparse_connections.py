@@ -215,6 +215,7 @@ class OpponentFeedbackLayer(SparseConnectionLayer):
         weight_high: float = 0.20,
         bias_low: float = 0.005,
         bias_high: float = 0.02,
+        channel_local: bool = False,
         local_connectivity_fraction: float | None = None,
         local_connectivity_scope: str = "hidden",
     ) -> None:
@@ -236,9 +237,17 @@ class OpponentFeedbackLayer(SparseConnectionLayer):
         bias_pairs = self.bias.view(column_count, 2, source_count)
         weight_pairs[:, 1, :].copy_(weight_pairs[:, 0, :])
         bias_pairs[:, 1, :].copy_(bias_pairs[:, 0, :])
-        sensory_keep = self.source_index < sensory_source_count
+        col_target = self.target_index // 2
+        col_source_sensory = self.source_index
+        col_source_feedback = self.source_index - sensory_source_count
+        if channel_local and sensory_source_count == column_count:
+            sensory_keep = (self.source_index < sensory_source_count) & (
+                col_source_sensory == col_target
+            )
+        else:
+            sensory_keep = self.source_index < sensory_source_count
         feedback_keep = (self.source_index >= sensory_source_count) & (
-            (self.source_index - sensory_source_count) == (self.target_index // 2)
+            col_source_feedback == col_target
         )
         self.filter_edges(sensory_keep | feedback_keep)
         self.feedback_input_scale = torch.ones(column_count)
