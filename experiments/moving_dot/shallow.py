@@ -18,65 +18,15 @@ from torch import Tensor
 
 from experiments.common.adaptive_correction import PICorrection
 from experiments.common.sparse_connections import SparseConnectionLayer
-
-DIRECTIONS = (
-    (-1, -1),
-    (-1, 0),
-    (-1, 1),
-    (0, -1),
-    (0, 1),
-    (1, -1),
-    (1, 0),
-    (1, 1),
+from experiments.moving_dot.simulator import (
+    DIRECTIONS,
+    DotState,
+    advance,
+    frame_from_state,
+    random_state,
+    sample_trajectory,
+    sample_transition,
 )
-
-
-@dataclass(frozen=True)
-class DotState:
-    row: int
-    column: int
-    row_velocity: int
-    column_velocity: int
-
-
-def frame_from_state(state: DotState, grid_size: int) -> Tensor:
-    frame = torch.zeros(grid_size, grid_size)
-    frame[state.row, state.column] = 1.0
-    return frame
-
-
-def advance(state: DotState, grid_size: int) -> DotState:
-    row_velocity = state.row_velocity
-    column_velocity = state.column_velocity
-    next_row = state.row + row_velocity
-    next_column = state.column + column_velocity
-
-    if next_row < 0 or next_row >= grid_size:
-        row_velocity *= -1
-        next_row = state.row + row_velocity
-    if next_column < 0 or next_column >= grid_size:
-        column_velocity *= -1
-        next_column = state.column + column_velocity
-
-    return DotState(
-        row=next_row,
-        column=next_column,
-        row_velocity=row_velocity,
-        column_velocity=column_velocity,
-    )
-
-
-def random_state(generator: torch.Generator, grid_size: int) -> DotState:
-    direction_index = int(
-        torch.randint(len(DIRECTIONS), (), generator=generator).item()
-    )
-    row_velocity, column_velocity = DIRECTIONS[direction_index]
-    return DotState(
-        row=int(torch.randint(grid_size, (), generator=generator).item()),
-        column=int(torch.randint(grid_size, (), generator=generator).item()),
-        row_velocity=row_velocity,
-        column_velocity=column_velocity,
-    )
 
 
 @dataclass(frozen=True)
@@ -963,37 +913,6 @@ class MovingDotPredictor:
     ) -> Tensor:
         delta = self.forward(current_frame).predicted_delta
         return (current_frame + delta).clamp(0.0, 1.0)
-
-
-def sample_transition(
-    generator: torch.Generator,
-    grid_size: int,
-) -> tuple[Tensor, Tensor, Tensor]:
-    previous_state = random_state(generator, grid_size)
-    current_state = advance(previous_state, grid_size)
-    next_state = advance(current_state, grid_size)
-    return (
-        frame_from_state(previous_state, grid_size),
-        frame_from_state(current_state, grid_size),
-        frame_from_state(next_state, grid_size),
-    )
-
-
-def sample_trajectory(
-    generator: torch.Generator,
-    grid_size: int,
-    frame_count: int = 10,
-) -> list[Tensor]:
-    """Generate consecutive frames from one randomly chosen initial state."""
-    if frame_count < 3:
-        raise ValueError("A training trajectory needs at least three frames")
-
-    state = random_state(generator, grid_size)
-    frames = [frame_from_state(state, grid_size)]
-    for _ in range(frame_count - 1):
-        state = advance(state, grid_size)
-        frames.append(frame_from_state(state, grid_size))
-    return frames
 
 
 def evaluation_metrics(

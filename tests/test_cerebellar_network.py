@@ -45,11 +45,20 @@ def test_cerebellar_network_forward_block_shapes() -> None:
 
     assert record.velocity_l0.shape == (2 * 9,)
     assert record.acceleration_l1.shape == (4 * 9,)
-    assert record.comparator_lfb.shape == (4 * 9,)
+    assert record.feedback_lp.shape == (2 * 9,)
+    assert record.comparator_lfb.shape == (2 * 9,)
     assert record.embedding_l2.shape == (16,)
     assert record.granule_lg.shape == (32,)
     assert record.purkinje_lp.shape == (2 * 9,)
+    assert record.baseline_velocity_l0 is not None
+    assert record.refinement_velocity_l0 is not None
+    assert record.baseline_velocity_l0.shape == (2 * 9,)
+    assert record.refinement_velocity_l0.shape == (2 * 9,)
     assert record.predicted_velocity_l0.shape == (2 * 9,)
+    assert torch.allclose(
+        record.predicted_velocity_l0,
+        record.baseline_velocity_l0 + record.refinement_velocity_l0,
+    )
 
 
 def test_discrete_time_purkinje_feedback_delay() -> None:
@@ -67,10 +76,9 @@ def test_discrete_time_purkinje_feedback_delay() -> None:
     assert torch.equal(model.previous_lp, lp_1)
 
     record_2 = model.forward(frame_2)
-    # Lfb at step 2 must have received lp_1 from step 1
-    # Check that comparator forward used previous_lp = lp_1
-    expected_lfb, _ = model.lfb.forward(record_2.velocity_l0, lp_1)
-    assert torch.allclose(record_2.comparator_lfb, expected_lfb)
+    # Feedback Lp at step 2 must have received lp_1 from step 1
+    assert torch.allclose(record_2.feedback_lp, lp_1)
+    assert torch.allclose(record_2.comparator_lfb, lp_1)
 
 
 def test_self_supervised_correction_and_cerebellar_isolation() -> None:
@@ -84,20 +92,32 @@ def test_self_supervised_correction_and_cerebellar_isolation() -> None:
     record_1 = model.forward(frame_1)
     record_2 = model.forward(frame_2)
 
+    l0_weight_before = model.l0.weight.clone()
+    l1_weight_before = model.l1.weight.clone()
     l2_weight_before = model.l2.weight.clone()
-    l2_bias_before = model.l2.bias.clone()
+    lg_weight_before = model.lg.weight.clone()
+    lg_pred_weight_before = model.lg_pred.weight.clone()
     lp_weight_before = model.lp.weight.clone()
+    lout_weight_before = model.lout.weight.clone()
+    l2_vel_head_weight_before = model.l2_vel_head.weight.clone()
 
     observed_next_velocity = record_2.velocity_l0
-    loss = model.correct(record_1, observed_next_velocity)
+    loss = model.correct(
+        record_1,
+        observed_next_velocity,
+        observed_next_embedding_l2=record_2.embedding_l2,
+    )
     assert loss >= 0.0
 
-    # Lp weights should be updated by the error
+    # Learned predictive connections update via error percolation; L0/L1 front-ends stay fixed:
+    assert not torch.equal(model.lout.weight, lout_weight_before)
+    assert not torch.equal(model.l2_vel_head.weight, l2_vel_head_weight_before)
     assert not torch.equal(model.lp.weight, lp_weight_before)
-
-    # Cerebellar isolation: L2 weights and biases must NOT be mutated by granule/purkinje error
-    assert torch.equal(model.l2.weight, l2_weight_before)
-    assert torch.equal(model.l2.bias, l2_bias_before)
+    assert not torch.equal(model.lg_pred.weight, lg_pred_weight_before)
+    assert not torch.equal(model.lg.weight, lg_weight_before)
+    assert not torch.equal(model.l2.weight, l2_weight_before)
+    assert torch.equal(model.l1.weight, l1_weight_before)
+    assert torch.equal(model.l0.weight, l0_weight_before)
 
 
 def test_sequential_scene_calibration() -> None:
@@ -117,6 +137,18 @@ def test_sequential_scene_calibration() -> None:
         assert torch.all(torch.isfinite(layer.bias))
         assert torch.all(torch.isfinite(layer.weight))
         assert torch.all(layer.bias >= 0.0)
+
+    assert torch.all(torch.isfinite(model.ais_threshold[2]))
+    assert torch.all(model.ais_threshold[2] >= 0.0)
+    assert torch.any(model.ais_threshold[2] > 0.0)
+
+    model.prime_state(scenes[0][0])
+    l2_acts = []
+    for frame in scenes[0][1:]:
+        rec = model.forward(frame)
+        l2_acts.append(float((rec.embedding_l2 > 0).to(torch.float32).mean().item()))
+    mean_l2_act = sum(l2_acts) / len(l2_acts)
+    assert 0.0 < mean_l2_act <= 0.5
 
 
 def test_cerebellar_network_sparse_connectivity_ratio() -> None:
@@ -197,3 +229,37 @@ def test_generate_prediction_gif(tmp_path: Path) -> None:
     )
     assert result_path.exists()
     assert result_path.stat().st_size > 0
+
+
+def test_purkinje_basket_cell_wta_respects_connectivity_radius() -> None:
+    dense_model = CerebellarMovingDotPredictor(
+        grid_size=3,
+        embedding_side=4,
+        granule_side=8,
+        purkinje_side=4,
+        connectivity_ratio=1.0,
+    )
+    assert dense_model.purkinje_basket_neighbor_mask is None
+
+    sparse_model = CerebellarMovingDotPredictor(
+        grid_size=5,
+        embedding_side=4,
+        granule_side=8,
+        purkinje_side=8,
+        connectivity_ratio=0.10,
+    )
+    assert sparse_model.purkinje_basket_neighbor_mask is not None
+
+    # Place a local plateau around (1, 1) and a distant peak around (6, 6);
+    # both regions must keep one winner while suppressed neighbors become 0.
+    sheet = torch.zeros(8, 8)
+    sheet[1, 1] = 0.8
+    sheet[1, 2] = 0.8  # equal neighbor tie -> resolved deterministically
+    sheet[2, 1] = 0.4  # weaker neighbor -> suppressed
+    sheet[6, 6] = 0.9  # distant region -> survives independently
+    filtered = sparse_model._apply_purkinje_basket_wta(sheet.flatten()).view(8, 8)
+
+    assert torch.isclose(filtered[1, 1], torch.tensor(0.8))
+    assert float(filtered[1, 2].item()) == 0.0
+    assert float(filtered[2, 1].item()) == 0.0
+    assert torch.isclose(filtered[6, 6], torch.tensor(0.9))

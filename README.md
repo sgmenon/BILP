@@ -155,73 +155,21 @@ but no upper bound. The current experiment keeps \(a_j=1\): the neuron weight
 is explicit in the forward model but is not presently plastic. Disabling AIS
 homeostasis fixes \(\theta_j=0\).
 
-#### Correction-gated AIS homeostasis
+#### Fast/slow EMA firing-history homeostasis
 
-During correction, \(c_j\) is the requested change in neuron \(j\)'s weighted
-output \(y_j\). At the final layer it comes directly from the frame-prediction
-error; at a hidden layer it is the correction replayed from the layer
-downstream. Because the AIS threshold acts before the neuron weight, the model
-converts this request to pre-weight units:
+Homeostasis regulates each neuron's excitability and plasticity gain by comparing its recent firing history against a slower historical target:
 
-\[
-e_j=\frac{c_j}{a_j},
-\]
-
-where \(a_j\) is the neuron weight and \(e_j\) is the requested change before
-that weight. The correction is eligible to move the AIS threshold only when
-the neuron was active:
-
-\[
-\widetilde e_j=
-\begin{cases}
-e_j,& r_j>0,\ e_j<0,\\
-e_j,& r_j>0,\ e_j>0,\ \theta_j>0,\\
-0,&\text{otherwise},
-\end{cases}
-\qquad
-r_j=\operatorname{ReLU}(u_j-\theta_j),
-\qquad
-y_j=a_jr_j.
-\]
-
-Here \(u_j\) is the integrated dendritic drive, \(\theta_j\) is the AIS
-threshold, and \(r_j\) is the recorded activation before the neuron weight.
-
-Each neuron keeps a fast recent squared-output estimate \(F_j\), a slower
-reference \(S_j\), and a stored AIS proportional gain \(K_{P,\mathrm{AIS},j}\).
-The activity histories observe \(y_j^2\) and begin at the same calibrated
-value at every depth. The AIS gain begins at the base connection-bias gain and
-then changes additively from that shared activity history.
-
-The threshold update is
-
-\[
-\theta_j\leftarrow
-\max\left(0,\theta_j-K_{P,\mathrm{AIS},j}\widetilde e_j\right),
-\]
-
-Here \(K_{P,\mathrm{AIS},j}\) is neuron \(j\)'s stored AIS proportional gain.
-Positive correction can lower an existing threshold to recruit the neuron;
-negative correction raises the threshold to suppress it. Thus a negative
-\(e_j\) remains eligible when \(\theta_j=0\): subtracting a negative value
-raises the threshold above zero. A positive \(e_j\) at that floor is ignored
-because it would need to lower the threshold below zero to recruit the neuron
-further.
-
-The zero lower bound is deliberate for the granule-like trunk. These neurons
-are modeled as input-driven rather than spontaneously active, so an AIS
-threshold below zero would produce output even when integrated dendritic
-drive is zero. A future DCN-like neuron, whose tonic activity is suppressed by
-inhibitory input, may instead require a separate neuron class that permits a
-negative threshold. An inactive granule-like neuron cannot update its AIS
-state in either direction.
-
-The AIS rule adds no separate integral, derivative, learned neuron output
-weight, or fixed activity setpoint. Its activity windows regulate only
-intrinsic plasticity. Dendritic proportional gains may adapt from correction
-persistence, described below, but never from firing activity. This is a
-computational hypothesis linking postsynaptic activity history to intrinsic
-plasticity, not a claim that the exact molecular pathway is established.
+- Each neuron maintains a fast recent squared-output EMA \(F_j\) (gain \(\alpha = 10^{-3}\)) and a slow reference EMA \(S_j\) (gain \(\beta = 2 \times 10^{-5}\)), both initialized to the neuron's calibrated mean squared activity \(\mathbb{E}[y_j^2]\):
+  \[
+  F_j[t] = (1 - \alpha) F_j[t-1] + \alpha y_j[t]^2,
+  \qquad
+  S_j[t] = (1 - \beta) S_j[t-1] + \beta y_j[t]^2.
+  \]
+- The activity ratio \(\rho_j = \sqrt{\frac{F_j + \epsilon_A}{S_j + \epsilon_A}}\) measures whether recent firing exceeds (\(\rho_j > 1\)) or lags (\(\rho_j < 1\)) the slow target, adjusting both the neuron's stored proportional plasticity gain \(K_{P,\mathrm{AIS},j}\) and its synaptic gate thresholds \(b_{ij} \ge 0\):
+  \[
+  b_{ij}[t] \leftarrow \max\!\left(0,\; b_{ij}[t-1] + 0.1\, K_P\, \operatorname{clip}\!\left(\frac{\sqrt{F_j[t]} - \sqrt{S_j[t]}}{\max(\sqrt{S_j[t]},\, 10^{-3})},\; -1,\; 2\right)\right).
+  \]
+- When a neuron becomes overactive relative to its slow baseline (\(\sqrt{F_j} > \sqrt{S_j}\)), its thresholds \(b_{ij}\) rise to curb runaway excitation; when activity drops below baseline (\(\sqrt{F_j} < \sqrt{S_j}\)), \(b_{ij}\) relaxes downward while preserving all dendritic PI integral memory traces. When a layer uses a non-zero somatic AIS coincidence threshold \(\theta_j > 0\) (such as \(L_2\)), homeostasis drifts \(\theta_j\) instead of \(b_{ij}\) so dendritic coincidence sensitivity stays intact.
 
 Frame residuals can be positive or negative, so each output pixel has a
 positive and negative channel:
@@ -325,43 +273,46 @@ between frames.
 
 ### Modular cerebellar predictive hierarchy
 
-To move beyond flat temporal differences toward a self-contained forward model capable of multi-order dynamics and object representation, the architecture is organized into functional blocks:
+To move beyond flat temporal differences toward a self-contained forward model capable of multi-order dynamics and object representation, the architecture in [`experiments/moving_dot/cerebellar_network.py`](experiments/moving_dot/cerebellar_network.py) is organized into a two-stage predictive hierarchy:
 
-- **Block $L_0$ (Velocity / 1st Temporal Difference)**: An [`OpponentFeedbackLayer`](experiments/common/sparse_connections.py) receiving sensory frame $x[t]$. Paired ON/OFF transient columns compute motion velocity $\Delta x[t] = x[t] - x[t-1]$.
-- **Block $L_1$ (Acceleration / 2nd Temporal Difference)**: A second [`OpponentFeedbackLayer`](experiments/common/sparse_connections.py) receiving velocity $L_0[t]$. Paired columns compute rate-of-change of velocity (acceleration) $\Delta L_0[t] = L_0[t] - L_0[t-1]$.
-- **Block $L\_{fb}$ (Opponent Discrepancy Comparator)**: A two-input opponent comparator contrasting the feedforward sensory stream with the one-step delayed Purkinje prediction $L_p[t-1]$. When prediction matches observation, both ON and OFF units remain quiet; discrepancies fire positive (ON) or negative (OFF) error signals.
-- **Block $L_2$ (Integrated Frame Embedding)**: Combines interleaved velocity ($L_0$), acceleration ($L_1$), prediction discrepancy ($L_{fb}$), and spatial position into a cohesive embedding of the current scene state.
-- **Block $L_g$ (Cerebellar Granule Expansion)**: A high-dimensional, sparsely active expansion recoding $L_2$ into candidate feature combinations.
-- **Block $L_p$ (Purkinje Prediction Layer)**: Projects from $L_g$ to predict the next scene embedding $L_p[t] \approx \widehat{L_2}[t+1]$. Its output feeds forward into $L_{out}$ and recursively into $L_{fb}$ for step $t+1$. Crucially, **weight error from $L_g \to L_p$ does not propagate back into $L_2$**, isolating the cerebellar forward model from earlier feature formation.
-- **Block $L\_{out}$ (Predictive Output Layer)**: Combines $L_p[t]$ and $L_0[t]$ to predict the next velocity state $\widehat{L_0}[t+1]$. Evaluated directly against the true next velocity $L_0[t+1]$ at step $t+1$.
+- **Block $L_0$ (Velocity / 1st Temporal Difference)**: A fixed calibrated [`OpponentFeedbackLayer`](experiments/common/sparse_connections.py) receiving sensory frame $x[t]$. Paired ON/OFF transient columns compute motion velocity $\Delta x[t] = x[t] - x[t-1]$.
+- **Block $L_1$ (Acceleration / 2nd Temporal Difference)**: A fixed calibrated [`OpponentFeedbackLayer`](experiments/common/sparse_connections.py) receiving velocity $L_0[t]$. Paired columns compute rate-of-change of velocity (acceleration) $\Delta L_0[t] = L_0[t] - L_0[t-1]$.
+- **Block $L_2$ (Sparse Coincidence-Gated Motion Embedding)**: Combines velocity ($L_0$), acceleration ($L_1$), and recurrent feedback expectation ($L_p[t-1]$)—without raw frame $x[t]$ flooding—into a sparse 2D embedding (`16×16 = 256` default in sweep), with a fixed inhibitory fraction (`--inhibitory-fraction`). Dendritic biases stay small (`0.05 * w`) while a calibrated soma/AIS threshold ($\theta_j$ initialized at the 85th percentile of open-loop drive) enforces multi-input coincidence gating.
+- **Block $L\_{2 \to 0}$ (`l2_vel_head`, Baseline Velocity Readout)**: Projects directly from sparse $L_2[t]$ to predict a fast baseline next-step velocity $\widehat{L_0}_{\text{base}}[t+1]$.
+- **Block $L_g$ (Cerebellar Granule Expansion)**: A high-dimensional, sparsely connected and sparsely active expansion (`40×40 = 1600` default in sweep, `--granule-connectivity=0.04`) recoding $L_2$ mossy-fiber states into candidate parallel-fiber combinations using 2D Gaussian retinotopic locality ($\sigma = 0.40$) and fixed inhibitory interneurons.
+- **Block $L\_{g \to 2}$ (`lg_pred`, Next-Embedding Prediction Head)**: Projects from Granule $L_g[t]$ to predict the next-step embedding $\widehat{L_2}[t+1]$, providing a self-supervised forward-embedding error signal back into $L_g$.
+- **Block $L_p$ (Purkinje 2D Sheet)**: Projects from $L_g$ parallel fibers into a Purkinje representation (`16×16 = 256` default in sweep; defaults to $L_0$ size when omitted) regulated by fast/slow squared-activity EMA homeostasis and basket-cell lateral inhibition (suppressing non-peak neighbors within spatial radius $0.5\sqrt{\text{connectivity\_ratio}}$ around local winners). $L_p$ receives no direct velocity label; it learns internal representations driven by backout from $L_{\text{out}}$ and projects back into $L_2$ at step $t+1$.
+- **Block $L\_{\text{out}}$ (Residual Velocity Translator)**: Translates Purkinje activity $L_p[t]$ into a residual velocity refinement $\Delta\widehat{L_0}[t+1]$, combined additively with the $L_2$ baseline:
+  $$\widehat{L_0}[t+1] = \widehat{L_0}_{\text{base}}[t+1] + \Delta\widehat{L_0}[t+1].$$
 
 ```
-     x[t] ---> L0 (Velocity) ------x-----------------x------------------------> Lout ----> L̂0[t+1]
-                |                   ^                 ^                          ^
-                v                   |                 |                          |
-               L1 (Acceleration) ---+                 |                          |
-                                    |                 |                          |
-                                    +---------------> L2 (Embedding)             |
-                                                      |                          |
-               Lp[t-1] -----------> Lfb (Comparator) -+                          |
-                 ^                                    v                          |
-                 |                                   Lg (Granule Expansion)      |
-                 |                                    |                          |
-                 |                                    v                          |
-                 +---------------------------------- Lp (Purkinje Prediction) ---+
-                                    (z⁻¹ delay)
+     x[t] ---> L0 (Velocity) ------+
+                |                  |
+                v                  |
+               L1 (Acceleration) --+
+                                   |
+                                   +----------> L2 (Coincidence AIS Embedding) <---+
+                                                 |             |                   |
+                                                 |             +--> l2_vel_head -->(+)--> L̂0[t+1]
+                                                 v                                 ^
+                                                Lg (Granule Parallel Fibers)       |
+                                                 |          |                      |
+                                                 |          +--> lg_pred --------> L̂2[t+1]
+                                                 v                                 |
+                                                Lp (Purkinje 2D Sheet) ------------+ (z⁻¹ delay)
+                                                 |                                 |
+                                                 +-------------> Lout (Residual) --+
 ```
 
-### Discrete-time feedback and algebraic loop resolution
+### Credit percolation and learning dynamics
 
-In discrete-time simulation, instantaneous recurrence ($L_2 \to L_g \to L_p \to L_{fb} \to L_2$) is converted into a strictly causal sequence via unit delay:
-
-1. **Forward Timing**: $L_{fb}[t]$ evaluates using the previous Purkinje prediction $L_p[t-1]$. At $t=0$, $L_p[-1] = 0.0$.
-2. **Backward Credit Synchronization**: During error assignment, multi-input nodes (such as $L_p$, receiving branches from $L_{out}$ and $L_{fb}$) propagate their combined error only when all incoming error paths have reported:
-   $$\text{propagate} \iff \text{count}(\text{received\_errors}) = \text{expected\_inputs}.$$
-   The feedback error from $L_{fb}$ is initialized to $0.0$, preventing deadlocks.
-3. **Fully Self-Supervised Objective**: The network trains entirely without external teacher labels or artificial ground-truth embeddings. All plasticity is driven by the physical prediction residual:
-   $$e_{L0}[t+1] = L_0[t+1] - \widehat{L_0}[t+1].$$
+1. **Two-Stage Self-Supervised Error Percolation**: Learned predictive connections update via NLMS-normalized causal plasticity replay with signed excitatory/inhibitory outgoing weights while calibrated $L_0, L_1$ sensory front-ends remain fixed:
+   - Using opponent signed ON/OFF velocity error $\operatorname{opp}(L_0[t+1] - \widehat{L_0})$ per pixel pair, $L_{2 \to 0}$ updates from the baseline prediction error ($L_0[t+1] - \widehat{L_0}_{\text{base}}[t+1]$) and percolates $\delta L_{2,\text{head}}$ back to $L_2$.
+   - The cerebellar loop $L_{\text{out}} \to L_p \to L_g \to L_2$ updates from the total prediction error ($L_0[t+1] - \widehat{L_0}[t+1]$) with `learning_rate_scale=0.5` on $L_{\text{out}}$, combining at $L_g$ with `0.2 * delta_lg_from_l2_pred` from $L_{g \to 2}$ and combining at $L_2$ as $\delta L_2 = \delta L_{2,\text{head}} + 0.2\,\delta L_{2,g}$.
+2. **Fast/Slow EMA Firing-History Homeostasis**: Each neuron in $L_2, L_g, L_p$ tracks a fast recent squared-activity EMA ($F_j$, gain $10^{-3}$ on $L_2, L_g$ and $10^{-2}$ on $L_p$ to avoid lag-induced threshold overshoot) against a slow historical target EMA ($S_j$, gain $2 \times 10^{-5}$) initialized during calibration. Deviations between $\sqrt{F_j}$ and $\sqrt{S_j}$ smoothly regulate somatic AIS threshold $\theta_j$ on $L_2$ and dendritic gate thresholds $b_{ij}$ on $L_g, L_p$ (with symmetric relative-error clamping $[-1, 1]$ on $L_p$ and target activity $0.15$) without resetting PI integral memory traces.
+3. **Open-Loop Calibration**: Initial active fan-in normalization, somatic coincidence thresholding on $L_2$, and quiet output initialization ($0.25\times$ scaling on `l2_vel_head`, `lg_pred`, and `Lout`) are performed with feedback held at zero ($L_p[-1] = 0.0$), preventing recurrent loop amplification before weights are bounded.
+4. **Sensory Frame Gain Metrics**: Predictive improvement is evaluated in image-frame space against persistence ($x[t]$) using both RMSE and MSE reductions alongside peak dot position accuracy (`Pos Acc %`):
+   $$\text{Gain}_{\text{RMS}} = \left(1 - \frac{\text{RMSE}(\widehat{x}[t+1], x[t+1])}{\text{RMSE}(x[t], x[t+1])}\right) \times 100\%, \qquad \text{Gain}_{\text{MSE}} = \left(1 - \frac{\text{MSE}(\widehat{x}[t+1], x[t+1])}{\text{MSE}(x[t], x[t+1])}\right) \times 100\%.$$
 
 ## Local learning rule
 
@@ -720,6 +671,113 @@ The ConvLSTM is a downstream-task baseline, not a matched learning-rule
 ablation. Convolutional weight sharing and backpropagation give it different
 inductive bias and computation.
 
+### Cerebellar predictive network
+
+The modular cerebellar predictive hierarchy ([`experiments/moving_dot/cerebellar_network.py`](experiments/moving_dot/cerebellar_network.py)) evaluates self-supervised predictive tracking on single-dot and multi-dot scenes using 2D Gaussian retinotopic wiring, fixed inhibitory interneurons, open-loop fan-in normalization, and fast/slow EMA firing-history homeostasis.
+
+#### 1. Running online training and saving model weights
+
+The runner ([`experiments/moving_dot/cerebellar_sweep.py`](experiments/moving_dot/cerebellar_sweep.py)) trains online from streamed trajectories, monitors progress against held-out validation scenes, and automatically saves the trained model weights:
+
+```bash
+# Single moving dot using default two-stage coincidence configuration (5x5 grid, 10000 steps)
+python -m experiments.moving_dot.cerebellar_sweep
+
+# Explicit sparse 2D retinotopic configuration (6x6 grid)
+python -m experiments.moving_dot.cerebellar_sweep \
+  --grid-size=6 \
+  --dots=1 \
+  --observations=10000 \
+  --eval-interval=1000 \
+  --embedding-side=16 \
+  --granule-side=40 \
+  --purkinje-side=16 \
+  --connectivity-ratio=0.06 \
+  --granule-connectivity=0.04 \
+  --embedding-connectivity=0.10 \
+  --locality-sigma=0.40 \
+  --inhibitory-fraction=0.06 \
+  --lr=0.05 \
+  --save-weights=artifacts/cerebellar_model.pt
+
+# Two moving dots (5x5 or 6x6 grid, multi-dot scene)
+python -m experiments.moving_dot.cerebellar_sweep \
+  --grid-size=6 \
+  --dots=2 \
+  --observations=10000 \
+  --eval-interval=1000 \
+  --embedding-side=16 \
+  --granule-side=40 \
+  --purkinje-side=16 \
+  --connectivity-ratio=0.06 \
+  --granule-connectivity=0.04 \
+  --embedding-connectivity=0.10 \
+  --locality-sigma=0.40 \
+  --inhibitory-fraction=0.06 \
+  --lr=0.05 \
+  --save-weights=artifacts/cerebellar_model_2dots.pt
+```
+
+Key CLI options for `cerebellar_sweep`:
+
+- `--grid-size`: Canvas side length (default: `5`, e.g. `6` for 6×6).
+- `--dots`: Number of concurrently moving dots in scene (default: `1`).
+- `--observations`: Total online streaming observation steps (default: `10000`).
+- `--eval-interval`: Interval between evaluations on held-out scenes (default: `1000`).
+- `--embedding-side`: 2D side length for coincidence-gated embedding sheet $L_2$ (default: `16` $\to$ 256 units).
+- `--granule-side`: 2D side length for granule expansion sheet $L_g$ (default: `40` $\to$ 1600 units).
+- `--purkinje-side`: 2D side length for Purkinje sheet $L_p$ translated by $L_{\text{out}}$ into $L_0$ (default: `16` $\to$ 256 units).
+- `--connectivity-ratio`: Base retinotopic connectivity fraction (default: `0.06`).
+- `--granule-connectivity`: Connectivity ratio override for $L_g$ parallel fibers (default: `0.04`).
+- `--embedding-connectivity`: Connectivity ratio override for $L_2$ embedding connections (default: `0.10`).
+- `--locality-sigma`: Gaussian 2D retinotopic locality width $\sigma$ (default: `0.40`).
+- `--inhibitory-fraction`: Fraction of fixed inhibitory neurons in $L_2, L_g, L_p$ (default: `0.06`).
+- `--kp` / `--ki`: Proportional and integral gains for dendritic bias PI controllers (default: `1.5e-3` / `1.5e-4`).
+- `--lr` (or `--learning-rate`): Synaptic weight learning rate $\eta_w$ (default: `0.05`).
+- `--save-weights`: Path to save serialized model weights `.pt` file (default: `artifacts/cerebellar_model.pt`).
+- `--output-csv` / `--output-json`: Optional export paths for trial summaries and full step logs.
+
+#### 2. Generating 8-panel diagnostic visual animations (GIF)
+
+To render real-time tracking showing camera frames, model predictions, prediction error heatmaps, physical sensory motion deltas, and internal $L_2, L_g, L_p$ retinotopic sheets ([`experiments/moving_dot/cerebellar_visualization.py`](experiments/moving_dot/cerebellar_visualization.py)), the script loads the pre-trained weights directly **without retraining**:
+
+```bash
+# Render 25-frame GIF for a single moving dot from saved weights
+python -m experiments.moving_dot.cerebellar_visualization \
+  --weights=artifacts/cerebellar_model.pt \
+  --dots=1 \
+  --output-gif=artifacts/cerebellar_prediction.gif
+
+# Render 25-frame GIF for two moving dots from saved weights
+python -m experiments.moving_dot.cerebellar_visualization \
+  --weights=artifacts/cerebellar_model_2dots.pt \
+  --dots=2 \
+  --output-gif=artifacts/cerebellar_prediction_2dots.gif
+```
+
+Key CLI options for `cerebellar_visualization`:
+
+- `--weights`: Path to saved model weights `.pt` file generated by `cerebellar_sweep` (default: `artifacts/cerebellar_model.pt`). Loads instantly without retraining.
+- `--dots`: Number of moving dots in test scene (`1` or `2`, default: `1`).
+- `--trajectory-length`: Number of animation frames in test trajectory (default: `25`).
+- `--duration`: Milliseconds per frame in output animation (default: `350` ms).
+- `--output-gif`: Output GIF destination path (default: `artifacts/cerebellar_prediction.gif`).
+- `--save-frames-dir`: Optional directory to save individual PNG frames.
+
+#### 3. Running unit and integration tests
+
+Run the dedicated test suite for the cerebellar network:
+
+```bash
+pytest tests/test_cerebellar_network.py -v
+```
+
+Or run the full repository test suite:
+
+```bash
+pytest
+```
+
 ### Physion
 
 Physion experiments apply the same predictive trunk to controlled physical
@@ -781,7 +839,7 @@ aggregate neuron activity and improving velocity readout.
 ## Repository guide
 
 - `experiments/common/`: sparse connections and PI correction.
-- `experiments/moving_dot/`: shallow, deep, multi-dot, and ConvLSTM benchmarks.
+- `experiments/moving_dot/`: shallow, deep, multi-dot, cerebellar predictive hierarchy, and ConvLSTM benchmarks.
 - `experiments/video/`: Physion and generic video experiments.
 - `tests/`: deterministic unit and integration tests.
 - [Model deep dives](MODEL_DEEP_DIVES.md): detailed sweeps and measurements.

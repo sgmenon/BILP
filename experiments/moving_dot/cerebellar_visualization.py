@@ -19,7 +19,31 @@ from experiments.moving_dot.cerebellar_network import (
     CerebellarMovingDotPredictor,
     CerebellarRecord,
 )
-from experiments.moving_dot.shallow import sample_trajectory
+from experiments.moving_dot.simulator import (
+    MultiDotSceneOptions,
+    sample_multi_dot_clip,
+    sample_trajectory,
+)
+
+
+def sample_scene_frames(
+    generator: torch.Generator,
+    grid_size: int,
+    frame_count: int,
+    dots: int = 1,
+) -> list[Tensor]:
+    """Sample consecutive frames for single-dot or multi-dot scenes."""
+    if dots <= 1:
+        return sample_trajectory(generator, grid_size, frame_count)
+    clip = sample_multi_dot_clip(
+        generator,
+        frame_count=frame_count,
+        grid_size=grid_size,
+        minimum_dots=dots,
+        maximum_dots=dots,
+        options=MultiDotSceneOptions(fixed_intensity=True),
+    )
+    return [clip.frames[i] for i in range(frame_count)]
 
 
 def generate_prediction_gif(
@@ -175,19 +199,32 @@ def generate_prediction_gif(
         )
         ax.axis("off")
 
-        # 8. Purkinje Lp Channel Readout
+        # 8. Purkinje Lp Sheet / Channel Readout
         ax = axes[1, 3]
-        ax.set_facecolor("#1a1a1a")
-        ax.bar(range(len(lp_1d)), lp_1d, color="#BB86FC", width=0.8)
-        ax.set_ylim(0, max(0.05, float(lp_1d.max()) * 1.2))
-        ax.set_title(
-            f"Purkinje Lp (1D Microzones)\n(Event Signal, Mean: {lp_1d.mean():.4f})",
-            color="#E0E0E0",
-            fontsize=10,
-            pad=4,
-        )
-        ax.tick_params(colors="#888888", labelsize=8)
-        ax.set_xlabel("Microzone Channel", color="#888888", fontsize=8)
+        purk_side = getattr(model, "purkinje_side", 0)
+        if purk_side * purk_side == model.purkinje_size:
+            lp_2d = lp_1d.reshape(purk_side, purk_side)
+            ax.imshow(lp_2d, cmap="magma", interpolation="nearest")
+            active_lp = (lp_2d > 0).sum()
+            ax.set_title(
+                f"Purkinje Sheet Lp ({purk_side}x{purk_side})\n(Active: {active_lp}/{model.purkinje_size}, Mean: {lp_1d.mean():.4f})",
+                color="#E0E0E0",
+                fontsize=10,
+                pad=4,
+            )
+            ax.axis("off")
+        else:
+            ax.set_facecolor("#1a1a1a")
+            ax.bar(range(len(lp_1d)), lp_1d, color="#BB86FC", width=0.8)
+            ax.set_ylim(0, max(0.05, float(lp_1d.max()) * 1.2))
+            ax.set_title(
+                f"Purkinje Lp ({len(lp_1d)} Units)\n(Event Signal, Mean: {lp_1d.mean():.4f})",
+                color="#E0E0E0",
+                fontsize=10,
+                pad=4,
+            )
+            ax.tick_params(colors="#888888", labelsize=8)
+            ax.set_xlabel("Microzone Channel", color="#888888", fontsize=8)
 
         plt.tight_layout()
         fig.canvas.draw()
@@ -214,74 +251,37 @@ def generate_prediction_gif(
 
 def main() -> None:
     parser = ArgumentParser(
-        description="Train cerebellar predictive network and render visual trajectory animation GIF."
+        description="Render visual trajectory animation GIF from saved cerebellar predictor weights."
     )
-    parser.add_argument("--grid-size", type=int, default=4, help="Grid side dimension")
     parser.add_argument(
-        "--embedding-side",
+        "--weights",
+        type=Path,
+        default=Path("artifacts/cerebellar_model.pt"),
+        help="Path to saved model weights (.pt) from cerebellar_sweep (default: artifacts/cerebellar_model.pt)",
+    )
+    parser.add_argument(
+        "--dots",
         type=int,
-        default=6,
-        help="2D side length of L2 embedding sheet (e.g. 6 -> 36 units)",
-    )
-    parser.add_argument(
-        "--granule-side",
-        type=int,
-        default=12,
-        help="2D side length of Lg granule expansion sheet (e.g. 12 -> 144 units)",
-    )
-    parser.add_argument(
-        "--connectivity-ratio",
-        type=float,
-        default=1.0,
-        help="Sparse connectivity ratio",
-    )
-    parser.add_argument(
-        "--kp",
-        type=float,
-        default=1.5e-3,
-        help="Controller proportional gain Kp",
-    )
-    parser.add_argument(
-        "--ki",
-        type=float,
-        default=1.5e-4,
-        help="Controller integral gain Ki",
-    )
-    parser.add_argument(
-        "--learning-rate",
-        type=float,
-        default=0.05,
-        help="Weight learning rate",
-    )
-    parser.add_argument(
-        "--calibration-quantile",
-        type=float,
-        default=0.65,
-        help="Gate calibration quantile",
-    )
-    parser.add_argument(
-        "--observations",
-        type=int,
-        default=3000,
-        help="Self-supervised training steps before visualization",
+        default=1,
+        help="Number of moving dots in the scene (1 or 2, default: 1)",
     )
     parser.add_argument(
         "--trajectory-length",
         type=int,
         default=25,
-        help="Number of animation frames in test trajectory",
+        help="Number of animation frames in test trajectory (default: 25)",
     )
     parser.add_argument(
         "--duration",
         type=int,
         default=350,
-        help="Milliseconds per frame in GIF animation",
+        help="Milliseconds per frame in GIF animation (default: 350)",
     )
     parser.add_argument(
         "--output-gif",
         type=Path,
         default=Path("artifacts/cerebellar_prediction.gif"),
-        help="Output GIF path",
+        help="Output GIF destination path (default: artifacts/cerebellar_prediction.gif)",
     )
     parser.add_argument(
         "--save-frames-dir",
@@ -289,63 +289,38 @@ def main() -> None:
         default=None,
         help="Optional directory to save individual PNG frames",
     )
-    parser.add_argument("--seed", type=int, default=42, help="Random seed")
     parser.add_argument(
-        "--device", type=str, default="cpu", help="Compute device ('cpu' or 'cuda')"
+        "--seed", type=int, default=42, help="Random seed (default: 42)"
+    )
+    parser.add_argument(
+        "--device",
+        type=str,
+        default="cpu",
+        help="Compute device ('cpu' or 'cuda', default: cpu)",
     )
 
     args = parser.parse_args()
 
+    if not args.weights.exists():
+        raise SystemExit(
+            f"Error: Weights file '{args.weights}' not found.\n"
+            f"Please train a model first using:\n"
+            f"  python -m experiments.moving_dot.cerebellar_sweep --save-weights {args.weights}"
+        )
+
+    print(f"Loading trained model from {args.weights}...")
+    model = CerebellarMovingDotPredictor.load(args.weights, device=args.device)
     print(
-        f"Initializing CerebellarMovingDotPredictor ({args.grid_size}x{args.grid_size})..."
+        f"Loaded CerebellarMovingDotPredictor ({model.grid_size}x{model.grid_size}) | "
+        f"Embedding: {model.embedding_size} | Granule: {model.granule_size} | Device: {args.device}"
     )
-    model = CerebellarMovingDotPredictor(
-        grid_size=args.grid_size,
-        embedding_side=args.embedding_side,
-        granule_side=args.granule_side,
-        connectivity_ratio=args.connectivity_ratio,
-        weight_learning_rate=args.learning_rate,
-        bias_proportional_gain=args.kp,
-        bias_integral_gain=args.ki,
-        seed=args.seed,
-    ).to(args.device)
 
-    # Calibration
-    calib_gen = torch.Generator().manual_seed(args.seed + 10)
-    calib_scenes = [
-        torch.stack(sample_trajectory(calib_gen, args.grid_size, 6), dim=0)
-        for _ in range(32)
-    ]
-    print(f"Calibrating biases with quantile={args.calibration_quantile:.2f}...")
-    model.calibrate(calib_scenes, quantile=args.calibration_quantile)
-
-    # Online Training
-    print(f"Training online for {args.observations} observation steps...")
-    train_gen = torch.Generator().manual_seed(args.seed + 100)
-    current_traj: list[Tensor] = []
-    traj_idx = 0
-    prev_rec: CerebellarRecord | None = None
-
-    for step in range(1, args.observations + 1):
-        if traj_idx + 1 >= len(current_traj):
-            current_traj = sample_trajectory(train_gen, args.grid_size, 14)
-            traj_idx = 0
-            model.prime_state(current_traj[0])
-            prev_rec = None
-
-        frame = current_traj[traj_idx + 1]
-        traj_idx += 1
-        rec = model.forward(frame)
-
-        if prev_rec is not None:
-            model.correct(prev_rec, rec.velocity_l0)
-
-        prev_rec = rec
-
-    print(f"Generating test trajectory of length {args.trajectory_length}...")
+    print(
+        f"Generating test trajectory of length {args.trajectory_length} with {args.dots} dot(s)..."
+    )
     test_gen = torch.Generator().manual_seed(args.seed + 999)
-    test_trajectory = sample_trajectory(
-        test_gen, args.grid_size, args.trajectory_length
+    test_trajectory = sample_scene_frames(
+        test_gen, model.grid_size, args.trajectory_length, dots=args.dots
     )
 
     print(f"Rendering animated visualization to {args.output_gif}...")

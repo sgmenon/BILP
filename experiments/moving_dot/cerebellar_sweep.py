@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import itertools
 import json
+import math
 import os
 import sys
 from argparse import ArgumentParser
@@ -22,7 +23,11 @@ from experiments.moving_dot.cerebellar_network import (
     CerebellarMovingDotPredictor,
     CerebellarRecord,
 )
-from experiments.moving_dot.shallow import sample_trajectory
+from experiments.moving_dot.simulator import (
+    MultiDotSceneOptions,
+    sample_multi_dot_clip,
+    sample_trajectory,
+)
 
 
 def _integers(value: str) -> list[int]:
@@ -35,14 +40,19 @@ def _floats(value: str) -> list[float]:
 
 @dataclass
 class TrialConfig:
-    grid_size: int = 4
-    embedding_size: int = 36
-    granule_size: int = 144
+    grid_size: int = 5
+    dots: int = 1
     embedding_side: int | None = None
     granule_side: int | None = None
-    connectivity_ratio: float = 1.0
-    granule_connectivity: float | None = None
-    embedding_connectivity: float | None = None
+    purkinje_side: int | None = None
+    embedding_size: int | None = None
+    granule_size: int | None = None
+    purkinje_size: int | None = None
+    connectivity_ratio: float = 0.06
+    granule_connectivity: float | None = 0.04
+    embedding_connectivity: float | None = 0.10
+    locality_sigma: float = 0.40
+    inhibitory_fraction: float = 0.06
     bias_proportional_gain: float = 1.5e-3
     bias_integral_gain: float = 1.5e-4
     bias_integral_decay: float = 0.99
@@ -52,6 +62,34 @@ class TrialConfig:
     calibration_scenes: int = 32
     calibration_frames: int = 6
     seed: int = 42
+
+    def __post_init__(self) -> None:
+        if self.embedding_side is not None:
+            if self.embedding_size is None:
+                self.embedding_size = self.embedding_side * self.embedding_side
+        elif self.embedding_size is not None:
+            self.embedding_side = max(1, int(math.isqrt(self.embedding_size)))
+        else:
+            self.embedding_side = 16
+            self.embedding_size = 256
+
+        if self.granule_side is not None:
+            if self.granule_size is None:
+                self.granule_size = self.granule_side * self.granule_side
+        elif self.granule_size is not None:
+            self.granule_side = max(1, int(math.isqrt(self.granule_size)))
+        else:
+            self.granule_side = 40
+            self.granule_size = 1600
+
+        if self.purkinje_side is not None:
+            if self.purkinje_size is None:
+                self.purkinje_size = self.purkinje_side * self.purkinje_side
+        elif self.purkinje_size is not None:
+            self.purkinje_side = max(1, int(math.isqrt(self.purkinje_size)))
+        else:
+            self.purkinje_side = 16
+            self.purkinje_size = 256
 
 
 @dataclass
@@ -66,18 +104,46 @@ class StepEvaluation:
     lp_mean: float
     lg_active_percent: float
     lfb_mean: float
+    pred_rmse: float = 0.0
+    persist_rmse: float = 0.0
+    mse_gain_percent: float = 0.0
+    pos_acc_percent: float = 0.0
+
+
+def sample_scene_frames(
+    generator: torch.Generator,
+    grid_size: int,
+    frame_count: int,
+    dots: int = 1,
+) -> list[Tensor]:
+    """Sample consecutive frames for single-dot or multi-dot scenes."""
+    if dots <= 1:
+        return sample_trajectory(generator, grid_size, frame_count)
+    clip = sample_multi_dot_clip(
+        generator,
+        frame_count=frame_count,
+        grid_size=grid_size,
+        minimum_dots=dots,
+        maximum_dots=dots,
+        options=MultiDotSceneOptions(fixed_intensity=True),
+    )
+    return [clip.frames[i] for i in range(frame_count)]
 
 
 def create_eval_scenes(
     grid_size: int,
     num_scenes: int = 20,
     frames_per_scene: int = 8,
+    dots: int = 1,
     seed: int = 9999,
 ) -> list[Tensor]:
     """Generate fixed deterministic test scenes for consistent validation."""
     gen = torch.Generator().manual_seed(seed)
     return [
-        torch.stack(sample_trajectory(gen, grid_size, frames_per_scene), dim=0)
+        torch.stack(
+            sample_scene_frames(gen, grid_size, frames_per_scene, dots=dots),
+            dim=0,
+        )
         for _ in range(num_scenes)
     ]
 
@@ -89,6 +155,7 @@ def evaluate_on_scenes(
     """Evaluate current model prediction performance on unseen validation scenes."""
     total_pred_mse = 0.0
     total_persist_mse = 0.0
+    pos_correct = 0
     count = 0
 
     lp_magnitudes: list[float] = []
@@ -117,11 +184,14 @@ def evaluate_on_scenes(
             model.l1.previous_feedback = saved_1
             model.previous_lp = saved_temp_lp
 
-            pred_v = rec.predicted_velocity_l0
-            curr_v = rec.velocity_l0
+            pred_frame = model.predict_next_frame(scene[t], rec.predicted_velocity_l0)
+            true_next_frame = scene[t + 1]
+            persist_frame = scene[t]
 
-            pred_mse = (pred_v - true_next_v).square().mean().item()
-            persist_mse = (curr_v - true_next_v).square().mean().item()
+            pred_mse = (pred_frame - true_next_frame).square().mean().item()
+            persist_mse = (persist_frame - true_next_frame).square().mean().item()
+            if int(pred_frame.argmax().item()) == int(true_next_frame.argmax().item()):
+                pos_correct += 1
 
             total_pred_mse += pred_mse
             total_persist_mse += persist_mse
@@ -137,12 +207,20 @@ def evaluate_on_scenes(
 
     mean_pred = total_pred_mse / max(count, 1)
     mean_persist = total_persist_mse / max(count, 1)
-    gain = 1.0 - (mean_pred / max(mean_persist, 1e-12))
+    pred_rmse = math.sqrt(mean_pred)
+    persist_rmse = math.sqrt(mean_persist)
+    rms_gain = (1.0 - (pred_rmse / max(persist_rmse, 1e-12))) * 100.0
+    mse_gain = (1.0 - (mean_pred / max(mean_persist, 1e-12))) * 100.0
+    pos_acc = (pos_correct / max(count, 1)) * 100.0
 
     return {
         "pred_mse": mean_pred,
         "persist_mse": mean_persist,
-        "gain_percent": gain * 100.0,
+        "pred_rmse": pred_rmse,
+        "persist_rmse": persist_rmse,
+        "gain_percent": rms_gain,
+        "mse_gain_percent": mse_gain,
+        "pos_acc_percent": pos_acc,
         "lp_active_percent": (sum(lp_actives) / max(len(lp_actives), 1)) * 100.0,
         "lp_mean": sum(lp_magnitudes) / max(len(lp_magnitudes), 1),
         "lg_active_percent": (sum(lg_actives) / max(len(lg_actives), 1)) * 100.0,
@@ -158,6 +236,7 @@ def run_trial(
     trajectory_length: int = 12,
     device: str = "cpu",
     eval_scenes: list[Tensor] | None = None,
+    save_weights: Path | str | None = None,
     verbose: bool = True,
 ) -> tuple[dict[str, Any], list[StepEvaluation]]:
     """Execute a single observation run while monitoring progress."""
@@ -171,9 +250,15 @@ def run_trial(
             grid_size=config.grid_size,
             embedding_size=config.embedding_size,
             granule_size=config.granule_size,
+            purkinje_size=config.purkinje_size,
+            embedding_side=config.embedding_side,
+            granule_side=config.granule_side,
+            purkinje_side=config.purkinje_side,
             connectivity_ratio=config.connectivity_ratio,
             granule_connectivity=config.granule_connectivity,
             embedding_connectivity=config.embedding_connectivity,
+            locality_sigma=config.locality_sigma,
+            inhibitory_fraction=config.inhibitory_fraction,
             seed=config.seed,
             weight_learning_rate=config.weight_learning_rate,
             bias_proportional_gain=config.bias_proportional_gain,
@@ -186,8 +271,11 @@ def run_trial(
         calib_gen = torch.Generator().manual_seed(config.seed + 10)
         calib_scenes = [
             torch.stack(
-                sample_trajectory(
-                    calib_gen, config.grid_size, config.calibration_frames
+                sample_scene_frames(
+                    calib_gen,
+                    config.grid_size,
+                    config.calibration_frames,
+                    dots=config.dots,
                 ),
                 dim=0,
             )
@@ -196,23 +284,28 @@ def run_trial(
         model.calibrate(calib_scenes, quantile=config.calibration_quantile)
 
         if eval_scenes is None:
-            eval_scenes = create_eval_scenes(config.grid_size, seed=config.seed + 9999)
+            eval_scenes = create_eval_scenes(
+                config.grid_size, dots=config.dots, seed=config.seed + 9999
+            )
 
         # Format header for progress monitoring
         if verbose:
-            print("\n" + "=" * 96)
+            print("\n" + "=" * 116)
             print(
-                f"TRIAL CONFIG: Embed={config.embedding_size} | Granule={config.granule_size} | "
-                f"Conn={config.connectivity_ratio:.2f} | Kp={config.bias_proportional_gain:.1e} | "
-                f"Ki={config.bias_integral_gain:.1e} | LR={config.weight_learning_rate:.3f} | "
-                f"Quantile={config.calibration_quantile:.2f}"
+                f"TRIAL CONFIG: Embed={config.embedding_side}x{config.embedding_side} ({config.embedding_size}) | "
+                f"Granule={config.granule_side}x{config.granule_side} ({config.granule_size}) | "
+                f"Purkinje={config.purkinje_side}x{config.purkinje_side} ({config.purkinje_size}) | "
+                f"Conn={config.connectivity_ratio:.2f} | Sigma={config.locality_sigma:.2f} | "
+                f"Inhib={config.inhibitory_fraction:.2f} | Kp={config.bias_proportional_gain:.1e} | "
+                f"LR={config.weight_learning_rate:.3f}"
             )
-            print("=" * 96)
+            print("=" * 116)
             print(
-                f"{'Step':>6} | {'Pred MSE':>10} | {'Persist MSE':>11} | {'Gain %':>8} | "
-                f"{'Win Gain %':>10} | {'Lp Act %':>8} | {'Lp Mean':>9} | {'Lg Act %':>8} | {'Time':>6}"
+                f"{'Step':>6} | {'Pred RMSE':>10} | {'Persist RMSE':>12} | {'RMS Gain %':>10} | "
+                f"{'MSE Gain %':>10} | {'Pos Acc %':>9} | {'Win Gain %':>10} | "
+                f"{'Lp Act %':>8} | {'Lg Act %':>8} | {'Time':>6}"
             )
-            print("-" * 96)
+            print("-" * 116)
 
         # Initial zero-observation evaluation
         start_time = perf_counter()
@@ -229,15 +322,19 @@ def run_trial(
                 lp_mean=init_eval["lp_mean"],
                 lg_active_percent=init_eval["lg_active_percent"],
                 lfb_mean=init_eval["lfb_mean"],
+                pred_rmse=init_eval["pred_rmse"],
+                persist_rmse=init_eval["persist_rmse"],
+                mse_gain_percent=init_eval["mse_gain_percent"],
+                pos_acc_percent=init_eval["pos_acc_percent"],
             )
         ]
 
         if verbose:
             print(
-                f"{0:>6d} | {init_eval['pred_mse']:>10.6f} | {init_eval['persist_mse']:>11.6f} | "
-                f"{init_eval['gain_percent']:>+7.2f}% | {init_eval['gain_percent']:>+9.2f}% | "
-                f"{init_eval['lp_active_percent']:>7.1f}% | {init_eval['lp_mean']:>9.5f} | "
-                f"{init_eval['lg_active_percent']:>7.1f}% | {'0.0s':>6}"
+                f"{0:>6d} | {init_eval['pred_rmse']:>10.6f} | {init_eval['persist_rmse']:>12.6f} | "
+                f"{init_eval['gain_percent']:>+9.2f}% | {init_eval['mse_gain_percent']:>+9.2f}% | "
+                f"{init_eval['pos_acc_percent']:>8.1f}% | {init_eval['gain_percent']:>+9.2f}% | "
+                f"{init_eval['lp_active_percent']:>7.1f}% | {init_eval['lg_active_percent']:>7.1f}% | {'0.0s':>6}"
             )
 
         # Online streaming observations
@@ -252,8 +349,11 @@ def run_trial(
 
         for step in range(1, observations + 1):
             if traj_idx + 1 >= len(current_traj):
-                current_traj = sample_trajectory(
-                    train_gen, config.grid_size, trajectory_length
+                current_traj = sample_scene_frames(
+                    train_gen,
+                    config.grid_size,
+                    trajectory_length,
+                    dots=config.dots,
                 )
                 traj_idx = 0
                 model.prime_state(current_traj[0])
@@ -267,14 +367,19 @@ def run_trial(
             if prev_rec is not None:
                 # Self-supervised correction against arriving physical velocity
                 true_v = rec.velocity_l0
-                pred_v = prev_rec.predicted_velocity_l0
-                persist_v = prev_rec.velocity_l0
+                pred_f = model.predict_next_frame(
+                    current_traj[traj_idx - 1], prev_rec.predicted_velocity_l0
+                )
+                true_f = frame
+                persist_f = current_traj[traj_idx - 1]
 
-                window_pred_mse += (pred_v - true_v).square().mean().item()
-                window_persist_mse += (persist_v - true_v).square().mean().item()
+                window_pred_mse += (pred_f - true_f).square().mean().item()
+                window_persist_mse += (persist_f - true_f).square().mean().item()
                 window_steps += 1
 
-                model.correct(prev_rec, true_v)
+                model.correct(
+                    prev_rec, true_v, observed_next_embedding_l2=rec.embedding_l2
+                )
 
             prev_rec = rec
 
@@ -282,8 +387,10 @@ def run_trial(
                 elapsed = perf_counter() - start_time
                 eval_metrics = evaluate_on_scenes(model, eval_scenes)
 
+                win_pred_rmse = math.sqrt(window_pred_mse / max(window_steps, 1))
+                win_persist_rmse = math.sqrt(window_persist_mse / max(window_steps, 1))
                 win_gain = (
-                    1.0 - (window_pred_mse / max(window_persist_mse, 1e-12))
+                    1.0 - (win_pred_rmse / max(win_persist_rmse, 1e-12))
                 ) * 100.0
 
                 step_eval = StepEvaluation(
@@ -297,15 +404,19 @@ def run_trial(
                     lp_mean=eval_metrics["lp_mean"],
                     lg_active_percent=eval_metrics["lg_active_percent"],
                     lfb_mean=eval_metrics["lfb_mean"],
+                    pred_rmse=eval_metrics["pred_rmse"],
+                    persist_rmse=eval_metrics["persist_rmse"],
+                    mse_gain_percent=eval_metrics["mse_gain_percent"],
+                    pos_acc_percent=eval_metrics["pos_acc_percent"],
                 )
                 history.append(step_eval)
 
                 if verbose:
                     print(
-                        f"{step:>6d} | {eval_metrics['pred_mse']:>10.6f} | {eval_metrics['persist_mse']:>11.6f} | "
-                        f"{eval_metrics['gain_percent']:>+7.2f}% | {win_gain:>+9.2f}% | "
-                        f"{eval_metrics['lp_active_percent']:>7.1f}% | {eval_metrics['lp_mean']:>9.5f} | "
-                        f"{eval_metrics['lg_active_percent']:>7.1f}% | {elapsed:>5.1f}s"
+                        f"{step:>6d} | {eval_metrics['pred_rmse']:>10.6f} | {eval_metrics['persist_rmse']:>12.6f} | "
+                        f"{eval_metrics['gain_percent']:>+9.2f}% | {eval_metrics['mse_gain_percent']:>+9.2f}% | "
+                        f"{eval_metrics['pos_acc_percent']:>8.1f}% | {win_gain:>+9.2f}% | "
+                        f"{eval_metrics['lp_active_percent']:>7.1f}% | {eval_metrics['lg_active_percent']:>7.1f}% | {elapsed:>5.1f}s"
                     )
 
                 window_pred_mse = 0.0
@@ -322,18 +433,32 @@ def run_trial(
             "initial_gain_percent": init_eval["gain_percent"],
             "final_pred_mse": final_eval.pred_mse,
             "final_persist_mse": final_eval.persist_mse,
+            "final_pred_rmse": final_eval.pred_rmse,
+            "final_persist_rmse": final_eval.persist_rmse,
             "final_gain_percent": final_eval.gain_percent,
+            "final_mse_gain_percent": final_eval.mse_gain_percent,
+            "final_pos_acc_percent": final_eval.pos_acc_percent,
             "peak_gain_percent": peak_gain,
             "final_lp_active_percent": final_eval.lp_active_percent,
             "final_lp_mean": final_eval.lp_mean,
             "final_lg_active_percent": final_eval.lg_active_percent,
         }
 
+        if save_weights is not None:
+            save_path = Path(save_weights)
+            save_path.parent.mkdir(parents=True, exist_ok=True)
+            model.save(save_path)
+            if verbose:
+                print(f"Saved trained model weights to: {save_path}")
+
         if verbose:
-            print("-" * 96)
+            print("-" * 116)
             print(
                 f"Finished {observations} steps in {total_time:.2f}s | "
-                f"Final Gain: {final_eval.gain_percent:+.2f}% | Peak Gain: {peak_gain:+.2f}%\n"
+                f"Final RMS Gain: {final_eval.gain_percent:+.2f}% | "
+                f"MSE Gain: {final_eval.mse_gain_percent:+.2f}% | "
+                f"Pos Acc: {final_eval.pos_acc_percent:.1f}% | "
+                f"Peak RMS Gain: {peak_gain:+.2f}%\n"
             )
 
         return summary, history
@@ -343,183 +468,296 @@ def run_trial(
 
 def main() -> None:
     parser = ArgumentParser(
-        description="Run sweeps and observe training progress for the Cerebellar Predictive Network."
+        description="Run cerebellar predictive network training and evaluation."
     )
-    # Architecture and sizing
+    # Architecture and canvas
     parser.add_argument(
         "--grid-size",
         type=int,
-        default=4,
-        help="Grid side dimension (pixels = grid_size^2)",
+        default=5,
+        help="Grid side dimension (pixels = grid_size^2, default: 5)",
     )
     parser.add_argument(
-        "--embedding-sizes",
-        type=_integers,
+        "--dots",
+        type=int,
+        default=1,
+        help="Number of moving dots in the scene (default: 1)",
+    )
+    parser.add_argument(
+        "--embedding-side",
+        type=int,
+        default=16,
+        help="2D side length of L2 embedding sheet (e.g. 16 -> 16x16=256 units, default: 16)",
+    )
+    parser.add_argument(
+        "--granule-side",
+        type=int,
+        default=40,
+        help="2D side length of Lg cerebellar granule sheet (e.g. 40 -> 40x40=1600 units, default: 40)",
+    )
+    parser.add_argument(
+        "--purkinje-side",
+        type=int,
+        default=16,
+        help="2D side length of Lp Purkinje sheet translated by Lout to L0 (e.g. 16 -> 16x16=256 units, default: 16)",
+    )
+    parser.add_argument(
+        "--embedding-size",
+        type=int,
         default=None,
-        help="Comma-separated embedding layer total neuron counts L2 (e.g. 16,36,64)",
+        help="Optional total neuron count for L2 (computes embedding_side = sqrt(size))",
     )
     parser.add_argument(
-        "--embedding-sides",
-        type=_integers,
+        "--granule-size",
+        type=int,
         default=None,
-        help="Comma-separated 2D side lengths for embedding layer L2 (e.g. 4,6,8 -> 16,36,64 neurons)",
+        help="Optional total neuron count for Lg (computes granule_side = sqrt(size))",
     )
     parser.add_argument(
-        "--granule-sizes",
-        type=_integers,
+        "--purkinje-size",
+        type=int,
         default=None,
-        help="Comma-separated cerebellar granule total neuron counts Lg (e.g. 64,144,256)",
+        help="Optional total neuron count for Lp (computes purkinje_side = sqrt(size))",
     )
     parser.add_argument(
-        "--granule-sides",
-        type=_integers,
-        default=None,
-        help="Comma-separated 2D side lengths for granule layer Lg (e.g. 8,12,16 -> 64,144,256 neurons)",
+        "--connectivity-ratio",
+        type=float,
+        default=0.06,
+        help="Connectivity ratio for sparse retinotopic layers (default: 0.06)",
     )
     parser.add_argument(
-        "--connectivity-ratios",
-        type=_floats,
-        default=[1.0],
-        help="Comma-separated connectivity ratios for sparse layers (e.g. 0.25,0.5,1.0)",
+        "--granule-connectivity",
+        type=float,
+        default=0.04,
+        help="Granular connectivity ratio override for Lg (default: 0.04)",
     )
     parser.add_argument(
-        "--granule-connectivities",
-        type=_floats,
-        default=None,
-        help="Optional granular connectivity ratio override for Lg (e.g. 0.1,0.2)",
+        "--embedding-connectivity",
+        type=float,
+        default=0.10,
+        help="Embedding connectivity ratio override for L2 (default: 0.10)",
+    )
+    parser.add_argument(
+        "--locality-sigma",
+        type=float,
+        default=0.40,
+        help="Gaussian retinotopic locality width sigma (default: 0.40)",
+    )
+    parser.add_argument(
+        "--inhibitory-fraction",
+        type=float,
+        default=0.06,
+        help="Fraction of fixed inhibitory neurons in L2, Lg, Lp (default: 0.06)",
     )
 
     # Controller and learning parameters
     parser.add_argument(
-        "--kps",
-        type=_floats,
-        default=[1.5e-3],
-        help="Comma-separated Kp bias proportional gains (e.g. 0.0005,0.0015,0.005)",
+        "--kp",
+        type=float,
+        default=1.5e-3,
+        help="Controller proportional gain Kp (default: 1.5e-3)",
     )
     parser.add_argument(
-        "--kis",
-        type=_floats,
-        default=[1.5e-4],
-        help="Comma-separated Ki bias integral gains (e.g. 0.00005,0.00015,0.0005)",
+        "--ki",
+        type=float,
+        default=1.5e-4,
+        help="Controller integral gain Ki (default: 1.5e-4)",
     )
     parser.add_argument(
-        "--learning-rates",
-        type=_floats,
-        default=[0.05],
-        help="Comma-separated weight learning rates (e.g. 0.01,0.02,0.05)",
+        "--lr",
+        "--learning-rate",
+        dest="learning_rate",
+        type=float,
+        default=0.05,
+        help="Synaptic weight learning rate (default: 0.05)",
     )
     parser.add_argument(
-        "--calibration-quantiles",
-        type=_floats,
-        default=[0.70],
-        help="Comma-separated gate calibration quantiles (e.g. 0.60,0.70,0.80)",
+        "--calibration-quantile",
+        type=float,
+        default=0.70,
+        help="Gate calibration quantile (default: 0.70)",
     )
 
     # Stream observation configuration
     parser.add_argument(
         "--observations",
         type=int,
-        default=5_000,
-        help="Total observation steps per trial",
+        default=10000,
+        help="Total observation steps per trial (default: 10000)",
     )
     parser.add_argument(
         "--eval-interval",
         type=int,
-        default=500,
-        help="Step interval for progress evaluation",
+        default=1000,
+        help="Step interval for progress evaluation (default: 1000)",
     )
     parser.add_argument(
         "--trajectory-length",
         type=int,
         default=12,
-        help="Steps per trajectory sequence",
+        help="Steps per trajectory sequence (default: 12)",
     )
-    parser.add_argument("--seed", type=int, default=42, help="Base random seed")
     parser.add_argument(
-        "--device", type=str, default="cpu", help="Compute device ('cpu' or 'cuda')"
+        "--seed", type=int, default=42, help="Base random seed (default: 42)"
+    )
+    parser.add_argument(
+        "--device",
+        type=str,
+        default="cpu",
+        help="Compute device ('cpu' or 'cuda', default: cpu)",
     )
 
-    # Output persistence
+    # Persistence options
+    parser.add_argument(
+        "--save-weights",
+        type=Path,
+        default=Path("artifacts/cerebellar_model.pt"),
+        help="Path to save trained weights .pt (default: artifacts/cerebellar_model.pt)",
+    )
     parser.add_argument(
         "--output-csv",
         type=Path,
         default=None,
-        help="Path to save tabular sweep results (CSV)",
+        help="Path to save tabular results (CSV, default: None)",
     )
     parser.add_argument(
         "--output-json",
         type=Path,
         default=None,
-        help="Path to save full trial logs (JSON)",
+        help="Path to save full trial logs (JSON, default: None)",
+    )
+
+    # Optional multi-value sweep parameters
+    parser.add_argument(
+        "--embedding-sizes",
+        type=_integers,
+        default=None,
+        help="Comma-separated embedding layer neuron counts for sweep (e.g. 36,64)",
+    )
+    parser.add_argument(
+        "--embedding-sides",
+        type=_integers,
+        default=None,
+        help="Comma-separated embedding layer side lengths for sweep (e.g. 6,8)",
+    )
+    parser.add_argument(
+        "--granule-sizes",
+        type=_integers,
+        default=None,
+        help="Comma-separated granule neuron counts for sweep (e.g. 144,256)",
+    )
+    parser.add_argument(
+        "--granule-sides",
+        type=_integers,
+        default=None,
+        help="Comma-separated granule side lengths for sweep (e.g. 12,16)",
+    )
+    parser.add_argument(
+        "--connectivity-ratios",
+        type=_floats,
+        default=None,
+        help="Comma-separated connectivity ratios for sweep (e.g. 0.2,1.0)",
+    )
+    parser.add_argument(
+        "--granule-connectivities",
+        type=_floats,
+        default=None,
+        help="Comma-separated granular connectivity ratios for sweep",
+    )
+    parser.add_argument(
+        "--kps",
+        type=_floats,
+        default=None,
+        help="Comma-separated Kp gains for sweep",
+    )
+    parser.add_argument(
+        "--kis",
+        type=_floats,
+        default=None,
+        help="Comma-separated Ki gains for sweep",
+    )
+    parser.add_argument(
+        "--learning-rates",
+        type=_floats,
+        default=None,
+        help="Comma-separated learning rates for sweep",
+    )
+    parser.add_argument(
+        "--calibration-quantiles",
+        type=_floats,
+        default=None,
+        help="Comma-separated calibration quantiles for sweep",
     )
 
     args = parser.parse_args()
 
-    # Resolve 2D side lengths vs total neuron sizes
-    if args.embedding_sides is not None:
-        embedding_sizes = [s * s for s in args.embedding_sides]
+    # Resolve default embedding and granule side dimensions
+    if args.embedding_size is not None:
+        default_embed_side = max(1, int(math.isqrt(args.embedding_size)))
+    elif args.embedding_sides is not None:
+        default_embed_side = args.embedding_sides[0]
     elif args.embedding_sizes is not None:
-        embedding_sizes = args.embedding_sizes
+        default_embed_side = max(1, int(math.isqrt(args.embedding_sizes[0])))
     else:
-        embedding_sizes = [36]
+        default_embed_side = args.embedding_side
 
-    if args.granule_sides is not None:
-        granule_sizes = [s * s for s in args.granule_sides]
+    if args.granule_size is not None:
+        default_granule_side = max(1, int(math.isqrt(args.granule_size)))
+    elif args.granule_sides is not None:
+        default_granule_side = args.granule_sides[0]
     elif args.granule_sizes is not None:
-        granule_sizes = args.granule_sizes
+        default_granule_side = max(1, int(math.isqrt(args.granule_sizes[0])))
     else:
-        granule_sizes = [144]
+        default_granule_side = args.granule_side
 
-    # Create parameter grid combinations
-    granule_conns = args.granule_connectivities or [None]
-    combinations = list(
-        itertools.product(
-            embedding_sizes,
-            granule_sizes,
-            args.connectivity_ratios,
-            granule_conns,
-            args.kps,
-            args.kis,
-            args.learning_rates,
-            args.calibration_quantiles,
+    # Check whether multi-trial sweep was explicitly requested
+    sweep_options = [
+        args.embedding_sizes,
+        args.embedding_sides,
+        args.granule_sizes,
+        args.granule_sides,
+        args.connectivity_ratios,
+        args.granule_connectivities,
+        args.kps,
+        args.kis,
+        args.learning_rates,
+        args.calibration_quantiles,
+    ]
+    is_multi_sweep = any(opt is not None and len(opt) > 1 for opt in sweep_options)
+
+    if not is_multi_sweep:
+        # Standard clean single-model training run
+        lr = args.learning_rates[0] if args.learning_rates else args.learning_rate
+        kp = args.kps[0] if args.kps else args.kp
+        ki = args.kis[0] if args.kis else args.ki
+        conn = (
+            args.connectivity_ratios[0]
+            if args.connectivity_ratios
+            else args.connectivity_ratio
         )
-    )
+        calib_q = (
+            args.calibration_quantiles[0]
+            if args.calibration_quantiles
+            else args.calibration_quantile
+        )
+        gran_conn = (
+            args.granule_connectivities[0]
+            if args.granule_connectivities
+            else args.granule_connectivity
+        )
 
-    print("\n" + "=" * 96)
-    print(f"CEREBELLAR NETWORK PARAMETER SWEEP")
-    print(
-        f"Grid size: {args.grid_size}x{args.grid_size} | Total trials: {len(combinations)} | Steps per trial: {args.observations}"
-    )
-    print(
-        f"Eval interval: {args.eval_interval} | Base seed: {args.seed} | Device: {args.device}"
-    )
-    print("=" * 96)
-
-    # Fixed validation set shared across all trials
-    eval_scenes = create_eval_scenes(
-        args.grid_size, num_scenes=24, seed=args.seed + 9999
-    )
-
-    trial_summaries: list[dict[str, Any]] = []
-    full_logs: list[dict[str, Any]] = []
-
-    for trial_idx, (
-        embed_sz,
-        gran_sz,
-        conn_ratio,
-        gran_conn,
-        kp,
-        ki,
-        lr,
-        calib_q,
-    ) in enumerate(combinations, start=1):
-        print(f"\n[Trial {trial_idx}/{len(combinations)}]")
         config = TrialConfig(
             grid_size=args.grid_size,
-            embedding_size=embed_sz,
-            granule_size=gran_sz,
-            connectivity_ratio=conn_ratio,
+            dots=args.dots,
+            embedding_side=default_embed_side,
+            granule_side=default_granule_side,
+            purkinje_side=args.purkinje_side,
+            purkinje_size=args.purkinje_size,
+            connectivity_ratio=conn,
             granule_connectivity=gran_conn,
+            embedding_connectivity=args.embedding_connectivity,
+            locality_sigma=args.locality_sigma,
+            inhibitory_fraction=args.inhibitory_fraction,
             bias_proportional_gain=kp,
             bias_integral_gain=ki,
             weight_learning_rate=lr,
@@ -533,7 +771,127 @@ def main() -> None:
             eval_interval=args.eval_interval,
             trajectory_length=args.trajectory_length,
             device=args.device,
+            save_weights=args.save_weights,
+            verbose=True,
+        )
+
+        if args.output_csv is not None:
+            args.output_csv.parent.mkdir(parents=True, exist_ok=True)
+            with args.output_csv.open("w", newline="") as f:
+                writer = csv.DictWriter(f, fieldnames=list(summary.keys()))
+                writer.writeheader()
+                writer.writerow(summary)
+            print(f"Saved summary table to {args.output_csv}")
+
+        if args.output_json is not None:
+            args.output_json.parent.mkdir(parents=True, exist_ok=True)
+            with args.output_json.open("w") as f:
+                json.dump(
+                    [{"summary": summary, "history": [asdict(h) for h in history]}],
+                    f,
+                    indent=2,
+                )
+            print(f"Saved full observation log to {args.output_json}")
+        return
+
+    # Multi-trial Cartesian product sweep mode
+    embed_side_list = (
+        args.embedding_sides
+        if args.embedding_sides is not None
+        else (
+            [max(1, int(math.isqrt(s))) for s in args.embedding_sizes]
+            if args.embedding_sizes is not None
+            else [default_embed_side]
+        )
+    )
+    granule_side_list = (
+        args.granule_sides
+        if args.granule_sides is not None
+        else (
+            [max(1, int(math.isqrt(s))) for s in args.granule_sizes]
+            if args.granule_sizes is not None
+            else [default_granule_side]
+        )
+    )
+    conn_list = args.connectivity_ratios or [args.connectivity_ratio]
+    gran_conn_list = args.granule_connectivities or [args.granule_connectivity]
+    kp_list = args.kps or [args.kp]
+    ki_list = args.kis or [args.ki]
+    lr_list = args.learning_rates or [args.learning_rate]
+    calib_q_list = args.calibration_quantiles or [args.calibration_quantile]
+
+    combinations = list(
+        itertools.product(
+            embed_side_list,
+            granule_side_list,
+            conn_list,
+            gran_conn_list,
+            kp_list,
+            ki_list,
+            lr_list,
+            calib_q_list,
+        )
+    )
+
+    print("\n" + "=" * 96)
+    print(f"CEREBELLAR NETWORK PARAMETER SWEEP")
+    print(
+        f"Grid size: {args.grid_size}x{args.grid_size} | Total trials: {len(combinations)} | Steps per trial: {args.observations}"
+    )
+    print(
+        f"Eval interval: {args.eval_interval} | Base seed: {args.seed} | Device: {args.device}"
+    )
+    print("=" * 96)
+
+    eval_scenes = create_eval_scenes(
+        args.grid_size, dots=args.dots, num_scenes=24, seed=args.seed + 9999
+    )
+
+    trial_summaries: list[dict[str, Any]] = []
+    full_logs: list[dict[str, Any]] = []
+
+    for trial_idx, (
+        embed_s,
+        gran_s,
+        conn_ratio,
+        gran_conn,
+        kp,
+        ki,
+        lr,
+        calib_q,
+    ) in enumerate(combinations, start=1):
+        print(f"\n[Trial {trial_idx}/{len(combinations)}]")
+        config = TrialConfig(
+            grid_size=args.grid_size,
+            dots=args.dots,
+            embedding_side=embed_s,
+            granule_side=gran_s,
+            purkinje_side=args.purkinje_side,
+            purkinje_size=args.purkinje_size,
+            connectivity_ratio=conn_ratio,
+            granule_connectivity=gran_conn,
+            embedding_connectivity=args.embedding_connectivity,
+            locality_sigma=args.locality_sigma,
+            inhibitory_fraction=args.inhibitory_fraction,
+            bias_proportional_gain=kp,
+            bias_integral_gain=ki,
+            weight_learning_rate=lr,
+            calibration_quantile=calib_q,
+            seed=args.seed,
+        )
+
+        trial_save_path = None
+        if args.save_weights is not None and trial_idx == 1:
+            trial_save_path = args.save_weights
+
+        summary, history = run_trial(
+            config,
+            observations=args.observations,
+            eval_interval=args.eval_interval,
+            trajectory_length=args.trajectory_length,
+            device=args.device,
             eval_scenes=eval_scenes,
+            save_weights=trial_save_path,
             verbose=True,
         )
 
@@ -550,11 +908,11 @@ def main() -> None:
     trial_summaries.sort(key=lambda s: s["final_gain_percent"], reverse=True)
 
     print("\n" + "=" * 96)
-    print("SWEEP LEADERBOARD (Ranked by Final Gain %)")
+    print("SWEEP LEADERBOARD (Ranked by Final RMS Gain %)")
     print("=" * 96)
     print(
         f"{'Rank':>4} | {'Embed':>5} | {'Granule':>7} | {'Conn':>5} | {'Kp':>8} | {'Ki':>8} | "
-        f"{'LR':>6} | {'Final Gain %':>12} | {'Peak Gain %':>11} | {'Time':>6}"
+        f"{'LR':>6} | {'Final RMS Gain %':>16} | {'Peak RMS Gain %':>15} | {'Time':>6}"
     )
     print("-" * 96)
     for rank, s in enumerate(trial_summaries, start=1):
@@ -562,22 +920,19 @@ def main() -> None:
             f"{rank:>4d} | {s['embedding_size']:>5d} | {s['granule_size']:>7d} | "
             f"{s['connectivity_ratio']:>5.2f} | {s['bias_proportional_gain']:>8.1e} | "
             f"{s['bias_integral_gain']:>8.1e} | {s['weight_learning_rate']:>6.3f} | "
-            f"{s['final_gain_percent']:>+11.2f}% | {s['peak_gain_percent']:>+10.2f}% | "
+            f"{s['final_gain_percent']:>+15.2f}% | {s['peak_gain_percent']:>+14.2f}% | "
             f"{s['total_time_seconds']:>5.1f}s"
         )
     print("=" * 96 + "\n")
 
-    # CSV Export
     if args.output_csv is not None:
         args.output_csv.parent.mkdir(parents=True, exist_ok=True)
-        fieldnames = list(trial_summaries[0].keys())
         with args.output_csv.open("w", newline="") as f:
-            writer = csv.DictWriter(f, fieldnames=fieldnames)
+            writer = csv.DictWriter(f, fieldnames=list(trial_summaries[0].keys()))
             writer.writeheader()
             writer.writerows(trial_summaries)
         print(f"Saved sweep summary table to {args.output_csv}")
 
-    # JSON Export
     if args.output_json is not None:
         args.output_json.parent.mkdir(parents=True, exist_ok=True)
         with args.output_json.open("w") as f:

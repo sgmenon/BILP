@@ -2237,6 +2237,7 @@ def run_online_experiment(
     observations: int = 10_000,
     hidden_size: int = 300,
     hidden_layer_count: int = 2,
+    hidden_spatial_sides: tuple[int, ...] | None = None,
     inhibitory_fraction: float = 0.1,
     local_connectivity_fraction: float = 0.1,
     local_connectivity_sigma: float | None = None,
@@ -2254,9 +2255,12 @@ def run_online_experiment(
     torch.manual_seed(seed)
     torch.set_grad_enabled(False)
     torch.set_num_threads(1)
+    if hidden_spatial_sides is not None:
+        hidden_layer_count = len(hidden_spatial_sides)
     model = DeepMovingDotPredictor(
         hidden_size=hidden_size,
         hidden_layer_count=hidden_layer_count,
+        hidden_spatial_sides=hidden_spatial_sides,
         seed=seed,
         inhibitory_fraction=inhibitory_fraction,
         local_connectivity_fraction=local_connectivity_fraction,
@@ -2331,6 +2335,13 @@ def main() -> None:
     parser = ArgumentParser()
     parser.add_argument("--observations", type=int, default=10_000)
     parser.add_argument("--hidden-size", type=int, default=300)
+    parser.add_argument(
+        "--hidden-spatial-sides",
+        type=int,
+        nargs="+",
+        default=None,
+        help="spatial side lengths for 2D Cartesian hidden layers (e.g. --hidden-spatial-sides 40)",
+    )
     parser.add_argument("--hidden-layers", type=int, default=2)
     parser.add_argument("--inhibitory-fraction", type=float, default=0.06)
     parser.add_argument(
@@ -2367,6 +2378,11 @@ def main() -> None:
         observations=args.observations,
         hidden_size=args.hidden_size,
         hidden_layer_count=args.hidden_layers,
+        hidden_spatial_sides=(
+            tuple(args.hidden_spatial_sides)
+            if args.hidden_spatial_sides is not None
+            else None
+        ),
         inhibitory_fraction=args.inhibitory_fraction,
         local_connectivity_fraction=args.local_connectivity,
         local_connectivity_sigma=args.local_connectivity_sigma,
