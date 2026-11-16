@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import math
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -58,7 +59,10 @@ def evaluate_pong(
     wall_mask[:, 0] = True
     wall_mask[:, -1] = True
     wall_mask_flat = wall_mask.flatten().to(model.device)
-    interior_mask_flat = ~wall_mask_flat
+    # Playfield prediction mask excludes static walls AND bottom paddle row (y = grid_size - 1)
+    playfield_mask = torch.zeros(model.grid_size, model.grid_size, dtype=torch.bool)
+    playfield_mask[1 : model.grid_size - 1, 1 : model.grid_size - 1] = True
+    interior_mask_flat = playfield_mask.flatten().to(model.device)
 
     for ep in range(episodes):
         info = env.reset(randomize=True)
@@ -221,11 +225,20 @@ def render_pong_gif(
     return out
 
 
+def _interior_mse_and_rms_gain(metrics: PongEvalMetrics) -> tuple[float, float]:
+    ratio = metrics.interior_pred_mse / max(metrics.interior_persist_mse, 1e-8)
+    mse_gain = 100.0 * (1.0 - ratio)
+    rms_gain = 100.0 * (1.0 - math.sqrt(max(0.0, ratio)))
+    return mse_gain, rms_gain
+
+
 def run_pong_experiment(
     *,
     observations: int = 8000,
     eval_interval: int = 1000,
     v1_orientations: int = 8,
+    v1_2_channels: int = 16,
+    v1_mask_mode: str = "lines",
     granule_side: int = 32,
     purkinje_side: int = 16,
     max_speed: int = 1,
@@ -239,6 +252,8 @@ def run_pong_experiment(
     model = DirectFeedbackV1CerebellarPong(
         grid_size=16,
         v1_orientations=v1_orientations,
+        v1_2_channels=v1_2_channels,
+        v1_mask_mode=v1_mask_mode,
         granule_side=granule_side,
         purkinje_side=purkinje_side,
         seed=seed,
@@ -252,21 +267,23 @@ def run_pong_experiment(
         calib_frames.append(calib_env.step(step_act).frame)
     model.calibrate(calib_frames)
 
-    print("=" * 116)
+    print("=" * 138)
     print(
-        f"16x16 PONG CONTROL | MaxSpeed={max_speed} | V1=16x16x{v1_orientations} ({model.v1_size}) | "
+        f"16x16 PONG CONTROL | MaxSpeed={max_speed} | Mode={v1_mask_mode} | "
+        f"V1_1=16x16x{v1_orientations} ({model.v1_size}) | V1_2=16x16x{v1_2_channels} ({model.v1_2_size}) | "
         f"Granule={granule_side}x{granule_side} ({model.granule_size}) | "
         f"Purkinje={purkinje_side}x{purkinje_side} ({model.purkinje_size}) | Motor=L/R"
     )
-    print("=" * 116)
+    print("=" * 138)
     print(
-        "  Step |  Hit Rate | Action Match | Mean |LatErr| | Wall Supp % | Input MSE | Persist MSE | MSE Gain % | Lp Act % | Lg Act % |  Time"
+        "  Step |  Hit Rate | Action Match | Mean |LatErr| | Wall Supp % | Input MSE | Persist MSE | MSE Gain % | IntMSE % | IntRMS % | Lp Act % | Lg Act % |  Time"
     )
-    print("-" * 116)
+    print("-" * 138)
 
     m0 = evaluate_pong(model, max_speed=max_speed, seed=seed + 999)
+    int_gain0, int_rms0 = _interior_mse_and_rms_gain(m0)
     print(
-        f"{0:6d} |   {m0.hit_rate:6.1f}% |      {m0.action_match_rate:6.1f}% |       {m0.mean_abs_lateral_err:6.2f} |     {100.0 * m0.wall_suppression_ratio:6.1f}% |  {m0.input_pred_mse:8.5f} |    {m0.persist_mse:8.5f} |   {m0.pred_mse_gain_pct:+7.1f}% |   {m0.lp_active_pct:5.1f}% |   {m0.lg_active_pct:5.1f}% |  0.0s"
+        f"{0:6d} |   {m0.hit_rate:6.1f}% |      {m0.action_match_rate:6.1f}% |       {m0.mean_abs_lateral_err:6.2f} |     {100.0 * m0.wall_suppression_ratio:6.1f}% |  {m0.input_pred_mse:8.5f} |    {m0.persist_mse:8.5f} |   {m0.pred_mse_gain_pct:+7.1f}% | {int_gain0:+7.1f}% | {int_rms0:+7.1f}% |   {m0.lp_active_pct:5.1f}% |   {m0.lg_active_pct:5.1f}% |  0.0s"
     )
 
     train_env = Pong16x16(max_speed=max_speed, seed=seed + 1)
@@ -275,9 +292,13 @@ def run_pong_experiment(
     t0 = time.perf_counter()
     latest = m0
 
+    da_bursts = 0
+    da_dips = 0
+
     for step in range(1, observations + 1):
         rec = model.forward(info.frame)
-        model.correct(rec, info.lateral_error, ball_vy=info.ball_vy)
+        # Pure visual future-intercept error (no simulator lateral_error / ball_vy passed!)
+        model.correct(rec)
         action = model.select_action(rec.motor_out)
         # Small random exploration early so the paddle visits all columns cleanly
         if step < 1000 and step % 4 == 0:
@@ -285,21 +306,47 @@ def run_pong_experiment(
                 torch.randint(-1, 2, (1,), generator=train_env.generator).item()
             )
         info = train_env.step(action)
-        if info.miss:
+        if info.hit:
+            model.apply_dopamine(1.0)
+            da_bursts += 1
+        elif info.miss:
+            g_tmp = model.grid_size
+            grid_tmp = rec.frame.view(g_tmp, g_tmp)
+            pad_r = grid_tmp[g_tmp - 1, 1 : g_tmp - 1]
+            pmask = pad_r >= 0.60
+            vx_p = (
+                float(
+                    (
+                        torch.arange(1, g_tmp - 1, device=grid_tmp.device)[pmask]
+                        * pad_r[pmask]
+                    ).sum()
+                    / pad_r[pmask].sum()
+                )
+                if torch.any(pmask)
+                else 0.5 * (g_tmp - 1)
+            )
+            bx = 1 + int(
+                torch.argmax(grid_tmp[1 : g_tmp - 1, 1 : g_tmp - 1]).item()
+            ) % (g_tmp - 2)
+            dip = -0.35 * min(1.0, abs(float(bx) - vx_p) / 8.0)
+            if dip < 0.0:
+                model.apply_dopamine(dip)
+                da_dips += 1
+            model.apply_miss_severity_pressure(rec.frame)
             model.reset_state()
 
         if step % eval_interval == 0:
             latest = evaluate_pong(model, max_speed=max_speed, seed=seed + 999)
+            ig, ir = _interior_mse_and_rms_gain(latest)
             print(
-                f"{step:6d} |   {latest.hit_rate:6.1f}% |      {latest.action_match_rate:6.1f}% |       {latest.mean_abs_lateral_err:6.2f} |     {100.0 * latest.wall_suppression_ratio:6.1f}% |  {latest.input_pred_mse:8.5f} |    {latest.persist_mse:8.5f} |   {latest.pred_mse_gain_pct:+7.1f}% |   {latest.lp_active_pct:5.1f}% |   {latest.lg_active_pct:5.1f}% | {time.perf_counter() - t0:4.1f}s"
+                f"{step:6d} |   {latest.hit_rate:6.1f}% |      {latest.action_match_rate:6.1f}% |       {latest.mean_abs_lateral_err:6.2f} |     {100.0 * latest.wall_suppression_ratio:6.1f}% |  {latest.input_pred_mse:8.5f} |    {latest.persist_mse:8.5f} |   {latest.pred_mse_gain_pct:+7.1f}% | {ig:+7.1f}% | {ir:+7.1f}% |   {latest.lp_active_pct:5.1f}% |   {latest.lg_active_pct:5.1f}% | {time.perf_counter() - t0:4.1f}s"
             )
 
-    int_gain = 100.0 * (
-        1.0 - latest.interior_pred_mse / max(latest.interior_persist_mse, 1e-8)
-    )
+    int_gain, int_rms = _interior_mse_and_rms_gain(latest)
     print(
-        f"Final Dynamic Interior MSE: {latest.interior_pred_mse:.5f} vs Persistence: {latest.interior_persist_mse:.5f} ({int_gain:+.1f}% MSE gain)"
+        f"Final Dynamic Interior MSE: {latest.interior_pred_mse:.5f} vs Persistence: {latest.interior_persist_mse:.5f} ({int_gain:+.1f}% MSE gain | {int_rms:+.1f}% RMS gain)"
     )
+    print(f"Dopamine events: {da_bursts} lock bursts | {da_dips} graded miss dips")
 
     if save_weights is not None:
         w_path = model.save(save_weights)
@@ -319,6 +366,10 @@ def main() -> None:
     parser.add_argument("--observations", type=int, default=8000)
     parser.add_argument("--eval-interval", type=int, default=1000)
     parser.add_argument("--v1-orientations", type=int, default=8)
+    parser.add_argument("--v1-2-channels", type=int, default=16)
+    parser.add_argument(
+        "--v1-mask-mode", type=str, choices=("lines", "random"), default="lines"
+    )
     parser.add_argument("--granule-side", type=int, default=32)
     parser.add_argument("--purkinje-side", type=int, default=16)
     parser.add_argument("--max-speed", type=int, default=1)
@@ -330,6 +381,8 @@ def main() -> None:
         observations=args.observations,
         eval_interval=args.eval_interval,
         v1_orientations=args.v1_orientations,
+        v1_2_channels=args.v1_2_channels,
+        v1_mask_mode=args.v1_mask_mode,
         granule_side=args.granule_side,
         purkinje_side=args.purkinje_side,
         max_speed=args.max_speed,
