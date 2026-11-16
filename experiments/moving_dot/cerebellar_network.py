@@ -964,6 +964,7 @@ class CerebellarMovingDotPredictor:
         7. `L2` updates from combined velocity-head and Granule backout (L0/L1 remain fixed).
         """
         # 1. Fast/slow squared-activity EMA homeostasis
+        obs_v = observed_next_velocity_l0.to(self.device)
         self._update_bcm_activity(2, record.embedding_l2, regulate_ais_threshold=True)
         self._update_bcm_activity(3, record.granule_lg, regulate_ais_threshold=True)
         self._update_bcm_activity(4, record.purkinje_lp, regulate_ais_threshold=True)
@@ -982,7 +983,6 @@ class CerebellarMovingDotPredictor:
         self._update_bcm_activity(7, baseline_velocity, regulate_ais_threshold=False)
 
         # 2. Direct L2 -> L0[t+1] baseline velocity head update
-        obs_v = observed_next_velocity_l0.to(self.device)
         baseline_error = self._opponent_velocity_error(obs_v, baseline_velocity)
         delta_l2_from_vel_head = self._backout_source_error(
             7, record.embedding_l2, baseline_velocity, baseline_error

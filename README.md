@@ -36,22 +36,11 @@ representation learning while testing a very different learning rule
 
 The names used in the code describe computational inspiration:
 
-- **Granule-like predictive trunk.** A large, sparse, spatially local
-  population expands sensory input into many candidate features. The analogy
-  is sparse expansion and local processing, not a detailed model of cerebellar
-  granule-cell anatomy.
-- **Golgi-like inhibition.** Some neurons have fixed inhibitory output signs.
-  They participate in the same learned graph rather than suppressing winners
-  through an external operation. Cerebellar inhibition motivates this design,
-  but the implemented connectivity is an abstraction.
-- **Purkinje-like side pathway.** Local maxima from predictive microcolumns
-  feed a much smaller task-sensitive readout. Its broad convergence and
-  learned interpretation are Purkinje-inspired; it is not an anatomical
-  Purkinje cell, and the learned embedding is not asserted to live in the
-  cerebellum [[12](#references)].
-- **Deep-nuclear/output pathway.** The predictive trunk emits a signed
-  next-frame residual. Positive and negative channels permit a nonnegative
-  connection graph to represent signed change.
+- **Cortical oriented V1 microcolumns & direct subtractive feedback.** Across local `5×5` sensory neighborhoods, `8–16` microcolumns per patch trim synapses along specific oriented line axes without weight sharing—capturing the local orientation filtering that inspired convolutional neural networks (Hubel & Wiesel simple cells; LeCun et al. [[18](#references)]) via sparse pyramidal wiring. Top-down cortical predictions directly **subtract/inhibit every neuron of the input signal** ($e_i = x_i - \hat{x}_i$, following Rao & Ballard predictive coding [[19](#references)]) instead of spawning an extra interleaved residual neuron.
+- **Granule-like predictive expansion ($L_g$).** A large, sparse cerebellar granule population expands cortical V1 features, inhibited sensory residuals, and motor efference copy into high-dimensional coincidence states.
+- **Golgi-like / basket-cell inhibition.** Fixed inhibitory interneurons participate inside the learned graph alongside connectivity-matched Purkinje basket-cell lateral WTA inhibition.
+- **Purkinje MPC controller ($L_p$).** The Purkinje sheet ($L_p$) is **never** used to predict raw sensory pixels; it acts as a **Model Predictive Control (MPC) motor controller** reading broad parallel fibers from $L_g$ and driving downstream motor actuators [[12](#references)].
+- **Cerebellar motor output ($L\_{\text{motor}}$).** Purkinje signals drive opponent agonist/antagonist arrow controllers (`[Left, Right]` torque on `16×16` Pong) trained online by climbing-fiber motor error via backout and PI bias memory.
 
 The central engineering claim under test is therefore narrower than
 “biological intelligence”: useful deep prediction may emerge from recorded
@@ -271,38 +260,33 @@ local plasticity rule as all other layers, without an inverse
 temporal-difference target rule. Ordinary later hidden layers remain stateless
 between frames.
 
-### Modular cerebellar predictive hierarchy
+### Cortical predictive subtraction & cerebellar MPC control
 
-To move beyond flat temporal differences toward a self-contained forward model capable of multi-order dynamics and object representation, the architecture in [`experiments/moving_dot/cerebellar_network.py`](experiments/moving_dot/cerebellar_network.py) is organized into a two-stage predictive hierarchy:
+Following Rao & Ballard predictive coding [[19](#references)] and the local receptive-field organization that originally inspired CNNs (LeCun et al. [[18](#references)], generalized here without sliding weight sharing), the active architecture in [`experiments/pong/network.py`](experiments/pong/network.py) separates **cortical sensory prediction** from **cerebellar MPC motor control**:
 
-- **Block $L_0$ (Velocity / 1st Temporal Difference)**: A fixed calibrated [`OpponentFeedbackLayer`](experiments/common/sparse_connections.py) receiving sensory frame $x[t]$. Paired ON/OFF transient columns compute motion velocity $\Delta x[t] = x[t] - x[t-1]$.
-- **Block $L_1$ (Acceleration / 2nd Temporal Difference)**: A fixed calibrated [`OpponentFeedbackLayer`](experiments/common/sparse_connections.py) receiving velocity $L_0[t]$. Paired columns compute rate-of-change of velocity (acceleration) $\Delta L_0[t] = L_0[t] - L_0[t-1]$.
-- **Block $L_2$ (Sparse Coincidence-Gated Motion Embedding)**: Combines velocity ($L_0$), acceleration ($L_1$), and recurrent feedback expectation ($L_p[t-1]$)—without raw frame $x[t]$ flooding—into a sparse 2D embedding (`16×16 = 256` default in sweep), with a fixed inhibitory fraction (`--inhibitory-fraction`). Dendritic biases stay small (`0.05 * w`) while a calibrated soma/AIS threshold ($\theta_j$ initialized at the 85th percentile of open-loop drive) enforces multi-input coincidence gating.
-- **Block $L\_{2 \to 0}$ (`l2_vel_head`, Baseline Velocity Readout)**: Projects directly from sparse $L_2[t]$ to predict a fast baseline next-step velocity $\widehat{L_0}_{\text{base}}[t+1]$.
-- **Block $L_g$ (Cerebellar Granule Expansion)**: A high-dimensional, sparsely connected and sparsely active expansion (`40×40 = 1600` default in sweep, `--granule-connectivity=0.04`) recoding $L_2$ mossy-fiber states into candidate parallel-fiber combinations using 2D Gaussian retinotopic locality ($\sigma = 0.40$) and fixed inhibitory interneurons.
-- **Block $L\_{g \to 2}$ (`lg_pred`, Next-Embedding Prediction Head)**: Projects from Granule $L_g[t]$ to predict the next-step embedding $\widehat{L_2}[t+1]$, providing a self-supervised forward-embedding error signal back into $L_g$.
-- **Block $L_p$ (Purkinje 2D Sheet)**: Projects from $L_g$ parallel fibers into a Purkinje representation (`16×16 = 256` default in sweep; defaults to $L_0$ size when omitted) regulated by fast/slow squared-activity EMA homeostasis and basket-cell lateral inhibition (suppressing non-peak neighbors within spatial radius $0.5\sqrt{\text{connectivity\_ratio}}$ around local winners). $L_p$ receives no direct velocity label; it learns internal representations driven by backout from $L_{\text{out}}$ and projects back into $L_2$ at step $t+1$.
-- **Block $L\_{\text{out}}$ (Residual Velocity Translator)**: Translates Purkinje activity $L_p[t]$ into a residual velocity refinement $\Delta\widehat{L_0}[t+1]$, combined additively with the $L_2$ baseline:
-  $$\widehat{L_0}[t+1] = \widehat{L_0}_{\text{base}}[t+1] + \Delta\widehat{L_0}[t+1].$$
+1. **Direct Input Subtraction (No Interleaved Residual Neuron)**: Top-down prediction $\hat{x}[t]$ from cortical `V1` directly inhibits/subtracts every neuron of the input signal ($e[t] = x[t] - \hat{x}[t]$) rather than appending a separate interleaved ON/OFF layer. Unexpected onset $\operatorname{ReLU}(e[t])$ excites `V1`, while over-prediction $\operatorname{ReLU}(-e[t])$ suppresses stale `V1` expectations.
+2. **Unshared Oriented-Line V1 Microcolumns**: Over each `5×5` patch of the `16×16` grid, `8–16` pyramidal microcolumns (`build_v1_line_mask`) retain synapses strictly along a 1-pixel-wide oriented line at angle $\theta_c = \pi c / C$, owning independent weights per spatial location.
+3. **Cerebellar MPC Controller ($L_g \to L_p \to L\_{\text{motor}}$)**: $L_p$ is **never** trained to reconstruct sensory frames. Granule expansion $L_g$ combines `V1` oriented states, inhibited sensory transients, and motor efference copy `[prev_left, prev_right]`; broad parallel fibers feed Purkinje 2D sheet $L_p$ (with connectivity-matched basket-cell WTA); and $L_p$ drives opponent `[Left, Right]` motor outputs to control a `16×16` Pong paddle from climbing-fiber lateral error.
 
 ```
-     x[t] ---> L0 (Velocity) ------+
-                |                  |
-                v                  |
-               L1 (Acceleration) --+
-                                   |
-                                   +----------> L2 (Coincidence AIS Embedding) <---+
-                                                 |             |                   |
-                                                 |             +--> l2_vel_head -->(+)--> L̂0[t+1]
-                                                 v                                 ^
-                                                Lg (Granule Parallel Fibers)       |
-                                                 |          |                      |
-                                                 |          +--> lg_pred --------> L̂2[t+1]
-                                                 v                                 |
-                                                Lp (Purkinje 2D Sheet) ------------+ (z⁻¹ delay)
-                                                 |                                 |
-                                                 +-------------> Lout (Residual) --+
+Sensory Frame x[t] ──▶ (+)◀──(-)── v1_pred(V1_state[t-1])   [Direct subtraction on every input neuron]
+                        │
+                        ▼  e[t] = x[t] - x̂[t]
+                V1 Oriented Microcolumns (unshared 5×5 lines, 8–16 channels)
+                        │
+                        ├──▶ v1_pred ──▶ top-down inhibition x̂[t] (Rao & Ballard)
+                        │
+                        ▼  (+ direct residual e⁺[t] + motor efference)
+                Lg (Cerebellar Granule Expansion, coincidence-gated)
+                        │
+                        ▼  (broad parallel fibers)
+                Lp (Purkinje 2D Sheet, Basket-Cell WTA) ─── [Cerebellar MPC Controller]
+                        │
+                        ▼
+                L_motor [Left, Right] ──▶ Paddle Arrow Commands (16×16 Pong)
 ```
+
+_(An earlier transitional moving-dot visual predictor that attached `l2_vel_head` and visual prediction `Lout` to $L_p$ is preserved in [`experiments/moving_dot/cerebellar_network.py`](experiments/moving_dot/cerebellar_network.py) for comparison.)_
 
 ### Credit percolation and learning dynamics
 
@@ -778,6 +762,28 @@ Or run the full repository test suite:
 pytest
 ```
 
+### Cerebellar motor control on 16×16 Pong (`experiments/pong/`)
+
+Because biological cerebellum drives **motor control** rather than visual pixel prediction, and biological V1 extracts local **oriented lines** without weight sharing while predictive feedback directly **inhibits each input neuron**, [`experiments/pong/`](experiments/pong/network.py) implements a three-part cortical–cerebellar motor controller on a self-contained [`Pong16x16`](experiments/pong/env.py) environment:
+
+1. **Direct Per-Neuron Subtractive Feedback**: Top-down V1 prediction (`v1_pred`) directly subtracts/inhibits each of the `256` sensory input neurons ($e_i[t] = x_i[t] - \hat{x}_i[t]$) rather than creating redundant interleaved ON/OFF residual neurons.
+2. **Unshared Oriented V1 Microcolumns (`build_v1_line_mask`)**: Across local `5×5` patches over the `16×16` grid, `8–16` microcolumns per center trim their synapses to 1-pixel-wide oriented lines without weight sharing.
+3. **Cerebellar Left/Right Motor Loop (`Lg -> Lp -> L_motor`)**: Granule coincidence expansion `Lg` (`32×32`) and Purkinje sheet `Lp` (`16×16`, connectivity-matched basket-cell WTA) output opponent `[Left, Right]` arrow drives trained online via climbing-fiber lateral error backout (no autograd).
+
+Run online Pong training, evaluation, weight saving, and playback/GIF rendering (`12,000` steps reaches **`+38.6%`** dynamic interior MSE gain at `--max-speed=1` [`57.1%` hit rate, `65.9%` action match] and **`+36.9%`** at variable `--max-speed=2` [`82.0%` wall suppression, `58.2%` final / `65.3%` peak action match]):
+
+```bash
+# Train and save speed-1 and variable-speed (max-speed=2) checkpoints
+python -m experiments.pong.train_pong --observations=12000 --eval-interval=2000 --max-speed=1 --save-weights=artifacts/pong_model.pt
+python -m experiments.pong.train_pong --observations=12000 --eval-interval=2000 --max-speed=2 --save-weights=artifacts/pong_model_speed2.pt --save-gif=artifacts/pong_speed2.gif
+
+# Play Pong directly from saved weights (no retraining)
+python -m experiments.pong.play_pong --weights=artifacts/pong_model.pt --max-speed=1 --episodes=20 --steps=100
+python -m experiments.pong.play_pong --weights=artifacts/pong_model_speed2.pt --max-speed=2 --episodes=20 --steps=100 --render-ascii
+
+pytest tests/test_pong_cerebellar.py -v
+```
+
 ### Physion
 
 Physion experiments apply the same predictive trunk to controlled physical
@@ -840,8 +846,10 @@ aggregate neuron activity and improving velocity readout.
 
 - `experiments/common/`: sparse connections and PI correction.
 - `experiments/moving_dot/`: shallow, deep, multi-dot, cerebellar predictive hierarchy, and ConvLSTM benchmarks.
+- `experiments/pong/`: `16×16` Pong environment, oriented-line V1 microcolumns, direct subtractive feedback, and cerebellar Left/Right motor control.
 - `experiments/video/`: Physion and generic video experiments.
 - `tests/`: deterministic unit and integration tests.
+- [Architecture proposal](PROPOSAL_SKIP_L2_AND_NEURAL_TRANSFORMER.md): revised V1 line microcolumns, direct subtractive feedback, and Pong motor control design.
 - [Model deep dives](MODEL_DEEP_DIVES.md): detailed sweeps and measurements.
 - [Alternative designs](ALTERNATIVE_DESIGNS.md): viable designs not currently
   active.
@@ -897,3 +905,8 @@ aggregate neuron activity and improving velocity readout.
     Excitatory Synaptic Scaling and Intrinsic Excitability Are Coregulated by
     CaMKIV, Whereas Inhibitory Synaptic Scaling Is Under Independent
     Control](https://www.jneurosci.org/content/37/28/6778).
+18. LeCun, Y. et al. (1989). [Backpropagation Applied to Handwritten Zip Code
+    Recognition](https://doi.org/10.1162/neco.1989.1.4.541).
+19. Rao, R. P. N. & Ballard, D. H. (1999). [Predictive coding in the visual
+    cortex: a functional interpretation of some extra-classical receptive-field
+    effects](https://doi.org/10.1038/4580).

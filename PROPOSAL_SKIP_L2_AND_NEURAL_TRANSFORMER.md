@@ -1,91 +1,57 @@
-# Proposal: Direct Cerebellar Input (Skip $L_2$) and a Neuron-Modeled Object-Tracking Transformer
+# Revised Architectural Proposal: Oriented V1 Microcolumns, Direct Subtractive Feedback, and Cerebellar Motor Control on 16×16 Pong
 
-## 1. Diagnosis: Why the Current Cerebellar Stack Underperforms
+## 1. Why the Earlier Moving-Dot Cerebellar Premise Had Fatal Flaws
 
-In the current `CerebellarMovingDotPredictor` ([cerebellar_network.py](experiments/moving_dot/cerebellar_network.py)), an intermediate $L_2$ embedding layer sits between sensory dynamics and the cerebellar loop (`L0, L1, Lp[t-1] -> L2 -> Lg -> Lp -> Lout`), while `l2_vel_head` predicts $\widehat{L_0}[t+1]$ directly from $L_2[t]$.
+Experiments on `5×5` moving-dot prediction exposed three structural flaws in the earlier design:
 
-Measured on the `5×5` moving-dot sweeps (`10,000` steps, `Embed=16×16`, `Granule=40×40`, `Purkinje=16×16`):
-
-| Task                                    | Persistence MSE | `Just L2` MSE Gain | `L2 + Lout` MSE Gain | $L_{\text{out}}$ $\Delta$MSE over $L_2$ | Final Pos Acc |
-| :-------------------------------------- | :-------------: | :----------------: | :------------------: | :-------------------------------------: | :-----------: |
-| **1-Dot** (`cerebellar_model.pt`)       |   `0.080000`    |     `+94.31%`      |      `+95.79%`       |                `+1.47%`                 |    `98.3%`    |
-| **2-Dot** (`cerebellar_model_2dots.pt`) |   `0.143333`    |     `+45.70%`      |      `+45.76%`       |                `+0.07%`                 |    `9.2%`     |
-
-Two structural bottlenecks are visible:
-
-1. **Low-dimensional motion is already solved locally by $L_2$, while higher-dimensional 2-dot structure is lost before $L_g$.** Following Rao & Ballard predictive coding, `l2_vel_head` ($L_2 \to L_0[t+1]$) is _supposed_ to predict its own inputs locally. On 1-dot, that low-dimensional 1st-order prediction already captures `+94.31%`, leaving little residual for $L_g \to L_p \to L_{\text{out}}$ to refine (`+1.47%`). On 2-dot, however, where higher-dimensional feature extraction and nonlinear refinement _are_ needed, `L2` compresses `[L0, L1, Lp[t-1]]` down to `256` units before `Lg` (`1600` units) ever sees the raw velocity/acceleration signals—so $L_{\text{out}}$ only adds `+0.07%`.
-2. **Retinotopic sheets cannot bind object identity.** Even without $L_2$, pixel-indexed sheets mix two dots into one superimposed spatial map. When two dots occupy neighboring pixels, cross paths, or bounce asynchronously, a purely local retinotopic layer has no way to keep Dot A's `(position, velocity)` state separated from Dot B's, causing blurry multi-candidate outputs (`9.2%` PosAcc).
+1. **V1 was not faithfully modeled as oriented local edge detectors.** Using generic Gaussian blobs (`SparseConnectionLayer` over arbitrary patches) omitted what makes biological V1 microcolumns act like local spatial convolutions without weight sharing: each microcolumn in a `5×5` receptive field trims its dendritic connectivity along a **specific line axis/orientation** across `8–16` orientation channels per spatial neighborhood. (Second-order curve/corner composition in V2 would sit on top of V1, though V1 microcolumns alone suffice here.)
+2. **The cerebellum is for motor control, not sensory pixel prediction.** Asking the Purkinje sheet $L_p$ to predict future visual pixels (`L_out -> L0[t+1]`) treated a motor-control circuit like a visual cortex. In biology, cortex builds sensory predictions while the cerebellum (`Lg -> Lp -> motor`) outputs **motor commands** trained by climbing-fiber motor error.
+3. **Predictive feedback created redundant interleaved neurons instead of inhibiting the input signal.** `OpponentFeedbackLayer` doubled every column into an interleaved ON/OFF pair (`2k, 2k+1`) carrying delayed self-feedback. In predictive coding (Rao & Ballard), top-down feedback should **directly subtract/inhibit every neuron of the input signal itself**, suppressing predictable static/repeated input before it enters cortex so only unexpected sensory discrepancies propagate forward.
 
 ---
 
-## 2. Phase 1 Experiment: Skip $L_2$ and Feed Velocity + Acceleration Directly to $L_g$
+## 2. Revised 3-Part Architecture (`experiments/pong/`)
 
-Before adding any new mechanism, test the cerebellar circuit cleanly by removing the $L_2$ shortcut.
+### Part A: Direct Per-Neuron Subtractive Feedback (`DirectFeedbackLayer`)
 
-### Proposed Wiring
+- Instead of duplicating sensory neurons into interleaved `[2k, 2k+1]` pairs, each sensory neuron $i \in \{0 \dots N-1\}$ (`16×16 = 256` pixels) directly receives top-down inhibitory prediction $\hat{x}_i[t]$ learned from V1:
+  $$e_i[t] = x_i[t] - w^{\mathrm{fb}}_i \hat{x}_i[t], \qquad r_i[t] = \operatorname{ReLU}(e_i[t]).$$
+- Static features (walls and stationary paddle) are cancelled directly at the input neurons, while moving ball pixels and paddle motion edges survive inhibition and drive V1.
 
-- **Inputs to Granule $L_g[t]$**: Concatenate `[L0[t], L1[t], Lp[t-1]]` directly into `Lg` (`SparseConnectionLayer` with 2D Gaussian retinotopic masks `build_spatial_mask` and open-loop coincidence thresholding calibrated on $L_g$).
-- **Removed paths**: Remove `L2`, `l2_vel_head`, and `lg_pred` (or keep `lg_pred` disabled by default so $L_g$ is shaped strictly by cerebellar backout and coincidence gating).
-- **Readout**: `Lg[t] -> Lp[t] (basket-cell WTA + EMA homeostasis) -> Lout[t] -> predicted L0[t+1]`.
+### Part B: Faithful V1 Microcolumns with Oriented Line Connectivity (`OrientedV1Microcolumns`)
 
-### Why This Tests the Cerebellar Premise
+- Over each local `5×5` window of the `16×16` field, create `C` microcolumns (`C = 8` or `16` orientation channels) inside a single unshared `SparseConnectionLayer`.
+- **No weight sharing**: each neuron owns independent sparse weights, biases, and PI traces.
+- **Line-shaped connectivity trimming**: for microcolumn orientation $\theta_c = \pi c / C$, retain only synapses inside the `5×5` patch whose perpendicular distance to the axis $\theta_c$ is $\le 0.65$ pixels (a 1-pixel-wide oriented line of length `5`). Thus `8–16` microcolumns per patch act as unshared local oriented line/motion detectors.
+- **Local Rao & Ballard prediction**: V1 projects back (`V1 -> Input`) via a local prediction head $\hat{x}[t+1]$ updated from sensory prediction error $(x[t] - \hat{x}[t])$ using Backout Backprop, directly feeding the top-down inhibitory cancellation loop above.
 
-- Gives the `40×40` sparse granule expansion direct access to **velocity ($L_0$)**, **acceleration ($L_1$)**, and **Purkinje feedback ($L_p[t-1]$)**—effectively upgrading a direct granule–Purkinje predictor with 1st- and 2nd-order temporal dynamics.
-- Forces 100% of velocity prediction through `Lg -> Lp -> Lout`, eliminating the competing `l2_vel_head` shortcut.
-- **Diagnostic outcome**:
-  - If skipping $L_2$ lets `Lg -> Lp -> Lout` match `~95%` (1-dot) and improve 2-dot over `+45.8%`, $L_2$ was purely an interfering bottleneck.
-  - Any remaining 2-dot ceiling (especially low `PosAcc`) cleanly isolates the **object-tracking / binding deficit**.
+### Part C: Cerebellar Motor Control on `16×16` Pong (`Lg -> Lp -> Left/Right`)
 
----
-
-## 3. Phase 2 Proposal: A Simple Neural Transformer for Object Tracking
-
-To track multiple moving dots accurately without autograd or dense matrix multiplication oracles, we need **slot-based attention** built out of our existing neuron primitives (`SparseConnectionLayer`, `TwoInputComparatorLayer`, lateral inhibition, and PI/backout plasticity).
-
-### Core Idea: Route Pixels Into Persistent Object Slots
-
-A standard retinotopic layer binds computation to fixed coordinates `(y, x)`, so every time a dot steps to a new pixel its representation must re-activate different weights. A minimal Slot-Attention Transformer flips this:
-
-- Keep **$K$ object slots** ($k = 1 \dots K$, e.g. $K = 2$ or $3$ neural sub-circuits), each maintaining one tracked object's state $S_k[t]$ (position + velocity).
-- Use **neural cross-attention** over the grid pixels $m = 1 \dots G^2$ to route _only_ the pixels belonging to object $k$ into slot $k$.
-- Run a **shared cerebellar predictor** (`Lg -> Lp -> Lout`) inside/per slot on that unmixed single-object signal, then scatter each slot's predicted next state back to pixel coordinates.
-
-```
-Sensory Grid (m = 1..G²)                Attention Router                  K Object Slots (k = 1..K)
-  Key Km   = [pos_m, L0_m, L1_m]  ──┐
-  Value Vm = [L0_m, L1_m]         ──┼─▶ Opponent Match + Slot WTA (α_km) ─▶ Gated Slot State S_k[t]
-                                    │                                             │
-  Slot Query Q_k = [pred pos_k,  ───┘                                             ▼
-                    pred vel_k]  ◀───── (z⁻¹ feedback) ◀─── Shared Cerebellar Predictor (Lg → Lp → Lout)
-                                                                                  │
-                                                                                  ▼
-                                                             Sum across k = 1..K ─▶ Next L0[t+1]
-```
-
-### Mapping Transformer Operations to Existing Neuron Primitives
-
-| Transformer Component                                    | Standard DL Form                       | Proposed Neural Equivalent (No Autograd)                                                                                                                                                                                                         |
-| :------------------------------------------------------- | :------------------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Tokens ($m = 1 \dots G^2$)**                           | Patch embeddings + positional encoding | Pixel columns carrying sensory `[x_m, L0_m, L1_m]` + fixed 2D coordinate activations `pos_m` (`count_coordinates`).                                                                                                                              |
-| **Slot Queries ($Q_k$)**                                 | Learned latent slot vectors            | Persistent recurrent slot prediction `[ŷ_k, x̂_k, v̂_yk, v̂_xk]` updated by slot feedback (`z⁻¹`).                                                                                                                                                  |
-| **Query–Key Similarity ($Q_k \cdot K_m$)**               | Dot product + scaling                  | **`TwoInputComparatorLayer` / opponent coincidence**: low discrepancy `\|Q_k - pos_m\|` combined with active sensory motion `\|L0_m\|` produces positive affinity unit `A_km`.                                                                   |
-| **Softmax Competition ($\alpha\_{km}$)**                 | $\text{softmax}_k(A_{km})$             | **Basket-cell / interneuron lateral WTA across slots $k$** for each pixel $m$: competing affinity neurons inhibit one another (`α_km = ReLU(A_km - γ Σ_{j≠k} A_jm)`), assigning active pixel $m$ to its closest-matching slot $k^*$.             |
-| **Attention-Weighted Value ($\sum_m \alpha\_{km} V_m$)** | Dynamic bilinear product               | **Thresholded coincidence gating** on `SparseConnectionLayer` edges: value dendrites from pixel $m$ to slot $k$ require both sensory signal $V_m > 0$ and slot-assignment excitation $\alpha_{km} > 0$ (inhibited when competing slots win $m$). |
-| **Per-Token MLP + Residual**                             | Feedforward block                      | **Shared cerebellar predictor (`Lg -> Lp -> Lout`)** operating on Slot $k$'s clean unmixed `(pos, vel, acc)` state, plus residual persistence of slot coordinates.                                                                               |
-| **Credit Assignment**                                    | Backprop through attention             | **Eligibility-gated backout**: prediction error at pixel $m$ is routed back _only_ through the slot $k$ whose assignment edge $\alpha_{km}$ was active on step $t$, updating slot dynamics via `apply_soft_weight_update_` and `PICorrection`.   |
-
-### Handling Unclaimed Dots (New Entries / Collisions)
-
-- If an active velocity pixel $m$ has low affinity with _all_ occupied slots (high opponent discrepancy across $k = 1 \dots K$), a **novelty/mismatch threshold** routes pixel $m$ into the quietest/unoccupied slot (driven by slow EMA activity homeostasis, matching the rest of the codebase).
-- If two dots overlap or collide inside one slot briefly, cross-slot lateral repulsion between slot queries ($|Q_1 - Q_2| < \epsilon$ penalty) and per-slot velocity inertia (`L1` / `Lp` feedback) help each slot keep its own momentum vector through crossing trajectories.
+- **Task**: Deterministic self-contained `16×16` single-player Pong (3 reflecting walls, moving ball, bottom paddle moved **Left / Stay / Right**).
+- **Cerebellar inputs**: Cortical oriented V1 features + recent sensory temporal activity + motor efference copy (`prev_left, prev_right`) project into a sparse high-dimensional granule expansion **`Lg`** (`SparseConnectionLayer` with calibration and EMA homeostasis).
+- **Purkinje sheet **`Lp`**: Reads `Lg` with fixed inhibitory interneurons, EMA homeostasis, and connectivity-matched **basket-cell WTA lateral inhibition** ($r = 0.5\sqrt{\text{connectivity\_ratio}}$).
+- **Motor output **`L_motor`**: Translates Purkinje activity into **2 opponent arrow-controller channels**: `[Left, Right]`. The paddle moves left when `Left > Right + deadzone` and right when `Right > Left + deadzone`.
+- **Climbing-fiber error (no autograd)**: At each step, lateral intercept error between the ball and paddle (`paddle_cx - ball_x` for `Left`, `ball_x - paddle_cx` for `Right`, active especially when the ball approaches the paddle) updates `L_motor -> Lp -> Lg` via local `apply_soft_weight_update_` and `PICorrection`.
 
 ---
 
-## 4. Incremental Evaluation Plan
+## 3. Success Criteria
 
-1. **Step 1 — Skip-$L_2$ Baseline**:
-   Add a `--skip-l2` mode (or direct cerebellar variant) feeding `[L0, L1, Lp[t-1]]` directly to `Lg -> Lp -> Lout`, removing `l2_vel_head`. Run 1-dot and 2-dot `5×5` (`10,000` steps) to establish what pure velocity + acceleration in `Lg` achieves.
-2. **Step 2 — 2-Slot Neural Cross-Attention Prototype**:
-   Implement $K=2$ slots with fixed 2D position codes (`pos_m`), opponent `Q_k vs pos_m` comparators, lateral WTA routing across slots, and gated value transfer into two shared-weight cerebellar predictors. Compare 2-dot `MSE Gain` and `Pos Acc` directly against the `+45.76%` / `9.2%` baseline.
-3. **Step 3 — Learned Keys & Slot-Interaction Granule Mixing**:
-   Unfreeze `Q`/`K` feature weights under backout plasticity so slots can bind to non-spatial features (e.g. velocity direction or appearance) and allow cross-slot inputs in `Lg` to model dot–dot collisions.
+1. **Direct feedback suppression**: Static `16×16` Pong walls are suppressed on input neurons (`DirectFeedbackLayer`) without doubling the input layer into interleaved neurons.
+2. **Line-mask specialization**: `OrientedV1Microcolumns` trims connections strictly along oriented `5×5` lines (`0` weights outside line masks) with no weight sharing.
+3. **Motor control learning**: On `16×16` Pong without autograd, the cerebellar controller (`Lg -> Lp -> Left/Right`) learns from online rallies to track and bounce the ball significantly above untrained/random baseline hit rate (`>80%` catch/return rate and longer rallies), verified with unit tests and a trajectory GIF.
+
+---
+
+## 4. Future Experiment: Dopaminergic Reward Checkpointing & Rollback
+
+While the current motor circuit uses fast glutamatergic/climbing-fiber error (`target_motor - motor_out`), `16×16` Pong provides sparse scalar **dopamine events**:
+
+- **Positive burst above tonic** (`reward > 0`): paddle hits/returns the ball (`info.hit`).
+- **Dip below tonic** (`reward < 0`): paddle misses the ball (`info.miss`).
+
+A future experiment can add a dopaminergic neuromodulatory gate alongside local plasticity:
+
+1. **Checkpoint good weights on positive dopamine bursts** (or rising rally/hit streaks between positive events).
+2. **Detect policy/performance degradation** on negative dopamine events below tonic baseline (e.g. consecutive misses or drop in rolling hit rate relative to the checkpointed baseline).
+3. **Rollback to the last checkpointed weights** while preserving exploration noise or adjusting plasticity gain, protecting good motor policies from destructive weight drift.
