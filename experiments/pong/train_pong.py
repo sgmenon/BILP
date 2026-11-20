@@ -81,9 +81,12 @@ def evaluate_pong(
                 action_matches += 1
             lat_errs.append(abs(info.lateral_error))
             if prev_frame is not None:
-                input_mses.append(float(rec.signed_input_error.square().mean().item()))
+                non_pad = (model.grid_size - 1) * model.grid_size
+                input_mses.append(
+                    float(rec.signed_input_error[:non_pad].square().mean().item())
+                )
                 persist_err = info.frame.flatten().to(model.device) - prev_frame
-                persist_mses.append(float(persist_err.square().mean().item()))
+                persist_mses.append(float(persist_err[:non_pad].square().mean().item()))
                 int_input_mses.append(
                     float(
                         rec.signed_input_error[interior_mask_flat]
@@ -307,7 +310,7 @@ def run_pong_experiment(
             )
         info = train_env.step(action)
         if info.hit:
-            model.apply_dopamine(1.0)
+            model.apply_dopamine(0.25)
             da_bursts += 1
         elif info.miss:
             g_tmp = model.grid_size
@@ -366,7 +369,7 @@ def main() -> None:
     parser.add_argument("--observations", type=int, default=8000)
     parser.add_argument("--eval-interval", type=int, default=1000)
     parser.add_argument("--v1-orientations", type=int, default=8)
-    parser.add_argument("--v1-2-channels", type=int, default=16)
+    parser.add_argument("--v1-2-channels", type=int, default=8)
     parser.add_argument(
         "--v1-mask-mode", type=str, choices=("lines", "random"), default="lines"
     )

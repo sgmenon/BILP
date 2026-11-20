@@ -41,11 +41,11 @@ def test_v1_microcolumn_line_masks_are_local_and_unshared() -> None:
     assert int(ch4_weights.sum().item()) == 5
     assert ch4_weights[6:11, 8].all()
 
-    # No weight sharing across spatial locations in network (3 input streams: pos/vel/acc)
+    # No weight sharing across spatial locations in network (4 input streams: pos/neg/vel_on/vel_off)
     model = DirectFeedbackV1CerebellarPong(grid_size=16, v1_orientations=8, seed=3)
     assert model.v1.target_count == 16 * 16 * 8
-    assert model.v1.source_count == 3 * 16 * 16
-    assert model.v1.edge_count == 3 * int(mask.sum().item())
+    assert model.v1.source_count == 4 * 16 * 16
+    assert model.v1.edge_count == 4 * int(mask.sum().item())
 
     # Random local 5x5 patch control preserves exact fan-in and edge count for A/B testing
     random_model = DirectFeedbackV1CerebellarPong(
@@ -63,8 +63,8 @@ def test_direct_subtractive_feedback_and_motor_learning() -> None:
     frames = [env.step(0).frame for _ in range(40)]
     model.calibrate(frames)
 
-    # Direct feedback operates on exact 256 input neurons (no interleaved 2N layer)
-    assert model.v1_pred.target_count == 16 * 16
+    # Paired non-negative ON/OFF residual channels per pixel (2 * 256 = 512)
+    assert model.v1_pred.target_count == 2 * 16 * 16
     assert model.l_motor.target_count == 2
 
     # Run brief online training and verify action match / wall suppression improve
@@ -159,3 +159,8 @@ def test_pong_save_load_and_variable_speed(tmp_path) -> None:
     assert torch.allclose(
         model.forward(frame).motor_out, loaded.forward(frame).motor_out
     )
+    for idx in model.dopamine_layer_indices:
+        assert torch.allclose(loaded.anchor_weights[idx], model.anchor_weights[idx])
+        assert torch.allclose(loaded.anchor_biases[idx], model.anchor_biases[idx])
+        assert torch.allclose(loaded.anchor_integrals[idx], model.anchor_integrals[idx])
+        assert torch.allclose(loaded.anchor_kp_w[idx], model.anchor_kp_w[idx])

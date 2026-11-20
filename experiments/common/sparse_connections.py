@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
+from math import ceil
 
 import torch
 from torch import Tensor
@@ -414,3 +416,203 @@ class OpponentFeedbackLayer(SparseConnectionLayer):
         if self._initial_feedback_scale != 1.0:
             return self._initial_feedback_scale
         return self.balance_feedback(source_samples)
+
+
+class TwoInputComparatorLayer(SparseConnectionLayer):
+    """Opponent comparator contrasting a feedforward stream against a feedback prediction.
+
+    Target pairs:
+        Even index 2k (ON): +1 * input_a - 1 * input_b - bias
+        Odd index 2k+1 (OFF): -1 * input_a + 1 * input_b - bias
+    """
+
+    has_feedback: bool = True
+
+    def __init__(
+        self,
+        stream_size: int,
+        *,
+        generator: torch.Generator,
+        weight_low: float = 0.08,
+        weight_high: float = 0.20,
+        bias_low: float = 0.005,
+        bias_high: float = 0.02,
+    ) -> None:
+        self.stream_size = stream_size
+        source_count = 2 * stream_size
+        target_count = 2 * stream_size
+        super().__init__(
+            source_count,
+            target_count,
+            generator=generator,
+            weight_low=weight_low,
+            weight_high=weight_high,
+            bias_low=bias_low,
+            bias_high=bias_high,
+        )
+        weight_pairs = self.weight.view(stream_size, 2, source_count)
+        bias_pairs = self.bias.view(stream_size, 2, source_count)
+        weight_pairs[:, 1, :].copy_(weight_pairs[:, 0, :])
+        bias_pairs[:, 1, :].copy_(bias_pairs[:, 0, :])
+
+        col_target = self.target_index // 2
+        col_source_a = self.source_index
+        col_source_b = self.source_index - stream_size
+        keep_a = (self.source_index < stream_size) & (col_source_a == col_target)
+        keep_b = (self.source_index >= stream_size) & (col_source_b == col_target)
+        self.filter_edges(keep_a | keep_b)
+
+    def edge_sign(self, source_sign: Tensor | None = None) -> Tensor:
+        is_stream_b = self.source_index >= self.stream_size
+        is_off_target = (self.target_index % 2) == 1
+        return torch.where(
+            is_stream_b == is_off_target,
+            self.weight.new_ones(self.edge_count),
+            -self.weight.new_ones(self.edge_count),
+        )
+
+    def forward(self, stream_a: Tensor, stream_b: Tensor) -> tuple[Tensor, Tensor]:
+        """Compute ON/OFF opponent discrepancy between stream_a and stream_b."""
+        source = torch.cat([stream_a, stream_b])
+        contribution = self.edge_contribution(source)
+        edge_sign = self.edge_sign()
+        integrated = torch.zeros(
+            self.target_count,
+            dtype=source.dtype,
+            device=source.device,
+        )
+        integrated.scatter_add_(0, self.target_index, edge_sign * contribution)
+        target = torch.relu(integrated)
+        return target, contribution
+
+    def calibrate_biases(
+        self,
+        sample_sources: Callable[[], tuple[Tensor, Tensor]],
+        quantile: float,
+    ) -> tuple[Tensor, Tensor]:
+        """Calibrate comparator gate thresholds from unlabeled stream samples."""
+        stream_a_samples, stream_b_samples = sample_sources()
+        source_samples = torch.cat([stream_a_samples, stream_b_samples], dim=1)
+        threshold = torch.quantile(source_samples, quantile, dim=0)
+        self.bias.copy_(self.weight * threshold[self.source_index])
+        return source_samples, threshold
+
+
+def count_coordinates(count: int, channels: int = 1) -> Tensor:
+    """Return normalized 2D Cartesian coordinates [N, 2] in [0, 1] for any neuron count."""
+    spatial_count = ceil(count / channels)
+    side = max(1, ceil(math.sqrt(spatial_count)))
+    spatial_index = torch.arange(count) // channels
+    y = spatial_index // side
+    x = spatial_index % side
+    return torch.stack(
+        [
+            (y.to(torch.float32) + 0.5) / side,
+            (x.to(torch.float32) + 0.5) / side,
+        ],
+        dim=1,
+    )
+
+
+def build_spatial_mask(
+    source_coords: Tensor,
+    target_coords: Tensor,
+    connectivity_ratio: float,
+    sigma: float,
+    generator: torch.Generator,
+) -> Tensor:
+    """Generate a 2D Gaussian retinotopic connection mask."""
+    target_count = target_coords.shape[0]
+    source_count = source_coords.shape[0]
+    dist_sq = torch.cdist(target_coords, source_coords, p=2).square()
+    prob = torch.exp(-dist_sq / (2.0 * sigma * sigma))
+    k = max(1, min(ceil(connectivity_ratio * source_count), source_count))
+    selected_indices = torch.multinomial(
+        prob, k, replacement=False, generator=generator
+    )
+    target_idx = torch.arange(target_count).unsqueeze(1).expand(-1, k).flatten()
+    source_idx = selected_indices.flatten()
+    flat_edge_idx = target_idx * source_count + source_idx
+    keep = torch.zeros(target_count * source_count, dtype=torch.bool)
+    keep[flat_edge_idx] = True
+    return keep
+
+
+def apply_purkinje_basket_wta(
+    activations: Tensor,
+    neighbor_mask: Tensor | None,
+) -> Tensor:
+    """Apply basket-cell lateral inhibition within the given spatial neighbor mask."""
+    if neighbor_mask is None or not torch.any(activations > 0):
+        return activations
+    n = activations.numel()
+    nbr_vals = torch.where(
+        neighbor_mask,
+        activations.unsqueeze(0),
+        torch.zeros_like(activations).unsqueeze(0),
+    )
+    nbr_max = nbr_vals.max(dim=1).values
+    idx = torch.arange(n, device=activations.device)
+    nbr_min_tie_idx = (
+        torch.where(
+            neighbor_mask & (activations.unsqueeze(0) == nbr_max.unsqueeze(1)),
+            idx.unsqueeze(0),
+            n,
+        )
+        .min(dim=1)
+        .values
+    )
+    is_winner = (activations > 0) & (
+        (activations > nbr_max) | ((activations == nbr_max) & (idx < nbr_min_tie_idx))
+    )
+    return torch.where(is_winner, activations, torch.zeros_like(activations))
+
+
+def integrate_sparse_layer(
+    layer: SparseConnectionLayer,
+    source: Tensor,
+    *,
+    edge_sign: Tensor | None = None,
+    source_sign: Tensor | None = None,
+) -> tuple[Tensor, Tensor]:
+    """Return signed whole-neuron soma drive u_j and per-edge dendritic contribution q_ij."""
+    contribution = layer.edge_contribution(source)
+    sign = layer.edge_sign(source_sign) if edge_sign is None else edge_sign
+    integrated = torch.zeros(
+        layer.target_count,
+        dtype=source.dtype,
+        device=source.device,
+    )
+    integrated.scatter_add_(
+        0,
+        layer.target_index,
+        sign * contribution,
+    )
+    return integrated, contribution
+
+
+def forward_sparse_layer(
+    layer: SparseConnectionLayer,
+    source: Tensor,
+    *,
+    ais_threshold: Tensor | None = None,
+    neuron_weight: Tensor | None = None,
+    edge_sign: Tensor | None = None,
+    source_sign: Tensor | None = None,
+    wta_neighbor_mask: Tensor | None = None,
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Forward pass y_j = a_j * ReLU(u_j - theta_j), returning (target, active, contribution)."""
+    integrated, contribution = integrate_sparse_layer(
+        layer,
+        source,
+        edge_sign=edge_sign,
+        source_sign=source_sign,
+    )
+    if ais_threshold is not None:
+        activated = torch.relu(integrated - ais_threshold)
+    else:
+        activated = torch.relu(integrated)
+    target = activated if neuron_weight is None else neuron_weight * activated
+    if wta_neighbor_mask is not None:
+        target = apply_purkinje_basket_wta(target, wta_neighbor_mask)
+    return target, contribution > 0, contribution

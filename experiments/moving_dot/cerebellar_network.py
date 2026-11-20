@@ -10,10 +10,22 @@ from typing import Callable
 import torch
 from torch import Tensor
 
-from experiments.common.adaptive_correction import PICorrection
+from experiments.common.adaptive_correction import (
+    PICorrection,
+    apply_soft_weight_update_,
+    backout_sparse_layer,
+    calibrate_bcm_state,
+    update_bcm_activity,
+)
 from experiments.common.sparse_connections import (
     OpponentFeedbackLayer,
     SparseConnectionLayer,
+    TwoInputComparatorLayer,
+    apply_purkinje_basket_wta,
+    build_spatial_mask,
+    count_coordinates,
+    forward_sparse_layer,
+    integrate_sparse_layer,
 )
 
 
@@ -37,155 +49,6 @@ class CerebellarRecord:
     def comparator_lfb(self) -> Tensor:
         """Backwards compatibility alias for the feedback prediction stream."""
         return self.feedback_lp if self.feedback_lp is not None else self.purkinje_lp
-
-
-def apply_soft_weight_update_(
-    weight: Tensor,
-    update: Tensor,
-    *,
-    minimum_weight: float,
-    maximum_weight: float | None = None,
-) -> None:
-    """Apply an additive local update without making depression irreversible."""
-    denominator = weight.clamp_min(max(minimum_weight, torch.finfo(weight.dtype).eps))
-    depressed = weight * torch.exp((update / denominator).clamp(min=-20.0, max=0.0))
-    updated = torch.where(update < 0, depressed, weight + update).clamp_min(
-        minimum_weight
-    )
-    if maximum_weight is not None:
-        updated = updated.clamp_max(maximum_weight)
-    weight.copy_(updated)
-
-
-class TwoInputComparatorLayer(SparseConnectionLayer):
-    """Opponent comparator contrasting a feedforward stream against a feedback prediction.
-
-    Target pairs:
-        Even index 2k (ON): +1 * input_a - 1 * input_b - bias
-        Odd index 2k+1 (OFF): -1 * input_a + 1 * input_b - bias
-    """
-
-    has_feedback: bool = True
-
-    def __init__(
-        self,
-        stream_size: int,
-        *,
-        generator: torch.Generator,
-        weight_low: float = 0.08,
-        weight_high: float = 0.20,
-        bias_low: float = 0.005,
-        bias_high: float = 0.02,
-    ) -> None:
-        self.stream_size = stream_size
-        source_count = 2 * stream_size
-        target_count = 2 * stream_size
-        super().__init__(
-            source_count,
-            target_count,
-            generator=generator,
-            weight_low=weight_low,
-            weight_high=weight_high,
-            bias_low=bias_low,
-            bias_high=bias_high,
-        )
-        # Pair weights and biases across ON/OFF targets
-        weight_pairs = self.weight.view(stream_size, 2, source_count)
-        bias_pairs = self.bias.view(stream_size, 2, source_count)
-        weight_pairs[:, 1, :].copy_(weight_pairs[:, 0, :])
-        bias_pairs[:, 1, :].copy_(bias_pairs[:, 0, :])
-
-        # Filter edges to channel-local comparison: stream_a[k] and stream_b[k] to column k
-        col_target = self.target_index // 2
-        col_source_a = self.source_index
-        col_source_b = self.source_index - stream_size
-        keep_a = (self.source_index < stream_size) & (col_source_a == col_target)
-        keep_b = (self.source_index >= stream_size) & (col_source_b == col_target)
-        self.filter_edges(keep_a | keep_b)
-
-    def edge_sign(self, source_sign: Tensor | None = None) -> Tensor:
-        """Intrinsic opponent signs:
-
-        Input A (source < stream_size):
-            +1 for ON (target % 2 == 0)
-            -1 for OFF (target % 2 == 1)
-        Input B (source >= stream_size):
-            -1 for ON (target % 2 == 0)
-            +1 for OFF (target % 2 == 1)
-        """
-        is_stream_b = self.source_index >= self.stream_size
-        is_off_target = (self.target_index % 2) == 1
-        return torch.where(
-            is_stream_b == is_off_target,
-            self.weight.new_ones(self.edge_count),
-            -self.weight.new_ones(self.edge_count),
-        )
-
-    def forward(self, stream_a: Tensor, stream_b: Tensor) -> tuple[Tensor, Tensor]:
-        """Compute ON/OFF opponent discrepancy between stream_a and stream_b."""
-        source = torch.cat([stream_a, stream_b])
-        contribution = self.edge_contribution(source)
-        edge_sign = self.edge_sign()
-        integrated = torch.zeros(
-            self.target_count,
-            dtype=source.dtype,
-            device=source.device,
-        )
-        integrated.scatter_add_(0, self.target_index, edge_sign * contribution)
-        target = torch.relu(integrated)
-        return target, contribution
-
-    def calibrate_biases(
-        self,
-        sample_sources: Callable[[], tuple[Tensor, Tensor]],
-        quantile: float,
-    ) -> tuple[Tensor, Tensor]:
-        """Calibrate comparator gate thresholds from unlabeled stream samples."""
-        stream_a_samples, stream_b_samples = sample_sources()
-        source_samples = torch.cat([stream_a_samples, stream_b_samples], dim=1)
-        threshold = torch.quantile(source_samples, quantile, dim=0)
-        self.bias.copy_(self.weight * threshold[self.source_index])
-        return source_samples, threshold
-
-
-def count_coordinates(count: int, channels: int = 1) -> Tensor:
-    """Return normalized 2D Cartesian coordinates [N, 2] in [0, 1] for any neuron count."""
-    spatial_count = ceil(count / channels)
-    side = max(1, ceil(math.sqrt(spatial_count)))
-    spatial_index = torch.arange(count) // channels
-    y = spatial_index // side
-    x = spatial_index % side
-    return torch.stack(
-        [
-            (y.to(torch.float32) + 0.5) / side,
-            (x.to(torch.float32) + 0.5) / side,
-        ],
-        dim=1,
-    )
-
-
-def build_spatial_mask(
-    source_coords: Tensor,
-    target_coords: Tensor,
-    connectivity_ratio: float,
-    sigma: float,
-    generator: torch.Generator,
-) -> Tensor:
-    """Generate a 2D Gaussian retinotopic connection mask."""
-    target_count = target_coords.shape[0]
-    source_count = source_coords.shape[0]
-    dist_sq = torch.cdist(target_coords, source_coords, p=2).square()
-    prob = torch.exp(-dist_sq / (2.0 * sigma * sigma))
-    k = max(1, min(ceil(connectivity_ratio * source_count), source_count))
-    selected_indices = torch.multinomial(
-        prob, k, replacement=False, generator=generator
-    )
-    target_idx = torch.arange(target_count).unsqueeze(1).expand(-1, k).flatten()
-    source_idx = selected_indices.flatten()
-    flat_edge_idx = target_idx * source_count + source_idx
-    keep = torch.zeros(target_count * source_count, dtype=torch.bool)
-    keep[flat_edge_idx] = True
-    return keep
 
 
 class CerebellarMovingDotPredictor:
@@ -705,52 +568,31 @@ class CerebellarMovingDotPredictor:
 
     def _integrate_sparse_layer(self, layer_index: int, source: Tensor) -> Tensor:
         """Integrate signed dendritic edge contributions into soma drive before AIS thresholding."""
-        layer = self.layers[layer_index]
-        contribution = layer.edge_contribution(source)
-        edge_sign = layer.edge_sign(self.layer_source_signs[layer_index])
-        integrated = torch.zeros(
-            layer.target_count,
-            dtype=source.dtype,
-            device=source.device,
+        integrated, _ = integrate_sparse_layer(
+            self.layers[layer_index],
+            source,
+            source_sign=self.layer_source_signs[layer_index],
         )
-        integrated.scatter_add_(0, layer.target_index, edge_sign * contribution)
         return integrated
 
     def _apply_purkinje_basket_wta(self, activations: Tensor) -> Tensor:
         """Apply basket-cell lateral inhibition within spatial radius 0.5 * sqrt(connectivity_ratio)."""
-        if self.purkinje_basket_neighbor_mask is None or not torch.any(activations > 0):
-            return activations
-        n = activations.numel()
-        nbr_vals = torch.where(
-            self.purkinje_basket_neighbor_mask,
-            activations.unsqueeze(0),
-            torch.zeros_like(activations).unsqueeze(0),
+        return apply_purkinje_basket_wta(
+            activations, self.purkinje_basket_neighbor_mask
         )
-        nbr_max = nbr_vals.max(dim=1).values
-        idx = torch.arange(n, device=activations.device)
-        nbr_min_tie_idx = (
-            torch.where(
-                self.purkinje_basket_neighbor_mask
-                & (activations.unsqueeze(0) == nbr_max.unsqueeze(1)),
-                idx.unsqueeze(0),
-                n,
-            )
-            .min(dim=1)
-            .values
-        )
-        is_winner = (activations > 0) & (
-            (activations > nbr_max)
-            | ((activations == nbr_max) & (idx < nbr_min_tie_idx))
-        )
-        return torch.where(is_winner, activations, torch.zeros_like(activations))
 
     def _forward_sparse_layer(self, layer_index: int, source: Tensor) -> Tensor:
         """Forward pass through a signed sparse layer with AIS threshold."""
-        integrated = self._integrate_sparse_layer(layer_index, source)
-        out = torch.relu(integrated - self.ais_threshold[layer_index])
-        if layer_index == 4:
-            out = self._apply_purkinje_basket_wta(out)
-        return out
+        target, _, _ = forward_sparse_layer(
+            self.layers[layer_index],
+            source,
+            ais_threshold=self.ais_threshold[layer_index],
+            source_sign=self.layer_source_signs[layer_index],
+            wta_neighbor_mask=(
+                self.purkinje_basket_neighbor_mask if layer_index == 4 else None
+            ),
+        )
+        return target
 
     def forward(self, current_frame: Tensor) -> CerebellarRecord:
         """Execute one discrete-time forward pass across all blocks."""
@@ -829,45 +671,31 @@ class CerebellarMovingDotPredictor:
         regulate_ais_threshold: bool = True,
     ) -> None:
         """Update fast and slow squared-activity EMAs and modulate per-neuron homeostasis."""
-        activity_ema = self.recent_squared_activity[layer_index]
-        activity_threshold = self.sliding_activity_threshold[layer_index]
-        baseline = self.baseline_squared_activity[layer_index]
-        squared_output = recorded_target.square()
         ema_gain = (
             self.purkinje_recent_activity_gain
             if layer_index == 4
             else self.recent_activity_gain
         )
-        activity_ema.lerp_(squared_output, ema_gain)
-        activity_threshold.lerp_(squared_output, self.sliding_threshold_gain)
-        if torch.any(baseline > 0):
-            activity_threshold.clamp_(min=0.5 * baseline, max=2.0 * baseline)
-
-        activity_floor = (0.01 * activity_threshold.mean()).clamp_min(1e-6)
-        activity_ratio = torch.sqrt(
-            (activity_ema + activity_floor) / (activity_threshold + activity_floor)
+        update_bcm_activity(
+            self.layers[layer_index],
+            recorded_target,
+            recent_squared_activity=self.recent_squared_activity[layer_index],
+            sliding_activity_threshold=self.sliding_activity_threshold[layer_index],
+            neuron_bias_proportional_gain=self.neuron_bias_proportional_gain[
+                layer_index
+            ],
+            bias_proportional_gain=self.bias_proportional_gain,
+            recent_activity_gain=ema_gain,
+            sliding_threshold_gain=self.sliding_threshold_gain,
+            minimum_ais_gain_ratio=self.minimum_ais_gain_ratio,
+            maximum_ais_gain_ratio=self.maximum_ais_gain_ratio,
+            baseline_squared_activity=self.baseline_squared_activity[layer_index],
+            regulate_threshold=regulate_ais_threshold,
+            ais_threshold=self.ais_threshold[layer_index],
+            regulate_somatic_ais=(layer_index == 2),
+            threshold_drift_gain=0.1,
+            upper_rel_clamp=1.0 if layer_index == 4 else 2.0,
         )
-        gain_correction = 1.0 - activity_ratio
-        bias_gain = self.neuron_bias_proportional_gain[layer_index]
-        bias_gain.add_(
-            self.sliding_threshold_gain * self.bias_proportional_gain * gain_correction
-        ).clamp_(
-            min=self.minimum_ais_gain_ratio * self.bias_proportional_gain,
-            max=self.maximum_ais_gain_ratio * self.bias_proportional_gain,
-        )
-        if regulate_ais_threshold:
-            rms_fast = torch.sqrt(activity_ema + 1e-12)
-            rms_slow = torch.sqrt(activity_threshold + 1e-12)
-            layer = self.layers[layer_index]
-            upper_rel = 1.0 if layer_index == 4 else 2.0
-            rel_err = (rms_fast - rms_slow) / rms_slow.clamp_min(1e-3)
-            bias_drift = (
-                0.1 * self.bias_proportional_gain * rel_err.clamp(-1.0, upper_rel)
-            )
-            if layer_index == 2 and torch.any(self.ais_threshold[2] > 0):
-                self.ais_threshold[2].add_(bias_drift).clamp_min_(0.0)
-            else:
-                layer.bias.add_(bias_drift[layer.target_index]).clamp_min_(0.0)
 
     def _backout_source_error(
         self,
@@ -880,59 +708,25 @@ class CerebellarMovingDotPredictor:
     ) -> Tensor:
         """Update layer and compute requested source changes via plasticity replay."""
         layer = self.layers[layer_index]
-        controller = self.controllers[layer_index]
-        src_active = source[layer.source_index] > 0
-        if not torch.any(src_active):
-            return torch.zeros_like(source)
-
-        conn_density = layer.edge_count / max(
-            layer.source_count * layer.target_count, 1
-        )
-        src_energy = float(source.square().sum().item()) * conn_density
-        norm_factor = max(1.0, src_energy)
-
-        bias_gain = self.neuron_bias_proportional_gain[layer_index]
-        edge_sign = layer.edge_sign(self.layer_source_signs[layer_index])
-        assigned = edge_sign * target_correction[layer.target_index] * src_active
-        if self.bias_proportional_gain > 0:
-            proportional_scale = (
-                bias_gain[layer.target_index] / self.bias_proportional_gain
-            )
-        else:
-            proportional_scale = 1.0
-        deltas = controller.update(
-            assigned / norm_factor,
-            proportional_scale=proportional_scale,
-        )
-        controller.advance_cycle()
-        layer.bias.sub_(deltas).clamp_min_(0.0)
-
-        effective_lr = (self.weight_learning_rate * learning_rate_scale) / norm_factor
-        weight_update = effective_lr * assigned * source[layer.source_index]
         default_min_w = max(
             self.minimum_weight, 0.1 * float(layer.weight.mean().item())
         )
-        apply_soft_weight_update_(
-            layer.weight,
-            weight_update,
+        return backout_sparse_layer(
+            layer,
+            self.controllers[layer_index],
+            source,
+            target_correction,
+            source_sign=self.layer_source_signs[layer_index],
+            neuron_dendritic_bias_gain=self.neuron_bias_proportional_gain[layer_index],
+            neuron_dendritic_weight_gain=None,
+            bias_proportional_gain=self.bias_proportional_gain,
+            weight_learning_rate=self.weight_learning_rate,
             minimum_weight=default_min_w if min_weight is None else min_weight,
             maximum_weight=self.maximum_weight,
-        )
-
-        source_correction_sum = torch.zeros_like(source)
-        active_error_weight_sum = torch.zeros_like(source)
-        has_error = (target_correction[layer.target_index].abs() > 1e-6) & src_active
-        source_correction_sum.scatter_add_(
-            0, layer.source_index, assigned * layer.weight
-        )
-        active_error_weight_sum.scatter_add_(
-            0,
-            layer.source_index,
-            layer.weight * has_error.to(source.dtype),
-        )
-        mean_w = max(float(layer.weight.mean().item()), 1e-6)
-        return (source_correction_sum / (active_error_weight_sum + mean_w)) * (
-            source > 0
+            learning_rate_scale=learning_rate_scale,
+            eligibility_mode="source",
+            normalization_mode="layer_density",
+            advance_cycle=True,
         )
 
     @staticmethod
@@ -1043,14 +837,17 @@ class CerebellarMovingDotPredictor:
 
     def _calibrate_bcm_state(self, layer_index: int, outputs: Tensor) -> None:
         """Initialize fast and slow squared-activity EMAs equally from calibration outputs."""
-        target_sq = outputs.square().mean(dim=0)
-        mean_sq = target_sq.mean().clamp_min(1e-6)
-        target_sq = target_sq.clamp_min(0.25 * mean_sq)
-        self.recent_squared_activity[layer_index].copy_(target_sq)
-        self.sliding_activity_threshold[layer_index].copy_(target_sq)
-        self.baseline_squared_activity[layer_index].copy_(target_sq)
-        self.neuron_bias_proportional_gain[layer_index].fill_(
-            self.bias_proportional_gain
+        calibrate_bcm_state(
+            outputs,
+            recent_squared_activity=self.recent_squared_activity[layer_index],
+            sliding_activity_threshold=self.sliding_activity_threshold[layer_index],
+            baseline_squared_activity=self.baseline_squared_activity[layer_index],
+            neuron_bias_proportional_gain=self.neuron_bias_proportional_gain[
+                layer_index
+            ],
+            bias_proportional_gain=self.bias_proportional_gain,
+            min_floor_fraction=0.25,
+            use_active_mean=False,
         )
 
     def _calibrate_layer_thresholds(
