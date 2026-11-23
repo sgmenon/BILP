@@ -19,14 +19,20 @@ def apply_soft_weight_update_(
     maximum_weight: float | None = None,
 ) -> None:
     """Apply an additive local update without making depression irreversible."""
-    denominator = weight.clamp_min(max(minimum_weight, torch.finfo(weight.dtype).eps))
-    depressed = weight * torch.exp((update / denominator).clamp(min=-20.0, max=0.0))
-    updated = torch.where(update < 0, depressed, weight + update).clamp_min(
-        minimum_weight
-    )
-    if maximum_weight is not None:
-        updated = updated.clamp_max(maximum_weight)
-    weight.copy_(updated)
+    neg = update < 0
+    pos = update > 0
+    if torch.any(neg):
+        w_neg = weight[neg]
+        denom = w_neg.clamp_min(max(minimum_weight, torch.finfo(weight.dtype).eps))
+        depressed = (
+            w_neg * torch.exp((update[neg] / denom).clamp(min=-20.0, max=0.0))
+        ).clamp_min(minimum_weight)
+        weight[neg] = depressed
+    if torch.any(pos):
+        w_pos = (weight[pos] + update[pos]).clamp_min(minimum_weight)
+        if maximum_weight is not None:
+            w_pos = w_pos.clamp_max(maximum_weight)
+        weight[pos] = w_pos
 
 
 class PICorrection:
@@ -65,16 +71,18 @@ class PICorrection:
         proportional_scale: Tensor | float = 1.0,
     ) -> Tensor:
         active = correction != 0
-        accumulated = (self.integral + correction).clamp(
+        integ = self.integral.view_as(correction)
+        accumulated = (integ + correction).clamp(
             min=-self.integral_limit,
             max=self.integral_limit,
         )
-        self.integral = torch.where(active, accumulated, self.integral)
+        updated_integ = torch.where(active, accumulated, integ)
+        self.integral = updated_integ.view(-1)
         pi_correction = (
             self.proportional_gain * proportional_scale * correction
-            + self.integral_gain * self.integral
+            + self.integral_gain * updated_integ
         )
-        return torch.where(active, pi_correction, 0.0)
+        return torch.where(active, pi_correction, 0.0).view(-1)
 
     def filter_connections(self, keep: Tensor) -> None:
         """Keep integral state aligned with physically retained edges."""
@@ -107,21 +115,18 @@ def update_correction_gains(
     """Adapt neuron-owned dendritic proportional gains from correction persistence (README eq. 363-396)."""
     if adaptation_rate <= 0.0:
         return
+    flat_corr = edge_correction.view(-1)
     integral = controller.integral
-    active = (edge_correction != 0) if active_mask is None else active_mask
-    correction = torch.where(active, edge_correction, 0.0)
+    active = (flat_corr != 0) if active_mask is None else active_mask.view(-1)
+    correction = torch.where(active, flat_corr, 0.0)
     history = torch.where(active, integral, 0.0)
-    numerator = correction.new_zeros(layer.target_count)
-    correction_energy = correction.new_zeros(layer.target_count)
-    history_energy = correction.new_zeros(layer.target_count)
-    numerator.scatter_add_(0, layer.target_index, correction * history)
-    correction_energy.scatter_add_(0, layer.target_index, correction.square())
-    history_energy.scatter_add_(0, layer.target_index, history.square())
+    numerator = layer.sum_by_target(correction * history)
+    correction_energy = layer.sum_by_target(correction.square())
+    history_energy = layer.sum_by_target(history.square())
     denominator = torch.sqrt(correction_energy * history_energy)
-    eps = torch.finfo(denominator.dtype).eps
     persistence = torch.where(
-        denominator > eps,
-        numerator / denominator.clamp_min(eps),
+        denominator > 1e-12,
+        numerator / denominator.clamp_min(1e-12),
         torch.zeros_like(numerator),
     )
     neuron_dendritic_bias_gain.add_(
@@ -197,7 +202,9 @@ def update_bcm_activity(
         ):
             ais_threshold.add_(bias_drift).clamp_min_(0.0)
         else:
-            layer.bias.add_(bias_drift[layer.target_index]).clamp_min_(0.0)
+            layer.as_target_grid(layer.bias).add_(
+                layer.broadcast_from_target(bias_drift)
+            ).clamp_min_(0.0)
 
 
 def calibrate_bcm_state(
@@ -252,44 +259,52 @@ def backout_sparse_layer(
     eligibility_mode: str = "dendritic",
     normalization_mode: str = "target_nlms",
     advance_cycle: bool = False,
+    compute_source_correction: bool = True,
 ) -> Tensor:
     """Update sparse layer biases and weights locally and compute requested source corrections."""
-    contribution = layer.edge_contribution(source)
+    src_at_edges = source[layer.source_index]
     if eligibility_mode == "source":
-        recorded_active = source[layer.source_index] > 0
+        recorded_active = src_at_edges > 0
+        if layer.valid_mask is not None:
+            recorded_active = recorded_active & layer.valid_mask
     else:
-        recorded_active = contribution > 0
+        recorded_active = layer.edge_contribution(source) > 0
     if not torch.any(recorded_active):
+        if advance_cycle:
+            controller.advance_cycle()
         return torch.zeros_like(source)
 
-    if neuron_weight is not None:
-        drive_correction = target_correction / neuron_weight.clamp_min(1e-12)
-    else:
-        drive_correction = target_correction
+    drive_correction = (
+        target_correction / neuron_weight.clamp_min(1e-12)
+        if neuron_weight is not None
+        else target_correction
+    )
+    edge_sign = layer.edge_sign(source_sign)
+
+    src_g = layer.as_target_grid(src_at_edges)
+    act_g = layer.as_target_grid(recorded_active)
+    sign_g = layer.as_target_grid(edge_sign)
+    drive_g = layer.broadcast_from_target(drive_correction)
 
     if normalization_mode == "layer_density":
         conn_density = layer.edge_count / max(
             layer.source_count * layer.target_count, 1
         )
         src_energy = float(source.square().sum().item()) * conn_density
-        norm_per_edge: Tensor | float = max(1.0, src_energy)
+        norm_g: Tensor | float = max(1.0, src_energy)
     else:
-        active_src = source[layer.source_index] * recorded_active.to(source.dtype)
-        tgt_energy = torch.zeros(
-            layer.target_count, dtype=source.dtype, device=source.device
-        )
-        tgt_energy.scatter_add_(0, layer.target_index, active_src * active_src)
-        norm_per_edge = tgt_energy[layer.target_index].clamp_min(1.0)
+        active_src = src_at_edges * recorded_active.to(source.dtype)
+        tgt_energy = layer.sum_by_target(active_src * active_src).clamp_min_(1.0)
+        norm_g = layer.broadcast_from_target(tgt_energy)
 
-    edge_sign = layer.edge_sign(source_sign)
-    assigned = edge_sign * drive_correction[layer.target_index] * recorded_active
-    norm_assigned = assigned / norm_per_edge
+    assigned_g = sign_g * drive_g * act_g
+    norm_assigned_g = assigned_g / norm_g
 
     if neuron_dendritic_weight_gain is not None and correction_gain_adaptation_rate > 0:
         update_correction_gains(
             layer,
             controller,
-            norm_assigned,
+            norm_assigned_g,
             neuron_dendritic_bias_gain=neuron_dendritic_bias_gain,
             neuron_dendritic_weight_gain=neuron_dendritic_weight_gain,
             bias_proportional_gain=bias_proportional_gain,
@@ -300,34 +315,33 @@ def backout_sparse_layer(
             active_mask=recorded_active,
         )
 
-    if bias_proportional_gain > 0:
-        prop_scale = neuron_dendritic_bias_gain[layer.target_index] / max(
-            bias_proportional_gain, 1e-12
+    prop_scale_g: Tensor | float = (
+        layer.broadcast_from_target(
+            neuron_dendritic_bias_gain / max(bias_proportional_gain, 1e-12)
         )
-    else:
-        prop_scale = 1.0
-    deltas = controller.update(norm_assigned, proportional_scale=prop_scale)
+        if bias_proportional_gain > 0
+        else 1.0
+    )
+    deltas = controller.update(norm_assigned_g, proportional_scale=prop_scale_g)
     if advance_cycle:
         controller.advance_cycle()
     layer.bias.sub_(deltas).clamp_min_(0.0)
 
-    if eligibility_mode == "source":
-        final_active = recorded_active
-    else:
-        final_active = (layer.edge_contribution(source) > 0) & recorded_active
-
-    if neuron_dendritic_weight_gain is not None:
-        base_lr = neuron_dendritic_weight_gain[layer.target_index] * learning_rate_scale
-    else:
-        base_lr = weight_learning_rate * learning_rate_scale
-    effective_lr = base_lr / norm_per_edge
-    requested_weight_update = (
-        effective_lr
-        * edge_sign
-        * drive_correction[layer.target_index]
-        * source[layer.source_index]
-        * final_active
+    final_active = (
+        recorded_active
+        if eligibility_mode == "source"
+        else (layer.edge_contribution(source) > 0) & recorded_active
     )
+    base_lr_g: Tensor | float = (
+        layer.broadcast_from_target(neuron_dendritic_weight_gain * learning_rate_scale)
+        if neuron_dendritic_weight_gain is not None
+        else weight_learning_rate * learning_rate_scale
+    )
+    effective_lr_g = base_lr_g / norm_g
+    requested_weight_update = (
+        effective_lr_g * sign_g * drive_g * src_g * layer.as_target_grid(final_active)
+    ).view(-1)
+
     bounded_weight_update = torch.where(
         (layer.weight >= maximum_weight) & (requested_weight_update > 0),
         torch.zeros_like(requested_weight_update),
@@ -340,14 +354,20 @@ def backout_sparse_layer(
         maximum_weight=maximum_weight,
     )
 
+    if not compute_source_correction:
+        return torch.zeros_like(source)
+
     source_correction_sum = torch.zeros_like(source)
     active_error_weight_sum = torch.zeros_like(source)
-    has_error = (drive_correction[layer.target_index].abs() > 1e-6) & recorded_active
-    source_correction_sum.scatter_add_(0, layer.source_index, assigned * layer.weight)
-    active_error_weight_sum.scatter_add_(
-        0,
-        layer.source_index,
-        layer.weight * has_error.to(source.dtype),
+    has_error = ((drive_g.abs() > 1e-6) & act_g).view(-1).to(source.dtype)
+    source_correction_sum.scatter_add_(
+        0, layer.source_index, assigned_g.view(-1) * layer.weight
     )
-    mean_w = max(float(layer.weight.mean().item()), 1e-6)
+    active_error_weight_sum.scatter_add_(
+        0, layer.source_index, layer.weight * has_error
+    )
+    valid_w = (
+        layer.weight[layer.valid_mask] if layer.valid_mask is not None else layer.weight
+    )
+    mean_w = max(float(valid_w.mean().item()), 1e-6)
     return (source_correction_sum / (active_error_weight_sum + mean_w)) * (source > 0)

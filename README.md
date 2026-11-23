@@ -264,26 +264,29 @@ between frames.
 
 Following Rao & Ballard predictive coding [[19](#references)] and the local receptive-field organization that originally inspired CNNs (LeCun et al. [[18](#references)], generalized here without sliding weight sharing), the active architecture in [`experiments/pong/network.py`](experiments/pong/network.py) separates **cortical sensory prediction** from **cerebellar MPC motor control**:
 
-1. **Direct Input Subtraction (No Interleaved Residual Neuron)**: Top-down prediction $\hat{x}[t]$ from cortical `V1` directly inhibits/subtracts every neuron of the input signal ($e[t] = x[t] - \hat{x}[t]$) rather than appending a separate interleaved ON/OFF layer. Unexpected onset $\operatorname{ReLU}(e[t])$ excites `V1`, while over-prediction $\operatorname{ReLU}(-e[t])$ suppresses stale `V1` expectations.
-2. **Unshared Oriented-Line V1 Microcolumns**: Over each `5×5` patch of the `16×16` grid, `8–16` pyramidal microcolumns (`build_v1_line_mask`) retain synapses strictly along a 1-pixel-wide oriented line at angle $\theta_c = \pi c / C$, owning independent weights per spatial location.
-3. **Cerebellar MPC Controller ($L_g \to L_p \to L\_{\text{motor}}$)**: $L_p$ is **never** trained to reconstruct sensory frames. Granule expansion $L_g$ combines `V1` oriented states, inhibited sensory transients, and motor efference copy `[prev_left, prev_right]`; broad parallel fibers feed Purkinje 2D sheet $L_p$ (with connectivity-matched basket-cell WTA); and $L_p$ drives opponent `[Left, Right]` motor outputs to control a `16×16` Pong paddle from climbing-fiber lateral error.
+1. **Direct Input Subtraction (No Interleaved Residual Neuron)**: Top-down prediction $\hat{x}[t]$ from cortical `V1` directly inhibits/subtracts every neuron of the input signal ($e[t] = x[t] - \hat{x}[t]$) rather than appending a separate interleaved ON/OFF layer. Non-vanishing $L_0$ motion transients and unexpected onset $\operatorname{ReLU}(e[t])$ excite `V1`, while over-prediction $\operatorname{ReLU}(-e[t])$ suppresses stale `V1` expectations.
+2. **Unshared Oriented-Line V1 Microcolumns & Zero-Order-Hold Motor Efference**: Over each `5×5` patch of the `16×16` grid, `8–16` pyramidal microcolumns (`build_v1_line_mask`) retain synapses strictly along a 1-pixel-wide oriented line at angle $\theta_c = \pi c / C$, owning independent weights per spatial location. The second cortical layer `V1_2` integrates local `V1_1` orientations together with a fully connected zero-order-hold (`ZOH`) ascending motor efference copy `L_motor[t-1]` (`[prev_left, prev_right]`, modeling the cerebello-thalamo-cortical projection).
+3. **Closed-Loop Cerebellar MPC Controller ($L_g \to L_p \to L\_{\text{motor}} \xrightarrow{\text{ZOH}} V1\_2, L_g$)**: Granule expansion $L_g$ combines `V1_2` cortical states, `V1`'s 1-step-ahead residual prediction, visual transients (including the bottom paddle row), and zero-order-hold motor efference `L_motor[t-1]`; broad parallel fibers feed Purkinje 2D sheet $L_p$ (with connectivity-matched basket-cell WTA); and $L_p$ drives opponent `[Left, Right]` motor outputs `L_motor`. `L_motor[t-1] → V1_2` acts as a zero-order-hold efference copy so `V1_2` learns to predict paddle motion from its own incoming weights, while cerebellar climbing-fiber error acts purely on $L_p$ / `L_motor` without cortical or granule feedback corrupting climbing-fiber motor error.
 
 ```
-Sensory Frame x[t] ──▶ (+)◀──(-)── v1_pred(V1_state[t-1])   [Direct subtraction on every input neuron]
+Sensory Frame x[t] ──▶ (+)◀──(-)── v1_pred(V1_2[t-1])       [Direct subtraction on every input neuron]
                         │
-                        ▼  e[t] = x[t] - x̂[t]
-                V1 Oriented Microcolumns (unshared 5×5 lines, 8–16 channels)
+                        ▼  L0 motion Δx[t] + e[t] = x[t] - x̂[t]
+                V1_1 Oriented Microcolumns (unshared 5×5 lines, 8–16 channels)
                         │
-                        ├──▶ v1_pred ──▶ top-down inhibition x̂[t] (Rao & Ballard)
+                        ▼  ◀─────── ZOH L_motor[t-1] (fully connected cerebello-thalamo-cortical loop)
+                      V1_2 (Local 2D cortical integration + motor efference)
                         │
-                        ▼  (+ direct residual e⁺[t] + motor efference)
-                Lg (Cerebellar Granule Expansion, coincidence-gated)
+                        ├──▶ v1_pred ──▶ next-frame residual Δx̂[t+1|t] & top-down x̂[t]
+                        │
+                        ▼  (+ Δx̂⁺[t+1|t] + visual/paddle row 15 + ZOH L_motor[t-1])
+                Lg (Cerebellar Granule Expansion, coincidence-gated, predicts V1_2)
                         │
                         ▼  (broad parallel fibers)
                 Lp (Purkinje 2D Sheet, Basket-Cell WTA) ─── [Cerebellar MPC Controller]
                         │
                         ▼
-                L_motor [Left, Right] ──▶ Paddle Arrow Commands (16×16 Pong)
+                L_motor [Left, Right] ──▶ Paddle Arrow Commands (16×16 Pong) & ZOH Feedback
 ```
 
 _(An earlier transitional moving-dot visual predictor that attached `l2_vel_head` and visual prediction `Lout` to $L_p$ is preserved in [`experiments/moving_dot/cerebellar_network.py`](experiments/moving_dot/cerebellar_network.py) for comparison.)_

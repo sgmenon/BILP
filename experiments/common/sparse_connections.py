@@ -42,6 +42,11 @@ class SparseConnectionLayer:
         )
         self.weight.requires_grad_(False)
         self.bias.requires_grad_(False)
+        self.valid_mask: Tensor | None = None
+        self._uniform_k: int | None = None
+        self._cached_edge_len: int = -1
+        self._cached_target_ptr: int = -1
+        self._cached_unit_sign: Tensor | None = None
         if connectivity_ratio < 1.0:
             keep = torch.rand(edge_count, generator=generator) < connectivity_ratio
             # Guarantee every target has at least one incoming connection
@@ -59,9 +64,74 @@ class SparseConnectionLayer:
                         ]
                         keep[chosen] = True
             self.filter_edges(keep)
+        else:
+            self._refresh_topology_cache()
+
+    def _refresh_topology_cache(self) -> None:
+        t_count = self.target_count
+        e_count = self.source_index.numel()
+        self._cached_edge_len = e_count
+        self._cached_target_ptr = self.target_index.data_ptr()
+        self._cached_unit_sign = None
+        if t_count > 0 and e_count > 0 and (e_count % t_count == 0):
+            k = e_count // t_count
+            expected_t = torch.arange(
+                t_count,
+                dtype=self.target_index.dtype,
+                device=self.target_index.device,
+            ).repeat_interleave(k)
+            if torch.equal(self.target_index, expected_t):
+                self._uniform_k = k
+                return
+        self._uniform_k = None
+
+    @property
+    def uniform_fan_in(self) -> int | None:
+        """Return per-target fan-in K if edges form a contiguous [target_count, K] table, else None."""
+        if (
+            getattr(self, "_cached_edge_len", -1) != self.source_index.numel()
+            or getattr(self, "_cached_target_ptr", -1) != self.target_index.data_ptr()
+        ):
+            self._refresh_topology_cache()
+        return self._uniform_k
+
+    def as_target_grid(self, edge_values: Tensor) -> Tensor:
+        """Return zero-copy [target_count, K] view if uniform fan-in, else 1D [edge_count]."""
+        k = self.uniform_fan_in
+        return edge_values.view(self.target_count, k) if k is not None else edge_values
+
+    def broadcast_from_target(self, target_values: Tensor) -> Tensor:
+        """Return [target_count, 1] broadcast view if uniform fan-in, else gathered [edge_count]."""
+        return (
+            target_values.unsqueeze(1)
+            if self.uniform_fan_in is not None
+            else target_values[self.target_index]
+        )
+
+    def sum_by_target(self, edge_values: Tensor) -> Tensor:
+        """Sum an edge-aligned tensor ([edge_count] or [target_count, K]) into [target_count]."""
+        k = self.uniform_fan_in
+        if k is not None:
+            return edge_values.view(self.target_count, k).sum(dim=1)
+        flat = edge_values.view(-1)
+        out = flat.new_zeros(self.target_count)
+        out.scatter_add_(0, self.target_index, flat)
+        return out
+
+    def mask_edges(self, keep: Tensor) -> None:
+        """Prune connections in-place by zeroing valid_mask while preserving uniform [target_count, K] layout."""
+        if self.valid_mask is None:
+            self.valid_mask = keep.to(device=self.weight.device, dtype=torch.bool)
+        else:
+            self.valid_mask = self.valid_mask & keep.to(
+                device=self.weight.device, dtype=torch.bool
+            )
+        self.weight = torch.where(self.valid_mask, self.weight, 0.0)
 
     @property
     def edge_count(self) -> int:
+        if self.valid_mask is not None:
+            return int(self.valid_mask.sum().item())
         return self.source_index.numel()
 
     @property
@@ -71,24 +141,71 @@ class SparseConnectionLayer:
     def edge_contribution(self, source: Tensor) -> Tensor:
         """Return each edge's recorded nonnegative forward contribution."""
         pre_activation = source[self.source_index] * self.weight - self.bias
-        return torch.relu(pre_activation)
+        contrib = torch.relu(pre_activation)
+        if self.valid_mask is not None:
+            contrib = contrib * self.valid_mask
+        return contrib
 
     def forward(self, source: Tensor) -> tuple[Tensor, Tensor]:
         contribution = self.edge_contribution(source)
-        active = contribution > 0
-        target = torch.zeros(
-            self.target_count,
-            dtype=source.dtype,
-            device=source.device,
-        )
-        target.scatter_add_(0, self.target_index, contribution)
-        return target, active
+        return self.sum_by_target(contribution), contribution > 0
 
     def filter_edges(self, keep: Tensor) -> None:
         self.source_index = self.source_index[keep]
         self.target_index = self.target_index[keep]
         self.weight = self.weight[keep]
         self.bias = self.bias[keep]
+        if self.valid_mask is not None:
+            self.valid_mask = self.valid_mask[keep]
+        self._refresh_topology_cache()
+
+    def pad_to_uniform_fan_in(self) -> None:
+        """Pad non-uniform per-target fan-in to [target_count, max_k] using valid_mask."""
+        if self.uniform_fan_in is not None or self.target_count == 0:
+            return
+        e_count = self.source_index.numel()
+        if e_count == 0:
+            return
+        device = self.source_index.device
+        counts = torch.bincount(self.target_index, minlength=self.target_count)
+        max_k = int(counts.max().item())
+        if max_k <= 0:
+            return
+        order = torch.argsort(self.target_index, stable=True)
+        t_sorted = self.target_index[order]
+        starts = torch.cumsum(counts, dim=0) - counts
+        slot = torch.arange(e_count, device=device) - starts[t_sorted]
+
+        padded_src = torch.zeros(
+            self.target_count, max_k, dtype=self.source_index.dtype, device=device
+        )
+        padded_w = torch.zeros(
+            self.target_count, max_k, dtype=self.weight.dtype, device=device
+        )
+        padded_b = torch.zeros(
+            self.target_count, max_k, dtype=self.bias.dtype, device=device
+        )
+        padded_valid = torch.zeros(
+            self.target_count, max_k, dtype=torch.bool, device=device
+        )
+        src_valid = (
+            self.valid_mask[order]
+            if self.valid_mask is not None
+            else torch.ones(e_count, dtype=torch.bool, device=device)
+        )
+        padded_src[t_sorted, slot] = self.source_index[order]
+        padded_w[t_sorted, slot] = self.weight[order]
+        padded_b[t_sorted, slot] = self.bias[order]
+        padded_valid[t_sorted, slot] = src_valid
+
+        self.source_index = padded_src.flatten()
+        self.target_index = torch.arange(
+            self.target_count, dtype=self.target_index.dtype, device=device
+        ).repeat_interleave(max_k)
+        self.weight = padded_w.flatten()
+        self.bias = padded_b.flatten()
+        self.valid_mask = padded_valid.flatten()
+        self._refresh_topology_cache()
 
     def append_edges(
         self,
@@ -101,6 +218,18 @@ class SparseConnectionLayer:
         self.target_index = torch.cat([self.target_index, target_index])
         self.weight = torch.cat([self.weight, weight])
         self.bias = torch.cat([self.bias, bias])
+        if self.valid_mask is not None:
+            self.valid_mask = torch.cat(
+                [
+                    self.valid_mask,
+                    torch.ones(
+                        source_index.numel(),
+                        dtype=torch.bool,
+                        device=self.valid_mask.device,
+                    ),
+                ]
+            )
+        self._refresh_topology_cache()
 
     def existing_pair_mask(self) -> Tensor:
         mask = torch.zeros(
@@ -115,7 +244,16 @@ class SparseConnectionLayer:
     def edge_sign(self, source_sign: Tensor | None = None) -> Tensor:
         """Return outgoing sign for each connection edge (+1 or -1)."""
         if source_sign is None:
-            return self.weight.new_ones(self.edge_count)
+            cached = getattr(self, "_cached_unit_sign", None)
+            if (
+                cached is None
+                or cached.numel() != self.weight.numel()
+                or cached.device != self.weight.device
+                or cached.dtype != self.weight.dtype
+            ):
+                cached = self.weight.new_ones(self.weight.numel())
+                self._cached_unit_sign = cached
+            return cached
         return source_sign[self.source_index]
 
     def calibrate_biases(
@@ -140,26 +278,16 @@ class SparseConnectionLayer:
         scale_fan_in: bool = True,
     ) -> tuple[Tensor, float]:
         """Normalize expected active fan-in across samples."""
-        active_probability = (
-            (source_samples[:, self.source_index] * self.weight > self.bias)
-            .to(self.weight.dtype)
-            .mean(dim=0)
-        )
-        target_active_fan_in = torch.zeros(
-            self.target_count,
-            dtype=self.weight.dtype,
-            device=self.weight.device,
-        )
-        target_active_fan_in.scatter_add_(
-            0,
-            self.target_index,
-            active_probability,
-        )
+        active = source_samples[:, self.source_index] * self.weight > self.bias
+        if self.valid_mask is not None:
+            active = active & self.valid_mask
+        active_probability = active.to(self.weight.dtype).mean(dim=0)
+        target_active_fan_in = self.sum_by_target(active_probability)
         if scale_fan_in:
             target_scale = target_active_fan_in.clamp_min(1.0).reciprocal()
-            edge_scale = target_scale[self.target_index]
-            self.weight.mul_(edge_scale)
-            self.bias.mul_(edge_scale)
+            edge_scale = self.broadcast_from_target(target_scale)
+            self.as_target_grid(self.weight).mul_(edge_scale)
+            self.as_target_grid(self.bias).mul_(edge_scale)
         return target_active_fan_in, float(target_active_fan_in.mean().item())
 
     def normalize_inhibitory_balance(
@@ -199,6 +327,9 @@ class SparseConnectionLayer:
         self.target_index = self.target_index.to(device)
         self.weight = self.weight.to(device)
         self.bias = self.bias.to(device)
+        if self.valid_mask is not None:
+            self.valid_mask = self.valid_mask.to(device)
+        self._refresh_topology_cache()
         return self
 
 
@@ -278,27 +409,28 @@ class OpponentFeedbackLayer(SparseConnectionLayer):
             -1 for ON (j = 2k)
             +1 for OFF (j = 2k + 1)
         """
-        is_feedback = self.source_index >= self.sensory_source_count
-        is_off_target = (self.target_index % 2) == 1
-        return torch.where(
-            is_feedback == is_off_target,
-            self.weight.new_ones(self.edge_count),
-            -self.weight.new_ones(self.edge_count),
-        )
+        cached = getattr(self, "_cached_intrinsic_sign", None)
+        if (
+            cached is None
+            or cached.numel() != self.edge_count
+            or cached.device != self.weight.device
+            or cached.dtype != self.weight.dtype
+        ):
+            is_feedback = self.source_index >= self.sensory_source_count
+            is_off_target = (self.target_index % 2) == 1
+            cached = torch.where(
+                is_feedback == is_off_target,
+                self.weight.new_ones(self.edge_count),
+                -self.weight.new_ones(self.edge_count),
+            )
+            self._cached_intrinsic_sign = cached
+        return cached
 
     def forward(self, source: Tensor) -> tuple[Tensor, Tensor]:
         """Compute opponent forward activation taking edge signs into account."""
         contribution = self.edge_contribution(source)
-        active = contribution > 0
-        edge_sign = self.edge_sign()
-        integrated = torch.zeros(
-            self.target_count,
-            dtype=source.dtype,
-            device=source.device,
-        )
-        integrated.scatter_add_(0, self.target_index, edge_sign * contribution)
-        target = torch.relu(integrated)
-        return target, active
+        integrated = self.sum_by_target(self.edge_sign() * contribution)
+        return torch.relu(integrated), contribution > 0
 
     def uninhibited_sensory_drive(
         self,
@@ -463,27 +595,29 @@ class TwoInputComparatorLayer(SparseConnectionLayer):
         self.filter_edges(keep_a | keep_b)
 
     def edge_sign(self, source_sign: Tensor | None = None) -> Tensor:
-        is_stream_b = self.source_index >= self.stream_size
-        is_off_target = (self.target_index % 2) == 1
-        return torch.where(
-            is_stream_b == is_off_target,
-            self.weight.new_ones(self.edge_count),
-            -self.weight.new_ones(self.edge_count),
-        )
+        cached = getattr(self, "_cached_intrinsic_sign", None)
+        if (
+            cached is None
+            or cached.numel() != self.edge_count
+            or cached.device != self.weight.device
+            or cached.dtype != self.weight.dtype
+        ):
+            is_stream_b = self.source_index >= self.stream_size
+            is_off_target = (self.target_index % 2) == 1
+            cached = torch.where(
+                is_stream_b == is_off_target,
+                self.weight.new_ones(self.edge_count),
+                -self.weight.new_ones(self.edge_count),
+            )
+            self._cached_intrinsic_sign = cached
+        return cached
 
     def forward(self, stream_a: Tensor, stream_b: Tensor) -> tuple[Tensor, Tensor]:
         """Compute ON/OFF opponent discrepancy between stream_a and stream_b."""
         source = torch.cat([stream_a, stream_b])
         contribution = self.edge_contribution(source)
-        edge_sign = self.edge_sign()
-        integrated = torch.zeros(
-            self.target_count,
-            dtype=source.dtype,
-            device=source.device,
-        )
-        integrated.scatter_add_(0, self.target_index, edge_sign * contribution)
-        target = torch.relu(integrated)
-        return target, contribution
+        integrated = self.sum_by_target(self.edge_sign() * contribution)
+        return torch.relu(integrated), contribution
 
     def calibrate_biases(
         self,
@@ -578,17 +712,7 @@ def integrate_sparse_layer(
     """Return signed whole-neuron soma drive u_j and per-edge dendritic contribution q_ij."""
     contribution = layer.edge_contribution(source)
     sign = layer.edge_sign(source_sign) if edge_sign is None else edge_sign
-    integrated = torch.zeros(
-        layer.target_count,
-        dtype=source.dtype,
-        device=source.device,
-    )
-    integrated.scatter_add_(
-        0,
-        layer.target_index,
-        sign * contribution,
-    )
-    return integrated, contribution
+    return layer.sum_by_target(sign * contribution), contribution
 
 
 def forward_sparse_layer(

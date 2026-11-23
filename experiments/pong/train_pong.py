@@ -32,6 +32,40 @@ class PongEvalMetrics:
     lg_active_pct: float
 
 
+def _project_ball_intercept_x(
+    ball_x: int,
+    ball_y: int,
+    ball_vx: int,
+    ball_vy: int,
+    *,
+    min_x: int,
+    max_x: int,
+    min_y: int,
+    paddle_y: int,
+) -> float:
+    """Project ball trajectory forward with wall reflections to the paddle row."""
+    if ball_vy == 0:
+        return float(ball_x)
+    bx, by, vx, vy = ball_x, ball_y, ball_vx, ball_vy
+    max_steps = 4 * (paddle_y - min_y + 1)
+    for _ in range(max_steps):
+        next_x = bx + vx
+        next_y = by + vy
+        if next_x < min_x:
+            next_x = min(max_x, min_x + (min_x - next_x))
+            vx = abs(vx)
+        elif next_x > max_x:
+            next_x = max(min_x, max_x - (next_x - max_x))
+            vx = -abs(vx)
+        if next_y < min_y:
+            next_y = min(paddle_y - 1, min_y + (min_y - next_y))
+            vy = abs(vy)
+        if next_y >= paddle_y:
+            return float(next_x)
+        bx, by = next_x, next_y
+    return float(bx)
+
+
 def evaluate_pong(
     model: DirectFeedbackV1CerebellarPong,
     *,
@@ -64,56 +98,109 @@ def evaluate_pong(
     playfield_mask[1 : model.grid_size - 1, 1 : model.grid_size - 1] = True
     interior_mask_flat = playfield_mask.flatten().to(model.device)
 
-    for ep in range(episodes):
-        info = env.reset(randomize=True)
-        model.reset_state()
-        prev_frame: Tensor | None = None
-        for _ in range(steps_per_episode):
-            rec = model.forward(info.frame)
-            action = model.select_action(rec.motor_out)
+    saved_state = (
+        model.l0.previous_feedback.clone(),
+        model.prev_frame.clone(),
+        model.prev_pred.clone(),
+        model.prev_vel.clone(),
+        model.vel_trace.clone(),
+        model.v1_1_source.clone(),
+        model.v1_1_out.clone(),
+        model.v1_2_source.clone(),
+        model.v1_2_state.clone(),
+        model.prev_lg_source.clone(),
+        model.prev_granule_lg.clone(),
+        model.prev_motor.clone(),
+        model._has_prev_step,
+        model.elig_lg_source.clone(),
+        model.elig_lg.clone(),
+        model.elig_lp.clone(),
+        model.elig_motor.clone(),
+    )
+    try:
+        for ep in range(episodes):
+            info = env.reset(randomize=True)
+            model.reset_state()
+            prev_frame: Tensor | None = None
+            for _ in range(steps_per_episode):
+                rec = model.forward(info.frame)
+                action = model.select_action(rec.motor_out)
 
-            oracle = (
-                -1
-                if info.lateral_error < -0.5
-                else (1 if info.lateral_error > 0.5 else 0)
-            )
-            if action == oracle:
-                action_matches += 1
-            lat_errs.append(abs(info.lateral_error))
-            if prev_frame is not None:
-                non_pad = (model.grid_size - 1) * model.grid_size
-                input_mses.append(
-                    float(rec.signed_input_error[:non_pad].square().mean().item())
+                intercept_x = _project_ball_intercept_x(
+                    info.ball_x,
+                    info.ball_y,
+                    info.ball_vx,
+                    info.ball_vy,
+                    min_x=env.min_x,
+                    max_x=env.max_x,
+                    min_y=env.min_y,
+                    paddle_y=env.paddle_y,
                 )
-                persist_err = info.frame.flatten().to(model.device) - prev_frame
-                persist_mses.append(float(persist_err[:non_pad].square().mean().item()))
-                int_input_mses.append(
-                    float(
-                        rec.signed_input_error[interior_mask_flat]
-                        .square()
-                        .mean()
-                        .item()
+                intercept_err = intercept_x - info.paddle_center
+                oracle = (
+                    -1 if intercept_err < -0.5 else (1 if intercept_err > 0.5 else 0)
+                )
+                if action == oracle:
+                    action_matches += 1
+                lat_errs.append(abs(intercept_err))
+                if prev_frame is not None:
+                    non_pad = (model.grid_size - 1) * model.grid_size
+                    input_mses.append(
+                        float(rec.signed_input_error[:non_pad].square().mean().item())
                     )
-                )
-                int_persist_mses.append(
-                    float(persist_err[interior_mask_flat].square().mean().item())
-                )
-            prev_frame = info.frame.flatten().to(model.device).clone()
+                    persist_err = info.frame.flatten().to(model.device) - prev_frame
+                    persist_mses.append(
+                        float(persist_err[:non_pad].square().mean().item())
+                    )
+                    int_input_mses.append(
+                        float(
+                            rec.signed_input_error[interior_mask_flat]
+                            .square()
+                            .mean()
+                            .item()
+                        )
+                    )
+                    int_persist_mses.append(
+                        float(persist_err[interior_mask_flat].square().mean().item())
+                    )
+                prev_frame = info.frame.flatten().to(model.device).clone()
 
-            wall_res = float(rec.inhibited_input_pos[wall_mask_flat].mean().item())
-            wall_residuals.append(wall_res / max(env.wall_intensity, 1e-6))
-            lp_acts.append(
-                float((rec.purkinje_lp > 0).to(torch.float32).mean().item()) * 100.0
-            )
-            lg_acts.append(
-                float((rec.granule_lg > 0).to(torch.float32).mean().item()) * 100.0
-            )
+                wall_res = float(rec.inhibited_input_pos[wall_mask_flat].mean().item())
+                wall_residuals.append(wall_res / max(env.wall_intensity, 1e-6))
+                lp_acts.append(
+                    float((rec.purkinje_lp > 0).to(torch.float32).mean().item()) * 100.0
+                )
+                lg_acts.append(
+                    float((rec.granule_lg > 0).to(torch.float32).mean().item()) * 100.0
+                )
 
-            info = env.step(action)
-            if info.hit:
-                hits += 1
-            elif info.miss:
-                misses += 1
+                info = env.step(action)
+                if info.hit:
+                    hits += 1
+                elif info.miss:
+                    misses += 1
+                    model.reset_state()
+                    prev_frame = None
+    finally:
+        (
+            model.l0.previous_feedback,
+            model.prev_frame,
+            model.prev_pred,
+            model.prev_vel,
+            model.vel_trace,
+            model.v1_1_source,
+            model.v1_1_out,
+            model.v1_2_source,
+            model.v1_2_state,
+            model.prev_lg_source,
+            model.prev_granule_lg,
+            model.prev_motor,
+            model._has_prev_step,
+            model.elig_lg_source,
+            model.elig_lg,
+            model.elig_lp,
+            model.elig_motor,
+        ) = saved_state
 
     total_events = max(hits + misses, 1)
     total_steps = max(len(lat_errs), 1)
@@ -279,7 +366,7 @@ def run_pong_experiment(
     )
     print("=" * 138)
     print(
-        "  Step |  Hit Rate | Action Match | Mean |LatErr| | Wall Supp % | Input MSE | Persist MSE | MSE Gain % | IntMSE % | IntRMS % | Lp Act % | Lg Act % |  Time"
+        "  Step |  Hit Rate | Intcpt Match | Mean |IntErr| | Wall Supp % | Input MSE | Persist MSE | MSE Gain % | IntMSE % | IntRMS % | Lp Act % | Lg Act % |  Time"
     )
     print("-" * 138)
 
