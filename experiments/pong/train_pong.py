@@ -106,16 +106,21 @@ def evaluate_pong(
         model.vel_trace.clone(),
         model.v1_1_source.clone(),
         model.v1_1_out.clone(),
-        model.v1_2_source.clone(),
         model.v1_2_state.clone(),
+        model.v1_3_source.clone(),
+        model.v1_3_state.clone(),
         model.prev_lg_source.clone(),
         model.prev_granule_lg.clone(),
+        model.prev_purkinje_lp.clone(),
         model.prev_motor.clone(),
+        model.prev_value_out.clone(),
         model._has_prev_step,
         model.elig_lg_source.clone(),
         model.elig_lg.clone(),
+        model.elig_lg_val.clone(),
         model.elig_lp.clone(),
         model.elig_motor.clone(),
+        model._steps_since_reward,
     )
     try:
         for ep in range(episodes):
@@ -144,14 +149,11 @@ def evaluate_pong(
                     action_matches += 1
                 lat_errs.append(abs(intercept_err))
                 if prev_frame is not None:
-                    non_pad = (model.grid_size - 1) * model.grid_size
                     input_mses.append(
-                        float(rec.signed_input_error[:non_pad].square().mean().item())
+                        float(rec.signed_input_error.square().mean().item())
                     )
                     persist_err = info.frame.flatten().to(model.device) - prev_frame
-                    persist_mses.append(
-                        float(persist_err[:non_pad].square().mean().item())
-                    )
+                    persist_mses.append(float(persist_err.square().mean().item()))
                     int_input_mses.append(
                         float(
                             rec.signed_input_error[interior_mask_flat]
@@ -190,16 +192,21 @@ def evaluate_pong(
             model.vel_trace,
             model.v1_1_source,
             model.v1_1_out,
-            model.v1_2_source,
             model.v1_2_state,
+            model.v1_3_source,
+            model.v1_3_state,
             model.prev_lg_source,
             model.prev_granule_lg,
+            model.prev_purkinje_lp,
             model.prev_motor,
+            model.prev_value_out,
             model._has_prev_step,
             model.elig_lg_source,
             model.elig_lg,
+            model.elig_lg_val,
             model.elig_lp,
             model.elig_motor,
+            model._steps_since_reward,
         ) = saved_state
 
     total_events = max(hits + misses, 1)
@@ -327,11 +334,13 @@ def run_pong_experiment(
     observations: int = 8000,
     eval_interval: int = 1000,
     v1_orientations: int = 8,
-    v1_2_channels: int = 16,
+    v1_2_channels: int = 8,
+    v1_2_size: int | None = None,
     v1_mask_mode: str = "lines",
     granule_side: int = 32,
     purkinje_side: int = 16,
     max_speed: int = 1,
+    recurrent_granule: bool = False,
     seed: int = 42,
     save_weights: str | None = "artifacts/pong_model.pt",
     save_gif: str | None = "artifacts/pong_cerebellar.gif",
@@ -343,24 +352,30 @@ def run_pong_experiment(
         grid_size=16,
         v1_orientations=v1_orientations,
         v1_2_channels=v1_2_channels,
+        v1_2_size=v1_2_size,
         v1_mask_mode=v1_mask_mode,
         granule_side=granule_side,
         purkinje_side=purkinje_side,
+        recurrent_granule=recurrent_granule,
         seed=seed,
     )
 
-    # Calibrate on unlabeled Pong frames
+    # Calibrate on unlabeled Pong frames (mix moving and stationary paddle frames)
     calib_env = Pong16x16(max_speed=max_speed, seed=seed + 10)
     calib_frames: list[Tensor] = []
-    for _ in range(120):
-        step_act = int(torch.randint(-1, 2, (1,), generator=calib_env.generator).item())
+    for i in range(120):
+        step_act = (
+            0
+            if i % 2 == 0
+            else int(torch.randint(-1, 2, (1,), generator=calib_env.generator).item())
+        )
         calib_frames.append(calib_env.step(step_act).frame)
     model.calibrate(calib_frames)
 
     print("=" * 138)
     print(
         f"16x16 PONG CONTROL | MaxSpeed={max_speed} | Mode={v1_mask_mode} | "
-        f"V1_1=16x16x{v1_orientations} ({model.v1_size}) | V1_2=16x16x{v1_2_channels} ({model.v1_2_size}) | "
+        f"V1_1=16x16x{v1_orientations} ({model.v1_size}) | V1_2=local({model.v1_2_size})->V1_3(1:1+mot) | "
         f"Granule={granule_side}x{granule_side} ({model.granule_size}) | "
         f"Purkinje={purkinje_side}x{purkinje_side} ({model.purkinje_size}) | Motor=L/R"
     )
@@ -384,46 +399,31 @@ def run_pong_experiment(
 
     da_bursts = 0
     da_dips = 0
+    prev_reward = 0.0
+    prev_action = 0
 
     for step in range(1, observations + 1):
-        rec = model.forward(info.frame)
-        # Pure visual future-intercept error (no simulator lateral_error / ball_vy passed!)
-        model.correct(rec)
+        progress = min(1.0, step / 5000.0)
+        motor_noise = 0.12 * (1.0 - progress) + 0.03 * progress
+        rec = model.forward(
+            info.frame,
+            motor_noise_std=motor_noise,
+            generator=train_env.generator,
+        )
+        # Pure V1 prediction + task-agnostic TD-dopamine from Lg -> [V+, V-]
+        model.correct(rec, reward=prev_reward, done=False)
         action = model.select_action(rec.motor_out)
-        # Small random exploration early so the paddle visits all columns cleanly
-        if step < 1000 and step % 4 == 0:
-            action = int(
-                torch.randint(-1, 2, (1,), generator=train_env.generator).item()
-            )
         info = train_env.step(action)
         if info.hit:
-            model.apply_dopamine(0.25)
+            prev_reward = 1.0
             da_bursts += 1
         elif info.miss:
-            g_tmp = model.grid_size
-            grid_tmp = rec.frame.view(g_tmp, g_tmp)
-            pad_r = grid_tmp[g_tmp - 1, 1 : g_tmp - 1]
-            pmask = pad_r >= 0.60
-            vx_p = (
-                float(
-                    (
-                        torch.arange(1, g_tmp - 1, device=grid_tmp.device)[pmask]
-                        * pad_r[pmask]
-                    ).sum()
-                    / pad_r[pmask].sum()
-                )
-                if torch.any(pmask)
-                else 0.5 * (g_tmp - 1)
-            )
-            bx = 1 + int(
-                torch.argmax(grid_tmp[1 : g_tmp - 1, 1 : g_tmp - 1]).item()
-            ) % (g_tmp - 2)
-            dip = -0.35 * min(1.0, abs(float(bx) - vx_p) / 8.0)
-            if dip < 0.0:
-                model.apply_dopamine(dip)
-                da_dips += 1
-            model.apply_miss_severity_pressure(rec.frame)
+            model.correct_terminal(rec, reward=-1.0)
             model.reset_state()
+            prev_reward = 0.0
+            da_dips += 1
+        else:
+            prev_reward = 0.0
 
         if step % eval_interval == 0:
             latest = evaluate_pong(model, max_speed=max_speed, seed=seed + 999)
@@ -457,6 +457,7 @@ def main() -> None:
     parser.add_argument("--eval-interval", type=int, default=1000)
     parser.add_argument("--v1-orientations", type=int, default=8)
     parser.add_argument("--v1-2-channels", type=int, default=8)
+    parser.add_argument("--v1-2-size", type=int, default=None)
     parser.add_argument(
         "--v1-mask-mode", type=str, choices=("lines", "random"), default="lines"
     )
@@ -464,6 +465,11 @@ def main() -> None:
     parser.add_argument("--purkinje-side", type=int, default=16)
     parser.add_argument("--max-speed", type=int, default=1)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--recurrent-granule",
+        action="store_true",
+        help="Enable sparse ZOH recurrent granule connections Lg[t-1] -> Lg[t]",
+    )
     parser.add_argument("--save-weights", type=str, default="artifacts/pong_model.pt")
     parser.add_argument("--save-gif", type=str, default="artifacts/pong_cerebellar.gif")
     args = parser.parse_args()
@@ -472,10 +478,12 @@ def main() -> None:
         eval_interval=args.eval_interval,
         v1_orientations=args.v1_orientations,
         v1_2_channels=args.v1_2_channels,
+        v1_2_size=args.v1_2_size,
         v1_mask_mode=args.v1_mask_mode,
         granule_side=args.granule_side,
         purkinje_side=args.purkinje_side,
         max_speed=args.max_speed,
+        recurrent_granule=args.recurrent_granule,
         seed=args.seed,
         save_weights=args.save_weights,
         save_gif=args.save_gif,

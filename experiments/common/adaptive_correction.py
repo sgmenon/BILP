@@ -18,21 +18,29 @@ def apply_soft_weight_update_(
     minimum_weight: float,
     maximum_weight: float | None = None,
 ) -> None:
-    """Apply an additive local update without making depression irreversible."""
+    """Apply symmetric soft-bounded local weight updates (soft floor at 0, soft ceiling at maximum_weight)."""
+    eps = torch.finfo(weight.dtype).eps
     neg = update < 0
     pos = update > 0
     if torch.any(neg):
         w_neg = weight[neg]
-        denom = w_neg.clamp_min(max(minimum_weight, torch.finfo(weight.dtype).eps))
+        denom = w_neg.clamp_min(max(minimum_weight, eps))
         depressed = (
             w_neg * torch.exp((update[neg] / denom).clamp(min=-20.0, max=0.0))
         ).clamp_min(minimum_weight)
         weight[neg] = depressed
     if torch.any(pos):
-        w_pos = (weight[pos] + update[pos]).clamp_min(minimum_weight)
+        w_pos = weight[pos]
         if maximum_weight is not None:
-            w_pos = w_pos.clamp_max(maximum_weight)
-        weight[pos] = w_pos
+            headroom = (maximum_weight - w_pos).clamp_min(max(minimum_weight, eps))
+            potentiated = (
+                maximum_weight
+                - headroom
+                * torch.exp((-update[pos] / headroom).clamp(min=-20.0, max=0.0))
+            ).clamp(min=minimum_weight, max=maximum_weight)
+            weight[pos] = potentiated
+        else:
+            weight[pos] = (w_pos + update[pos]).clamp_min(minimum_weight)
 
 
 class PICorrection:

@@ -67,34 +67,61 @@ def test_direct_subtractive_feedback_and_motor_learning() -> None:
     assert model.v1_pred.target_count == 2 * 16 * 16
     assert model.l_motor.target_count == 2
 
-    # Run brief online training and verify action match / wall suppression improve
+    # Run brief online training with pure scalar hit/miss rewards and verify V1 prediction improves vs persistence
     train_env = Pong16x16(seed=101)
     info = train_env.reset(randomize=True)
     model.reset_state()
-    early_losses: list[float] = []
-    late_losses: list[float] = []
+    playfield_mask = torch.zeros(16, 16, dtype=torch.bool)
+    playfield_mask[1:15, 1:15] = True
+    int_mask = playfield_mask.flatten()
+    early_in_mses: list[float] = []
+    late_in_mses: list[float] = []
+    prev_reward = 0.0
+    prev_action = 0
     for step in range(1500):
         rec = model.forward(info.frame)
-        in_mse, mot_mse = model.correct(rec)
-        if step < 200:
-            early_losses.append(mot_mse)
-        elif step >= 1300:
-            late_losses.append(mot_mse)
-        act = model.select_action(rec.motor_out)
+        model.correct(rec, reward=prev_reward, done=False, prev_action=prev_action)
+        if rec.has_prev_step:
+            int_mse = float(rec.signed_input_error[int_mask].square().mean().item())
+            if 50 <= step < 250:
+                early_in_mses.append(int_mse)
+            elif step >= 1300:
+                late_in_mses.append(int_mse)
+        act = model.select_action(
+            rec.motor_out, explore_prob=0.15, generator=train_env.generator
+        )
         info = train_env.step(act)
-        if info.miss:
+        if info.hit:
+            prev_reward = 1.0
+            prev_action = act
+        elif info.miss:
+            model.correct_terminal(rec, reward=-1.0, action=act)
             model.reset_state()
+            prev_reward = 0.0
+            prev_action = 0
+        else:
+            prev_reward = 0.0
+            prev_action = act
 
-    assert sum(late_losses) / len(late_losses) < sum(early_losses) / len(early_losses)
+    assert sum(late_in_mses) / len(late_in_mses) < sum(early_in_mses) / len(
+        early_in_mses
+    )
+    assert model.lg_value.target_count == 2
 
-    # Verify synapse-local & neuron-local dopamine lock (+1.0) and proportional rollback (-1.0)
-    # on Purkinje (Lp) and Motor (L_motor), while sparing V1 and Granule (Lg)
+    # Verify eligibility-gated dopamine lock (+1.0) and rollback (-1.0) on Lp/L_motor,
+    # sparing V1, Lg, and inactive synapses
     v1_w_before = model.v1_2.weight.clone()
     lg_w_before = model.lg.weight.clone()
     motor_w_locked = model.l_motor.weight.clone()
     lp_b_locked = model.lp.bias.clone()
     lp_kp_locked = model.neuron_kp_w[4].clone()
-    model.apply_dopamine(1.0)
+    model.apply_dopamine(1.0, use_eligibility=False)
+
+    # Mark only a subset of Lp neurons eligible
+    model.elig_lg.fill_(1.0)
+    model.elig_lp.zero_()
+    model.elig_lp[:10].fill_(1.0)
+    model.elig_motor.fill_(1.0)
 
     model.l_motor.weight.zero_()
     model.lp.bias.add_(0.25)
@@ -102,37 +129,20 @@ def test_direct_subtractive_feedback_and_motor_learning() -> None:
     model.v1_2.weight.add_(0.123)
     model.lg.weight.add_(0.05)
 
-    # Full negative dopamine dip (-1.0) rolls back Lp/L_motor + Kp_w while sparing V1 & Lg
-    model.apply_dopamine(-1.0)
-    assert torch.allclose(model.l_motor.weight, motor_w_locked)
-    assert torch.allclose(model.lp.bias, lp_b_locked)
-    assert torch.allclose(model.neuron_kp_w[4], lp_kp_locked)
+    # Eligibility-gated rollback (-1.0) restores eligible synapses/neurons while sparing inactive ones + V1 & Lg
+    model.apply_dopamine(-1.0, use_eligibility=True)
+    active_motor_edges = model.l_motor.source_index < 10
+    assert torch.allclose(
+        model.l_motor.weight[active_motor_edges], motor_w_locked[active_motor_edges]
+    )
+    assert torch.allclose(
+        model.l_motor.weight[~active_motor_edges],
+        torch.zeros_like(model.l_motor.weight[~active_motor_edges]),
+    )
+    assert torch.allclose(model.neuron_kp_w[4][:10], lp_kp_locked[:10])
+    assert torch.allclose(model.neuron_kp_w[4][10:], lp_kp_locked[10:] * 2.0)
     assert torch.allclose(model.v1_2.weight, v1_w_before + 0.123)
     assert torch.allclose(model.lg.weight, lg_w_before + 0.05)
-
-    # Verify miss severity pressure scales with visual miss distance (8 px > 1 px)
-    env_p = Pong16x16(seed=17)
-    info_p = env_p.reset(randomize=False)
-    for _ in range(3):
-        model.correct(model.forward(info_p.frame))
-        info_p = env_p.step(0)
-
-    def _probe_frame(ball_x: int) -> torch.Tensor:
-        f = info_p.frame.clone()
-        f[1:-1, 1:-1] = 0.0
-        f[14, ball_x] = 1.0
-        return f
-
-    w0 = model.l_motor.weight.clone()
-    d_near = model.apply_miss_severity_pressure(
-        _probe_frame(int(round(info_p.paddle_center)) + 1)
-    )
-    delta_near = float((model.l_motor.weight - w0).abs().sum().item())
-    model.l_motor.weight.copy_(w0)
-    d_far = model.apply_miss_severity_pressure(_probe_frame(14))
-    delta_far = float((model.l_motor.weight - w0).abs().sum().item())
-    assert d_far > d_near
-    assert delta_far > delta_near
 
 
 def test_pong_save_load_and_variable_speed(tmp_path) -> None:

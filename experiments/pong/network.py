@@ -136,19 +136,24 @@ class PongForwardRecord:
     signed_delta_error: Tensor
     v1_1_source: Tensor
     v1_1_out: Tensor
-    v1_2_source: Tensor
     v1_2_state: Tensor
+    v1_3_source: Tensor
+    v1_3_state: Tensor
     prev_v1_1_source: Tensor
     prev_v1_1_out: Tensor
-    prev_v1_2_source: Tensor
     prev_v1_2_state: Tensor
-    predicted_v1_2: Tensor
+    prev_v1_3_source: Tensor
+    prev_v1_3_state: Tensor
+    predicted_v1_3: Tensor
     prev_lg_source: Tensor
     prev_granule_lg: Tensor
+    prev_purkinje_lp: Tensor
     granule_lg: Tensor
     purkinje_lp: Tensor
     motor_out: Tensor
     prev_motor: Tensor
+    value_out: Tensor
+    prev_value_out: Tensor
 
 
 class DirectFeedbackV1CerebellarPong:
@@ -160,6 +165,7 @@ class DirectFeedbackV1CerebellarPong:
         grid_size: int = 16,
         v1_orientations: int = 8,
         v1_2_channels: int = 8,
+        v1_2_size: int | None = None,
         v1_mask_mode: str = "lines",
         granule_side: int = 32,
         purkinje_side: int = 16,
@@ -177,6 +183,7 @@ class DirectFeedbackV1CerebellarPong:
         vel_trace_decay: float = 0.55,
         v1_2_state_decay: float = 0.65,
         action_deadzone: float = 0.02,
+        recurrent_granule: bool = False,
         seed: int = 42,
     ) -> None:
         self.grid_size = grid_size
@@ -190,7 +197,11 @@ class DirectFeedbackV1CerebellarPong:
         if v1_mask_mode not in ("lines", "random"):
             raise ValueError(f"Unsupported v1_mask_mode: {v1_mask_mode}")
         self.v1_mask_mode = v1_mask_mode
-        self.v1_2_size = self.pixel_count * v1_2_channels
+        self.v1_2_size = (
+            int(v1_2_size)
+            if v1_2_size is not None
+            else self.pixel_count * v1_2_channels
+        )
         self.granule_side = granule_side
         self.granule_size = granule_side * granule_side
         self.purkinje_side = purkinje_side
@@ -208,6 +219,7 @@ class DirectFeedbackV1CerebellarPong:
         self.vel_trace_decay = vel_trace_decay
         self.v1_2_state_decay = v1_2_state_decay
         self.action_deadzone = action_deadzone
+        self.recurrent_granule = recurrent_granule
         self.seed = seed
         self.device = torch.device("cpu")
 
@@ -265,14 +277,14 @@ class DirectFeedbackV1CerebellarPong:
         pix_coords = count_coordinates(self.pixel_count, 1)
         pix_pair_coords = count_coordinates(2 * self.pixel_count, 2)
         v1_coords = count_coordinates(self.v1_size, self.v1_orientations)
-        v1_2_coords = count_coordinates(self.v1_2_size, self.v1_2_channels)
+        v1_2_area_ch = max(1, self.v1_2_size // self.pixel_count)
+        v1_2_coords = count_coordinates(self.v1_2_size, v1_2_area_ch)
         gran_coords = count_coordinates(self.granule_size, 1)
         lp_coords = count_coordinates(self.purkinje_size, 1)
 
-        # 2. V1_2: Second plastic cortical layer (local 2D integration over V1_1 + fully connected ZOH L_motor[t-1])
-        self.v1_2_source_size = self.v1_size + self.motor_size
+        # 2. V1_2: Local 2D cortical integration over V1_1 ONLY (pure visual)
         self.v1_2 = SparseConnectionLayer(
-            source_count=self.v1_2_source_size,
+            source_count=self.v1_size,
             target_count=self.v1_2_size,
             generator=generator,
             weight_low=0.08,
@@ -281,13 +293,43 @@ class DirectFeedbackV1CerebellarPong:
             bias_high=0.02,
             connectivity_ratio=1.0,
         )
-        m_v1_2_vis = build_spatial_mask(
-            v1_coords, v1_2_coords, 0.04, 0.08, generator
-        ).view(self.v1_2_size, self.v1_size)
-        m_v1_2_mot = torch.ones(self.v1_2_size, self.motor_size, dtype=torch.bool)
-        self.v1_2.filter_edges(torch.cat([m_v1_2_vis, m_v1_2_mot], dim=1).flatten())
+        m_v1_2 = build_spatial_mask(v1_coords, v1_2_coords, 0.04, 0.08, generator)
+        self.v1_2.filter_edges(m_v1_2)
 
-        # 3. V1_2 -> Paired ON/OFF 1-step residual prediction [Δx^+, Δx^-] (README eq. 167-169)
+        # 2b. V1_3: 1-to-1 sensorimotor correction layer ([V1_2[j], ZOH L_motor[t-1]] -> V1_3[j], K=3)
+        self.v1_3_source_size = self.v1_2_size + self.motor_size
+        v1_3_t = torch.arange(self.v1_2_size, dtype=torch.long).repeat_interleave(
+            1 + self.motor_size
+        )
+        v1_3_s = torch.stack(
+            [
+                torch.arange(self.v1_2_size, dtype=torch.long),
+                torch.full((self.v1_2_size,), self.v1_2_size, dtype=torch.long),
+                torch.full((self.v1_2_size,), self.v1_2_size + 1, dtype=torch.long),
+            ],
+            dim=1,
+        ).flatten()
+        self.v1_3 = SparseConnectionLayer(
+            source_count=self.v1_3_source_size,
+            target_count=self.v1_2_size,
+            generator=generator,
+            weight_low=0.02,
+            weight_high=0.05,
+            bias_low=0.001,
+            bias_high=0.005,
+            connectivity_ratio=0.0,
+        )
+        self.v1_3.source_index = v1_3_s
+        self.v1_3.target_index = v1_3_t
+        self.v1_3.weight = torch.empty(v1_3_s.numel()).uniform_(
+            0.02, 0.05, generator=generator
+        )
+        self.v1_3.bias = torch.empty(v1_3_s.numel()).uniform_(
+            0.001, 0.005, generator=generator
+        )
+        self.v1_3._refresh_topology_cache()
+
+        # 3. V1_3 -> Paired ON/OFF 1-step velocity residual prediction [Δx^+, Δx^-]
         self.v1_pred = SparseConnectionLayer(
             source_count=self.v1_2_size,
             target_count=2 * self.pixel_count,
@@ -301,8 +343,13 @@ class DirectFeedbackV1CerebellarPong:
         m_pred = build_spatial_mask(v1_2_coords, pix_pair_coords, 0.06, 0.10, generator)
         self.v1_pred.filter_edges(m_pred)
 
-        # 4. Lg: Granule expansion receiving [v1_2_state, lg_visual, prev_motor] (README diagram L279-280)
-        self.lg_source_size = self.v1_2_size + self.pixel_count + self.motor_size
+        # 4. Lg: Granule expansion receiving [v1_3_state, lg_visual, prev_motor, (optional ZOH prev_granule_lg)]
+        self.lg_source_size = (
+            self.v1_2_size
+            + self.pixel_count
+            + self.motor_size
+            + (self.granule_size if self.recurrent_granule else 0)
+        )
         self.lg = SparseConnectionLayer(
             source_count=self.lg_source_size,
             target_count=self.granule_size,
@@ -314,7 +361,7 @@ class DirectFeedbackV1CerebellarPong:
             connectivity_ratio=1.0,
         )
         if self.granule_connectivity < 1.0:
-            m_lg_v2 = build_spatial_mask(
+            m_lg_v3 = build_spatial_mask(
                 v1_2_coords,
                 gran_coords,
                 max(self.granule_connectivity, 0.08),
@@ -329,11 +376,19 @@ class DirectFeedbackV1CerebellarPong:
                 generator,
             ).view(self.granule_size, self.pixel_count)
             m_lg_mot = torch.ones(self.granule_size, self.motor_size, dtype=torch.bool)
-            self.lg.filter_edges(
-                torch.cat([m_lg_v2, m_lg_res, m_lg_mot], dim=1).flatten()
-            )
+            lg_mask_parts = [m_lg_v3, m_lg_res, m_lg_mot]
+            if self.recurrent_granule:
+                m_lg_rec = build_spatial_mask(
+                    gran_coords,
+                    gran_coords,
+                    0.04,
+                    0.35,
+                    generator,
+                ).view(self.granule_size, self.granule_size)
+                lg_mask_parts.append(m_lg_rec)
+            self.lg.filter_edges(torch.cat(lg_mask_parts, dim=1).flatten())
 
-        # 4b. Lg_pred: Self-supervised head predicting next V1_2 output from Lg[t-1]
+        # 4b. Lg_pred: Self-supervised head predicting next V1_3 output from Lg[t-1]
         self.lg_pred = SparseConnectionLayer(
             source_count=self.granule_size,
             target_count=self.v1_2_size,
@@ -382,7 +437,19 @@ class DirectFeedbackV1CerebellarPong:
             connectivity_ratio=1.0,
         )
 
-        # Ordered layer registry: 0=v1_1, 1=v1_2, 2=v1_pred, 3=lg, 4=lp, 5=l_motor, 6=lg_pred
+        # 7. Lg -> Paired ON/OFF value head [V+, V-] for TD dopamine (V = V+ - V-)
+        self.lg_value = SparseConnectionLayer(
+            source_count=self.granule_size,
+            target_count=2,
+            generator=generator,
+            weight_low=0.05,
+            weight_high=0.15,
+            bias_low=0.001,
+            bias_high=0.005,
+            connectivity_ratio=1.0,
+        )
+
+        # Ordered layer registry: 0=v1_1, 1=v1_2, 2=v1_pred, 3=lg, 4=lp, 5=l_motor, 6=lg_pred, 7=lg_value, 8=v1_3
         self.layers = [
             self.v1,
             self.v1_2,
@@ -391,44 +458,51 @@ class DirectFeedbackV1CerebellarPong:
             self.lp,
             self.l_motor,
             self.lg_pred,
+            self.lg_value,
+            self.v1_3,
         ]
 
         # Fixed excitatory/inhibitory neuron signs for cortical & granule sheets
         type_gen = torch.Generator().manual_seed(seed + 1_000_003)
 
-        def _signs(count: int) -> Tensor:
-            inh = round(self.inhibitory_fraction * count)
+        def _signs(count: int, frac: float | None = None) -> Tensor:
+            f = self.inhibitory_fraction if frac is None else frac
+            inh = round(f * count)
             s = torch.ones(count)
             if inh > 0:
                 idx = torch.randperm(count, generator=type_gen)[:inh]
                 s[idx] = -1.0
             return s
 
-        # Fixed random E/I signs on V1_1, V1_2, Lg, and Lp (inhibitory_fraction = 0.06)
+        # Fixed random E/I signs on V1_1, V1_2, Lg (inhibitory_fraction = 0.06);
+        # Purkinje (Lp) are 100% GABAergic inhibitory onto tonic DCN
         self.v1_output_sign = _signs(self.v1_size)
         self.v1_2_output_sign = _signs(self.v1_2_size)
         self.lg_output_sign = _signs(self.granule_size)
-        self.lp_output_sign = _signs(self.purkinje_size)
-        v1_2_src_sign = torch.cat(
+        self.lp_output_sign = -torch.ones(self.purkinje_size)
+        v1_3_src_sign = torch.cat(
             [
-                self.v1_output_sign,
+                torch.ones(self.v1_2_size),
                 torch.ones(self.motor_size),
             ]
         )
-        lg_src_sign = torch.cat(
-            [
-                self.v1_2_output_sign,
-                torch.ones(self.pixel_count + self.motor_size),
-            ]
-        )
+        lg_src_sign_parts = [
+            self.v1_2_output_sign,
+            torch.ones(self.pixel_count + self.motor_size),
+        ]
+        if self.recurrent_granule:
+            lg_src_sign_parts.append(self.lg_output_sign)
+        lg_src_sign = torch.cat(lg_src_sign_parts)
         self.layer_source_signs: list[Tensor | None] = [
             None,  # 0: v1_1 <- [inhibited_pos, inhibited_neg, vel_trace, vel_off]
-            v1_2_src_sign,  # 1: v1_2 <- [v1_1_out, ZOH prev_motor]
-            self.v1_2_output_sign,  # 2: v1_pred <- v1_2 (paired ON/OFF residual channels)
-            lg_src_sign,  # 3: lg <- [v1_2_state, lg_visual, ZOH prev_motor]
+            self.v1_output_sign,  # 1: v1_2 <- v1_1_out (pure local visual)
+            self.v1_2_output_sign,  # 2: v1_pred <- v1_3 (paired ON/OFF residual channels)
+            lg_src_sign,  # 3: lg <- [v1_3_state, lg_visual, ZOH prev_motor]
             self.lg_output_sign,  # 4: lp <- lg
-            self.lp_output_sign,  # 5: l_motor <- lp (E/I Purkinje signs wired to motor readout)
-            self.lg_output_sign,  # 6: lg_pred <- lg (predicts next V1_2)
+            self.lp_output_sign,  # 5: l_motor <- lp (100% inhibitory Purkinje -> tonic DCN)
+            self.lg_output_sign,  # 6: lg_pred <- lg (predicts next V1_3)
+            self.lg_output_sign,  # 7: lg_value <- lg (paired [V+, V-] TD value head)
+            v1_3_src_sign,  # 8: v1_3 <- 1-to-1 V1_2[j] + ZOH L_motor[t-1]
         ]
 
         # Connectivity-matched basket-cell neighbor mask for Lp lateral WTA
@@ -460,6 +534,8 @@ class DirectFeedbackV1CerebellarPong:
             torch.zeros(layer.target_count) for layer in self.layers
         ]
         self.ais_threshold = [torch.zeros(layer.target_count) for layer in self.layers]
+        # Tonic DCN pacemaker baseline on L_motor (negative AIS threshold: zero Purkinje input -> [1, 1])
+        self.ais_threshold[5].fill_(-1.0)
         self.neuron_weight = [torch.ones(layer.target_count) for layer in self.layers]
         self.lp_active_ema = torch.full((self.purkinje_size,), 0.12)
         self.correction_gain_adaptation_rate = 3e-4
@@ -497,22 +573,31 @@ class DirectFeedbackV1CerebellarPong:
             for idx in self.dopamine_layer_indices
         }
 
+        self.elig_decay = 0.90
+        self.td_gamma = 0.93
+        self.v1_pred_lr_scale = 4.0
+        self.v1_2_lr_scale = 2.0
         self.prev_frame = torch.zeros(self.pixel_count)
         self.prev_pred = torch.zeros(self.pixel_count)
         self.prev_vel = torch.zeros(self.pixel_count)
         self.vel_trace = torch.zeros(self.pixel_count)
         self.v1_1_source = torch.zeros(self.v1_1_source_size)
         self.v1_1_out = torch.zeros(self.v1_size)
-        self.v1_2_source = torch.zeros(self.v1_2_source_size)
         self.v1_2_state = torch.zeros(self.v1_2_size)
+        self.v1_3_source = torch.zeros(self.v1_3_source_size)
+        self.v1_3_state = torch.zeros(self.v1_2_size)
         self.prev_lg_source = torch.zeros(self.lg_source_size)
         self.prev_granule_lg = torch.zeros(self.granule_size)
+        self.prev_purkinje_lp = torch.zeros(self.purkinje_size)
         self.prev_motor = torch.zeros(self.motor_size)
+        self.prev_value_out = torch.zeros(2)
         self._has_prev_step = False
         self.elig_lg_source = torch.zeros(self.lg_source_size)
         self.elig_lg = torch.zeros(self.granule_size)
+        self.elig_lg_val = torch.zeros(self.granule_size)
         self.elig_lp = torch.zeros(self.purkinje_size)
         self.elig_motor = torch.zeros(self.motor_size)
+        self._steps_since_reward = 0
 
     def to(self, device: torch.device | str) -> DirectFeedbackV1CerebellarPong:
         dev = torch.device(device)
@@ -557,13 +642,17 @@ class DirectFeedbackV1CerebellarPong:
         self.vel_trace = self.vel_trace.to(dev)
         self.v1_1_source = self.v1_1_source.to(dev)
         self.v1_1_out = self.v1_1_out.to(dev)
-        self.v1_2_source = self.v1_2_source.to(dev)
         self.v1_2_state = self.v1_2_state.to(dev)
+        self.v1_3_source = self.v1_3_source.to(dev)
+        self.v1_3_state = self.v1_3_state.to(dev)
         self.prev_lg_source = self.prev_lg_source.to(dev)
         self.prev_granule_lg = self.prev_granule_lg.to(dev)
+        self.prev_purkinje_lp = self.prev_purkinje_lp.to(dev)
         self.prev_motor = self.prev_motor.to(dev)
+        self.prev_value_out = self.prev_value_out.to(dev)
         self.elig_lg_source = self.elig_lg_source.to(dev)
         self.elig_lg = self.elig_lg.to(dev)
+        self.elig_lg_val = self.elig_lg_val.to(dev)
         self.elig_lp = self.elig_lp.to(dev)
         self.elig_motor = self.elig_motor.to(dev)
         return self
@@ -576,17 +665,22 @@ class DirectFeedbackV1CerebellarPong:
         self.vel_trace = torch.zeros(self.pixel_count, device=self.device)
         self.v1_1_source = torch.zeros(self.v1_1_source_size, device=self.device)
         self.v1_1_out = torch.zeros(self.v1_size, device=self.device)
-        self.v1_2_source = torch.zeros(self.v1_2_source_size, device=self.device)
         self.v1_2_state = torch.zeros(self.v1_2_size, device=self.device)
+        self.v1_3_source = torch.zeros(self.v1_3_source_size, device=self.device)
+        self.v1_3_state = torch.zeros(self.v1_2_size, device=self.device)
         self.prev_lg_source = torch.zeros(self.lg_source_size, device=self.device)
         self.prev_granule_lg = torch.zeros(self.granule_size, device=self.device)
+        self.prev_purkinje_lp = torch.zeros(self.purkinje_size, device=self.device)
         self.prev_motor = torch.zeros(self.motor_size, device=self.device)
+        self.prev_value_out = torch.zeros(2, device=self.device)
         self._has_prev_step = False
         self._integrals_advanced = False
         self.elig_lg_source.zero_()
         self.elig_lg.zero_()
+        self.elig_lg_val.zero_()
         self.elig_lp.zero_()
         self.elig_motor.zero_()
+        self._steps_since_reward = 0
 
     def _forward_sparse_layer(self, layer_index: int, source: Tensor) -> Tensor:
         target, _, _ = forward_sparse_layer(
@@ -606,8 +700,18 @@ class DirectFeedbackV1CerebellarPong:
             activations, self.purkinje_basket_neighbor_mask
         )
 
-    def select_action(self, motor_out: Tensor) -> int:
+    def select_action(
+        self,
+        motor_out: Tensor,
+        *,
+        explore_prob: float = 0.0,
+        generator: torch.Generator | None = None,
+    ) -> int:
         """Convert [Left, Right] drives into paddle step {-1, 0, +1}."""
+        if explore_prob > 0.0:
+            u = float(torch.rand((1,), generator=generator).item())
+            if u < explore_prob:
+                return int(torch.randint(-1, 2, (1,), generator=generator).item())
         left_drive = float(motor_out[0].item())
         right_drive = float(motor_out[1].item())
         if left_drive > right_drive + self.action_deadzone:
@@ -616,7 +720,13 @@ class DirectFeedbackV1CerebellarPong:
             return 1
         return 0
 
-    def forward(self, current_frame: Tensor) -> PongForwardRecord:
+    def forward(
+        self,
+        current_frame: Tensor,
+        *,
+        motor_noise_std: float = 0.0,
+        generator: torch.Generator | None = None,
+    ) -> PongForwardRecord:
         """Execute 1 step: direct subtractive feedback -> V1_1(vel+acc) -> V1_2 -> cerebellar MPC."""
         self._integrals_advanced = False
         frame_flat = current_frame.flatten().to(self.device)
@@ -626,41 +736,37 @@ class DirectFeedbackV1CerebellarPong:
         had_prev = self._has_prev_step
         prev_v1_1_src = self.v1_1_source.clone()
         prev_v1_1_o = self.v1_1_out.clone()
-        prev_v1_2_src = self.v1_2_source.clone()
         prev_v1_2_s = self.v1_2_state.clone()
+        prev_v1_3_src = self.v1_3_source.clone()
+        prev_v1_3_s = self.v1_3_state.clone()
         prev_lg_src = self.prev_lg_source.clone()
         prev_lg = self.prev_granule_lg.clone()
+        prev_lp = self.prev_purkinje_lp.clone()
+        prev_val = self.prev_value_out.clone()
 
-        # 1. V1_2 predicts paired ON/OFF residual [Δx^+, Δx^-] -> Δx_hat = Δx^+ - Δx^- (README eq. 167-169)
-        # Do not predict or train on the bottom paddle row (y = grid_size - 1)
+        # 1. V1_3 predicts paired ON/OFF residual [Δx^+, Δx^-] -> Δx_hat = Δx^+ - Δx^- across the full 16x16 frame
         pad_start = (self.grid_size - 1) * self.grid_size
-        v1_pred_out = self._forward_sparse_layer(2, prev_v1_2_s)
+        v1_pred_out = self._forward_sparse_layer(2, prev_v1_3_s)
         pred_pairs = v1_pred_out.view(self.pixel_count, 2)
         predicted_delta = pred_pairs[:, 0] - pred_pairs[:, 1]
-        predicted_delta[pad_start:] = 0.0
         predicted_input = (
             (prev_f_saved + predicted_delta).clamp(0.0, 1.0)
             if had_prev
             else torch.zeros_like(frame_flat)
         )
         signed_input_error = frame_flat - predicted_input
-        signed_input_error[pad_start:] = 0.0
         # Train v1_pred on unclamped signed residual error so negative false alarms on 0->0 pixels still learn
         signed_delta_error = (
             (frame_flat - prev_f_saved) - predicted_delta
             if had_prev
             else torch.zeros_like(frame_flat)
         )
-        signed_delta_error[pad_start:] = 0.0
         damped_fb = (
             0.5 * self.prev_pred + 0.5 * predicted_input
             if had_prev
             else frame_flat.clone()
         )
-        # Keep bottom paddle row unsubtracted so cerebellum always sees visual effector cleanly
-        damped_fb_masked = damped_fb.clone()
-        damped_fb_masked[pad_start:] = 0.0
-        lfb_out, _ = self.lfb.forward(frame_flat, damped_fb_masked)
+        lfb_out, _ = self.lfb.forward(frame_flat, damped_fb)
         lfb_pairs = lfb_out.view(self.pixel_count, 2)
         inhibited_input_pos = lfb_pairs[:, 0]
         inhibited_input_neg = lfb_pairs[:, 1]
@@ -686,47 +792,55 @@ class DirectFeedbackV1CerebellarPong:
             vel_off = l0_pairs[:, 1]
             vel_trace = self.vel_trace_decay * self.vel_trace + vel_pos
 
-        # 3. 2-layer plastic V1: non-vanishing L0 motion stream + top-down residual (ball never disappears as V1 improves)
+        # 3. 2-layer plastic V1: non-vanishing L0 motion stream + top-down residual across full 16x16 frame
         v1_pos_err = torch.relu(inhibited_input_pos - 0.12)
-        v1_pos_err[pad_start:] = 0.0
         v1_neg_err = torch.relu(inhibited_input_neg - 0.12)
-        v1_neg_err[pad_start:] = 0.0
-        vel_pos_v1 = vel_pos.clone()
-        vel_pos_v1[pad_start:] = 0.0
-        vel_off_v1 = vel_off.clone()
-        vel_off_v1[pad_start:] = 0.0
-        v1_pos_clean = torch.maximum(vel_pos_v1, v1_pos_err)
-        v1_neg_clean = torch.maximum(vel_off_v1, v1_neg_err)
+        v1_pos_clean = torch.maximum(vel_pos, v1_pos_err)
+        v1_neg_clean = torch.maximum(vel_off, v1_neg_err)
         v1_1_source = torch.stack(
             [v1_pos_clean, v1_neg_clean, vel_trace, vel_off], dim=1
         ).flatten()
         v1_1_out = self._forward_sparse_layer(0, v1_1_source)
-        # V1_2 integrates V1_1 orientations + zero-order-hold L_motor[t-1] (prev_motor)
-        v1_2_source = torch.cat([v1_1_out, self.prev_motor])
-        v1_2_state = self._forward_sparse_layer(1, v1_2_source)
+        # V1_2 integrates pure local V1_1 orientations; V1_3 corrects V1_2 1-to-1 with ZOH L_motor[t-1]
+        v1_2_state = self._forward_sparse_layer(1, v1_1_out)
+        v1_3_source = torch.cat([v1_2_state, self.prev_motor])
+        v1_3_state = self._forward_sparse_layer(8, v1_3_source)
 
-        # 4. Cerebellar Granule (predicts V1_2) + Purkinje MPC motor controller (README diagram L279-287)
-        predicted_v1_2 = (
+        # 4. Cerebellar Granule (predicts V1_3) + Purkinje MPC motor controller (README diagram)
+        predicted_v1_3 = (
             self._forward_sparse_layer(6, prev_lg)
             if had_prev
-            else torch.zeros_like(v1_2_state)
+            else torch.zeros_like(v1_3_state)
         )
-        # V1's 1-step-ahead next-frame residual prediction Δx_hat^+[t+1|t] from current v1_2_state
+        # V1's 1-step-ahead next-frame residual prediction Δx_hat^+[t+1|t] from current v1_3_state
         v1_next_pred_pos = (
-            self._forward_sparse_layer(2, v1_2_state)
+            self._forward_sparse_layer(2, v1_3_state)
             .view(self.pixel_count, 2)[:, 0]
             .clone()
         )
-        v1_next_pred_pos[pad_start:] = 0.0
         curr_vis = vel_pos.clone()
         curr_vis[pad_start:] = frame_flat[pad_start:]
         lg_visual = torch.maximum(
             torch.maximum(inhibited_input_pos, curr_vis), v1_next_pred_pos
         )
-        lg_source = torch.cat([v1_2_state, lg_visual, self.prev_motor])
+        if self.recurrent_granule:
+            lg_source = torch.cat([v1_3_state, lg_visual, self.prev_motor, prev_lg])
+        else:
+            lg_source = torch.cat([v1_3_state, lg_visual, self.prev_motor])
         granule_lg = self._forward_sparse_layer(3, lg_source)
         purkinje_lp = self._forward_sparse_layer(4, granule_lg)
         motor_out = self._forward_sparse_layer(5, purkinje_lp)
+        if motor_noise_std > 0.0:
+            noise = (
+                torch.randn(
+                    motor_out.shape,
+                    generator=generator,
+                    dtype=motor_out.dtype,
+                ).to(self.device)
+                * motor_noise_std
+            )
+            motor_out = (motor_out + noise).clamp(0.0, 1.0)
+        value_out = self._forward_sparse_layer(7, granule_lg)
 
         prev_m = self.prev_motor.clone()
         self.prev_frame = frame_flat
@@ -734,11 +848,14 @@ class DirectFeedbackV1CerebellarPong:
         self.vel_trace = vel_trace
         self.v1_1_source = v1_1_source
         self.v1_1_out = v1_1_out
-        self.v1_2_source = v1_2_source
         self.v1_2_state = v1_2_state
+        self.v1_3_source = v1_3_source
+        self.v1_3_state = v1_3_state
         self.prev_lg_source = lg_source
         self.prev_granule_lg = granule_lg
+        self.prev_purkinje_lp = purkinje_lp
         self.prev_motor = motor_out.detach()
+        self.prev_value_out = value_out.detach()
         self._has_prev_step = True
 
         return PongForwardRecord(
@@ -752,19 +869,24 @@ class DirectFeedbackV1CerebellarPong:
             signed_delta_error=signed_delta_error,
             v1_1_source=v1_1_source,
             v1_1_out=v1_1_out,
-            v1_2_source=v1_2_source,
             v1_2_state=v1_2_state,
+            v1_3_source=v1_3_source,
+            v1_3_state=v1_3_state,
             prev_v1_1_source=prev_v1_1_src,
             prev_v1_1_out=prev_v1_1_o,
-            prev_v1_2_source=prev_v1_2_src,
             prev_v1_2_state=prev_v1_2_s,
-            predicted_v1_2=predicted_v1_2,
+            prev_v1_3_source=prev_v1_3_src,
+            prev_v1_3_state=prev_v1_3_s,
+            predicted_v1_3=predicted_v1_3,
             prev_lg_source=prev_lg_src,
             prev_granule_lg=prev_lg,
+            prev_purkinje_lp=prev_lp,
             granule_lg=granule_lg,
             purkinje_lp=purkinje_lp,
             motor_out=motor_out,
             prev_motor=prev_m,
+            value_out=value_out,
+            prev_value_out=prev_val,
         )
 
     def _update_ema_homeostasis(
@@ -774,11 +896,11 @@ class DirectFeedbackV1CerebellarPong:
         *,
         regulate_bias: bool = True,
     ) -> None:
-        fast_gain = 1e-2 if layer_index == 4 else 1e-3
-        h_gain = 0.25 if layer_index == 1 else 0.005
-        upper = 1.0 if layer_index in (3, 4) else 2.0
+        layer = self.layers[layer_index]
+        mean_fan_in = max(1.0, layer.edge_count / max(layer.target_count, 1))
+        h_gain = 1.0 / mean_fan_in
         update_bcm_activity(
-            self.layers[layer_index],
+            layer,
             outputs,
             recent_squared_activity=self.recent_squared_activity[layer_index],
             sliding_activity_threshold=self.target_squared_activity[layer_index],
@@ -786,7 +908,7 @@ class DirectFeedbackV1CerebellarPong:
                 layer_index
             ],
             bias_proportional_gain=self.bias_proportional_gain,
-            recent_activity_gain=fast_gain,
+            recent_activity_gain=1e-2,
             sliding_threshold_gain=2e-5,
             minimum_ais_gain_ratio=self.minimum_gain_ratio,
             maximum_ais_gain_ratio=self.maximum_gain_ratio,
@@ -795,7 +917,7 @@ class DirectFeedbackV1CerebellarPong:
             ais_threshold=self.ais_threshold[layer_index],
             regulate_somatic_ais=(layer_index == 1),
             threshold_drift_gain=h_gain,
-            upper_rel_clamp=upper,
+            upper_rel_clamp=1.0,
         )
 
     def _ensure_integrals_advanced(self) -> None:
@@ -836,132 +958,189 @@ class DirectFeedbackV1CerebellarPong:
             compute_source_correction=(layer_index not in (0, 3)),
         )
 
-    def _estimate_visual_intercept_error(
-        self, record: PongForwardRecord
-    ) -> tuple[float, bool]:
-        """Estimate visual error directly from V1 prediction / observed ball vs visual paddle."""
-        g = self.grid_size
-        obs_grid = record.frame.view(g, g)
-        pred_grid = record.predicted_input.view(g, g)
-
-        # Visual paddle center from bottom row interior pixels
-        paddle_row = obs_grid[g - 1, 1 : g - 1]
-        pad_mask = paddle_row >= 0.60
-        if torch.any(pad_mask):
-            xs = torch.arange(1, g - 1, dtype=obs_grid.dtype, device=obs_grid.device)
-            vis_paddle_x = float(
-                (xs[pad_mask] * paddle_row[pad_mask]).sum().item()
-                / paddle_row[pad_mask].sum().item()
-            )
+    def _dopamine_gates(self, idx: int) -> tuple[Tensor | float, Tensor | float]:
+        """Compute normalized synaptic and neuronal eligibility gates in [0, 1] for layer `idx`."""
+        layer = self.layers[idx]
+        if idx == 4:
+            edge_e = self.elig_lg[layer.source_index] * self.elig_lp[layer.target_index]
+            neur_e = self.elig_lp
+        elif idx == 5:
+            edge_e = self.elig_lp[layer.source_index]
+            neur_e = self.elig_motor
         else:
-            vis_paddle_x = 0.5 * (g - 1)
+            return 1.0, 1.0
+        e_max = float(edge_e.max().item())
+        n_max = float(neur_e.max().item())
+        edge_gate: Tensor | float = (edge_e / e_max) if e_max > 1e-8 else 0.0
+        neur_gate: Tensor | float = (neur_e / n_max) if n_max > 1e-8 else 0.0
+        return edge_gate, neur_gate
 
-        # Prefer V1's predicted ball-cloud confidence distribution; fall back to observed ball
-        pred_cloud = torch.relu(pred_grid[1 : g - 1, 1 : g - 1])
-        cloud_mass = float(pred_cloud.sum().item())
-        cloud_peak = float(pred_cloud.max().item())
-
-        obs_int = obs_grid[1 : g - 1, 1 : g - 1]
-        o_max_idx = int(torch.argmax(obs_int).item())
-        o_max_val = float(obs_int.flatten()[o_max_idx].item())
-        if o_max_val < 0.70 and cloud_peak < 0.20:
-            return 0.0, False
-
-        obs_y = 1 + o_max_idx // (g - 2)
-        obs_x = 1 + o_max_idx % (g - 2)
-
-        xs_int = torch.arange(1, g - 1, dtype=obs_grid.dtype, device=obs_grid.device)
-        if cloud_mass > 1e-4 and cloud_peak >= 0.25:
-            # Focus cloud on peak region (>= 0.5 * peak) so background bleed cannot pull target toward center
-            focused_cloud = torch.where(
-                pred_cloud >= 0.5 * cloud_peak,
-                pred_cloud,
-                torch.zeros_like(pred_cloud),
-            )
-            focused_mass = float(focused_cloud.sum().item())
-            col_mass = focused_cloud.sum(dim=0)
-            cloud_x = float((xs_int * col_mass).sum().item() / max(focused_mass, 1e-6))
-            in_paddle = (xs_int >= vis_paddle_x - 1.5) & (xs_int <= vis_paddle_x + 1.5)
-            hit_conf = float(col_mass[in_paddle].sum().item() / max(focused_mass, 1e-6))
-            conf_scale = 1.0 - 0.5 * hit_conf
-            target_x = cloud_x
-        else:
-            conf_scale = 1.0
-            target_x = float(obs_x)
-
-        descending = True
-        if record.has_prev_step and o_max_val >= 0.70:
-            prev_int = record.prev_frame.view(g, g)[1 : g - 1, 1 : g - 1]
-            prev_idx = int(torch.argmax(prev_int).item())
-            if float(prev_int.flatten()[prev_idx].item()) >= 0.70:
-                py = 1 + prev_idx // (g - 2)
-                if abs(obs_y - py) <= 4:
-                    descending = (obs_y - py) > 0
-
-        return (target_x - vis_paddle_x) * conf_scale, descending
-
-    def apply_dopamine(self, signal: float) -> None:
+    def apply_dopamine(self, signal: float, *, use_eligibility: bool = True) -> None:
         """Broadcast scalar dopamine in [-1, +1] to synapse/neuron anchors on Lp and L_motor.
 
-        - signal > 0 (paddle hit): lock current active (weight, bias, integral, neuron Kp_w)
-          into each synapse/neuron's consolidated anchor.
-        - signal < 0 (paddle miss): roll back from uncommitted drift toward the locked anchor
-          proportionally to |signal| (near-miss barely pulls back; wide miss snaps back).
-        V1 sensory cortex and Lg granule expansion are spared.
+        - signal > 0: lock active (weight, bias, integral, neuron Kp_w) into consolidated anchor.
+        - signal < 0: roll back uncommitted drift toward the locked anchor proportionally to |signal|.
+        When `use_eligibility=True`, consolidation and rollback are gated per-synapse by the
+        long-horizon eligibility traces (`elig_lg`, `elig_lp`, `elig_motor`) so inactive
+        trajectories are spared. V1 sensory cortex and Lg granule expansion are always spared.
         """
-        if signal > 0.0:
-            strength = min(1.0, float(signal))
-            for idx in self.dopamine_layer_indices:
-                self.anchor_weights[idx].lerp_(self.layers[idx].weight, strength)
-                self.anchor_biases[idx].lerp_(self.layers[idx].bias, strength)
-                self.anchor_integrals[idx].lerp_(
-                    self.bias_controllers[idx].integral, strength
+        if signal == 0.0:
+            return
+        strength = min(1.0, abs(float(signal)))
+        lock_in = signal > 0.0
+        for idx in self.dopamine_layer_indices:
+            if use_eligibility:
+                edge_gate, neur_gate = self._dopamine_gates(idx)
+            else:
+                edge_gate, neur_gate = 1.0, 1.0
+            e_step = strength * edge_gate
+            n_step = strength * neur_gate
+            layer = self.layers[idx]
+            ctrl = self.bias_controllers[idx]
+            if lock_in:
+                self.anchor_weights[idx].add_(
+                    e_step * (layer.weight - self.anchor_weights[idx])
                 )
-                self.anchor_kp_w[idx].lerp_(self.neuron_kp_w[idx], strength)
-        elif signal < 0.0:
-            strength = min(1.0, abs(float(signal)))
-            for idx in self.dopamine_layer_indices:
-                self.layers[idx].weight.lerp_(self.anchor_weights[idx], strength)
-                self.layers[idx].bias.lerp_(self.anchor_biases[idx], strength)
-                self.bias_controllers[idx].integral.lerp_(
-                    self.anchor_integrals[idx], strength
+                self.anchor_biases[idx].add_(
+                    e_step * (layer.bias - self.anchor_biases[idx])
                 )
-                self.neuron_kp_w[idx].lerp_(self.anchor_kp_w[idx], strength)
+                self.anchor_integrals[idx].add_(
+                    e_step * (ctrl.integral - self.anchor_integrals[idx])
+                )
+                self.anchor_kp_w[idx].add_(
+                    n_step * (self.neuron_kp_w[idx] - self.anchor_kp_w[idx])
+                )
+            else:
+                layer.weight.add_(e_step * (self.anchor_weights[idx] - layer.weight))
+                layer.bias.add_(e_step * (self.anchor_biases[idx] - layer.bias))
+                ctrl.integral.add_(
+                    e_step * (self.anchor_integrals[idx] - ctrl.integral)
+                )
+                self.neuron_kp_w[idx].add_(
+                    n_step * (self.anchor_kp_w[idx] - self.neuron_kp_w[idx])
+                )
+
+    def _apply_td_cerebellar_update(
+        self,
+        *,
+        lg_source: Tensor,
+        granule_lg: Tensor,
+        purkinje_lp: Tensor,
+        motor_out: Tensor,
+        value_out: Tensor,
+        td_err: float,
+        reward: float,
+        delta_lg_from_v1_pred: Tensor | None = None,
+    ) -> None:
+        """Task-agnostic TD value update (Lg -> [V+, V-]) and centered motor credit (L_motor -> Lp -> Lg)."""
+        if not torch.any(granule_lg > 0):
+            return
+        self._steps_since_reward += 1
+        self.elig_lg_val = torch.maximum(self.elig_decay * self.elig_lg_val, granule_lg)
+        self.elig_lg_source = torch.maximum(
+            self.elig_decay * self.elig_lg_source, lg_source
+        )
+        self.elig_lg = torch.maximum(self.elig_decay * self.elig_lg, granule_lg)
+        self.elig_lp = torch.maximum(self.elig_decay * self.elig_lp, purkinje_lp)
+        self.elig_motor = torch.maximum(self.elig_decay * self.elig_motor, motor_out)
+
+        # Aggregate silent steps between sparse reward events onto real outcome feedback
+        if reward != 0.0:
+            step_scale = min(6.0, math.sqrt(float(max(1, self._steps_since_reward))))
+            self._steps_since_reward = 0
+        else:
+            step_scale = 1.0
+
+        clamped_td = max(-2.0, min(2.0, td_err))
+        val_coact = torch.minimum(value_out[0], value_out[1])
+        val_err = torch.stack(
+            [clamped_td - 0.25 * val_coact, -clamped_td - 0.25 * val_coact]
+        )
+        delta_lg_from_val = self._backout_layer(
+            7,
+            self.elig_lg_val,
+            value_out,
+            val_err,
+            learning_rate_scale=2.0 * step_scale,
+        )
+
+        # Task-agnostic centered motor credit: reinforce active-above-mean channels when td > 0, invert when td < 0
+        m_centered = motor_out - motor_out.mean()
+        coact = torch.minimum(motor_out[0], motor_out[1])
+        motor_error = (clamped_td * step_scale) * m_centered - 0.15 * coact
+        delta_lp = self._backout_layer(
+            5,
+            purkinje_lp,
+            motor_out,
+            motor_error,
+            learning_rate_scale=1.0,
+        )
+        delta_lg_from_lp = self._backout_layer(
+            4,
+            granule_lg,
+            purkinje_lp,
+            delta_lp,
+            learning_rate_scale=1.5,
+        )
+        combined_lg_delta = delta_lg_from_lp + 0.1 * delta_lg_from_val
+        if delta_lg_from_v1_pred is not None:
+            combined_lg_delta = combined_lg_delta + 0.2 * delta_lg_from_v1_pred
+
+        self._backout_layer(
+            3,
+            lg_source,
+            granule_lg,
+            combined_lg_delta,
+            learning_rate_scale=1.0,
+        )
+        # 3-state continuous eligibility-gated dopamine on real reward events (positive / neutral / negative surprise)
+        if reward != 0.0 and abs(td_err) > 0.05:
+            da_signal = 0.25 * max(-1.0, min(1.0, td_err))
+            self.apply_dopamine(da_signal, use_eligibility=True)
 
     def correct(
         self,
         record: PongForwardRecord,
-        lateral_error: float | None = None,
         *,
-        ball_vy: int | None = None,
+        reward: float = 0.0,
+        done: bool = False,
+        prev_action: int | None = None,
     ) -> tuple[float, float]:
-        """Update 2-layer plastic V1 prediction (t-1 -> t) and cerebellar MPC controller."""
+        """Update 2-layer plastic V1 prediction (t-1 -> t) and pure TD-dopamine cerebellum."""
         self._ensure_integrals_advanced()
-        # 1. Cortical 2-layer V1 prediction update using exact t-1 activations -> frame[t]
+        # 1. Cortical V1 prediction update using exact t-1 activations -> frame[t]
         self._update_ema_homeostasis(0, record.v1_1_out, regulate_bias=False)
         self._update_ema_homeostasis(1, record.v1_2_state, regulate_bias=True)
+        self._update_ema_homeostasis(8, record.v1_3_state, regulate_bias=False)
         self._update_ema_homeostasis(2, record.v1_pred_out, regulate_bias=False)
 
-        if torch.any(record.prev_v1_2_state > 0):
+        if torch.any(record.prev_v1_3_state > 0):
             # Opponent ON/OFF residual error [e, -e] (README eq. 308-311)
             v1_pred_err = torch.stack(
                 [record.signed_delta_error, -record.signed_delta_error], dim=1
             ).flatten()
-            delta_v1_2 = self._backout_layer(
+            delta_v1_3 = self._backout_layer(
                 2,
-                record.prev_v1_2_state,
+                record.prev_v1_3_state,
                 record.v1_pred_out,
                 v1_pred_err,
-                learning_rate_scale=4.0,
+                learning_rate_scale=self.v1_pred_lr_scale,
             )
-            delta_v1_2_source = self._backout_layer(
-                1,
-                record.prev_v1_2_source,
-                record.prev_v1_2_state,
-                delta_v1_2,
+            delta_v1_3_source = self._backout_layer(
+                8,
+                record.prev_v1_3_source,
+                record.prev_v1_3_state,
+                delta_v1_3,
                 learning_rate_scale=2.0,
             )
-            delta_v1_1 = delta_v1_2_source[: self.v1_size]
+            delta_v1_2 = delta_v1_3_source[: self.v1_2_size]
+            delta_v1_1 = self._backout_layer(
+                1,
+                record.prev_v1_1_out,
+                record.prev_v1_2_state,
+                delta_v1_2,
+                learning_rate_scale=self.v1_2_lr_scale,
+            )
             self._backout_layer(
                 0,
                 record.prev_v1_1_source,
@@ -970,127 +1149,64 @@ class DirectFeedbackV1CerebellarPong:
                 learning_rate_scale=1.0,
             )
 
-        # 2. Cerebellar MPC climbing-fiber error + self-supervised Lg -> V1_2 prediction (README L295)
+        # 2. Cerebellar homeostasis + self-supervised Lg -> V1_3 + TD-dopamine critic/actor
         self._update_ema_homeostasis(3, record.granule_lg, regulate_bias=True)
         self._update_ema_homeostasis(4, record.purkinje_lp, regulate_bias=True)
         self._update_ema_homeostasis(5, record.motor_out, regulate_bias=False)
 
-        # Use recorded lg_source from forward() so Lg plasticity matches exact forward activations
-        lg_source = self.prev_lg_source
-        self.elig_lg_source = 0.70 * self.elig_lg_source + 0.30 * lg_source
-        self.elig_lg = 0.70 * self.elig_lg + 0.30 * record.granule_lg
-        self.elig_lp = 0.70 * self.elig_lp + 0.30 * record.purkinje_lp
-        self.elig_motor = 0.70 * self.elig_motor + 0.30 * record.motor_out
-
-        if lateral_error is None:
-            vis_err, vis_desc = self._estimate_visual_intercept_error(record)
-        else:
-            vis_err = lateral_error
-            vis_desc = True if ball_vy is None else (ball_vy > 0)
-
-        # Continuous target pressure proportional to visual gap (not clipped at binary hit/miss)
-        mag = min(2.0, abs(vis_err) / 3.0) if abs(vis_err) > 0.5 else 0.0
-        weight = 1.0 if vis_desc else 0.5
-        if vis_err < -0.5:
-            net_target = -mag
-        elif vis_err > 0.5:
-            net_target = mag
-        else:
-            net_target = 0.0
-
-        net_pred = float((record.motor_out[1] - record.motor_out[0]).item())
-        net_err = net_target - net_pred
-        coact = torch.minimum(record.motor_out[0], record.motor_out[1])
-        motor_error = (
-            torch.stack([-net_err - 0.5 * coact, net_err - 0.5 * coact]) * weight
-        )
-
-        delta_lp = self._backout_layer(
-            5,
-            record.purkinje_lp,
-            record.motor_out,
-            motor_error,
-            learning_rate_scale=2.0,
-        )
-        delta_lg_from_lp = self._backout_layer(
-            4,
-            record.granule_lg,
-            record.purkinje_lp,
-            delta_lp,
-            learning_rate_scale=1.5,
-        )
-        combined_lg_delta = delta_lg_from_lp
+        td_err = 0.0
         if record.has_prev_step and torch.any(record.prev_granule_lg > 0):
-            v1_2_pred_err = record.v1_2_state - record.predicted_v1_2
+            v1_3_pred_err = record.v1_3_state - record.predicted_v1_3
             delta_lg_from_v1_pred = self._backout_layer(
                 6,
                 record.prev_granule_lg,
-                record.predicted_v1_2,
-                v1_2_pred_err,
+                record.predicted_v1_3,
+                v1_3_pred_err,
                 learning_rate_scale=1.0,
             )
-            combined_lg_delta = combined_lg_delta + 0.2 * delta_lg_from_v1_pred
-
-        self._backout_layer(
-            3,
-            lg_source,
-            record.granule_lg,
-            combined_lg_delta,
-            learning_rate_scale=1.0,
-        )
+            v_prev = float((record.prev_value_out[0] - record.prev_value_out[1]).item())
+            v_curr = (
+                0.0
+                if done
+                else float((record.value_out[0] - record.value_out[1]).item())
+            )
+            td_err = float(reward) + self.td_gamma * v_curr - v_prev
+            self._apply_td_cerebellar_update(
+                lg_source=record.prev_lg_source,
+                granule_lg=record.prev_granule_lg,
+                purkinje_lp=record.prev_purkinje_lp,
+                motor_out=record.prev_motor,
+                value_out=record.prev_value_out,
+                td_err=td_err,
+                reward=reward,
+                delta_lg_from_v1_pred=delta_lg_from_v1_pred,
+            )
 
         input_pred_mse = float(record.signed_input_error.square().mean().item())
-        motor_mse = float(net_err * net_err)
-        return input_pred_mse, motor_mse
+        return input_pred_mse, float(td_err * td_err)
 
-    def apply_miss_severity_pressure(self, frame_before_miss: Tensor) -> float:
-        """Apply climbing-fiber pressure proportional to how badly the ball missed the paddle."""
-        g = self.grid_size
-        grid = frame_before_miss.flatten().to(self.device).view(g, g)
-        pad_row = grid[g - 1, 1 : g - 1]
-        pad_mask = pad_row >= 0.60
-        if torch.any(pad_mask):
-            xs = torch.arange(1, g - 1, dtype=grid.dtype, device=grid.device)
-            vis_paddle_x = float(
-                (xs[pad_mask] * pad_row[pad_mask]).sum().item()
-                / pad_row[pad_mask].sum().item()
-            )
-        else:
-            vis_paddle_x = 0.5 * (g - 1)
-
-        interior = grid[1 : g - 1, 1 : g - 1]
-        max_idx = int(torch.argmax(interior).item())
-        ball_x = 1 + max_idx % (g - 2)
-        miss_err = float(ball_x) - vis_paddle_x
-        abs_miss = abs(miss_err)
-        if abs_miss <= 0.5 or not torch.any(self.elig_lp > 0):
-            return abs_miss
-
-        pressure = min(4.0, abs_miss / 2.0)
-        net_miss_err = pressure if miss_err > 0 else -pressure
-        motor_miss_err = torch.tensor([-net_miss_err, net_miss_err], device=self.device)
-        delta_lp = self._backout_layer(
-            5,
-            self.elig_lp,
-            self.elig_motor,
-            motor_miss_err,
-            learning_rate_scale=1.5,
+    def correct_terminal(
+        self,
+        record: PongForwardRecord,
+        *,
+        reward: float = -1.0,
+        action: int | None = None,
+    ) -> float:
+        """Apply terminal TD-dopamine update (V_next = 0) right before episode reset."""
+        self._ensure_integrals_advanced()
+        v_curr = float((record.value_out[0] - record.value_out[1]).item())
+        td_err = float(reward) - v_curr
+        self._apply_td_cerebellar_update(
+            lg_source=self.prev_lg_source,
+            granule_lg=record.granule_lg,
+            purkinje_lp=record.purkinje_lp,
+            motor_out=record.motor_out,
+            value_out=record.value_out,
+            td_err=td_err,
+            reward=reward,
+            delta_lg_from_v1_pred=None,
         )
-        delta_lg = self._backout_layer(
-            4,
-            self.elig_lg,
-            self.elig_lp,
-            delta_lp,
-            learning_rate_scale=1.0,
-        )
-        self._backout_layer(
-            3,
-            self.elig_lg_source,
-            self.elig_lg,
-            delta_lg,
-            learning_rate_scale=0.25,
-        )
-        return abs_miss
+        return td_err
 
     def _calibrate_bcm_state(self, layer_index: int, outputs: Tensor) -> None:
         """Initialize fast, slow, and baseline squared-activity EMAs with unvisited-column floor."""
@@ -1130,14 +1246,10 @@ class DirectFeedbackV1CerebellarPong:
             v_pos = l0_pairs[:, 0]
             v_off = l0_pairs[:, 1]
             v_tr = self.vel_trace_decay * v_tr + v_pos
-            v_pos_v1 = v_pos.clone()
-            v_pos_v1[pad_start:] = 0.0
-            v_off_v1 = v_off.clone()
-            v_off_v1[pad_start:] = 0.0
             v1_src_list.append(
-                torch.stack([v_pos_v1, v_off_v1, v_tr, v_off], dim=1).flatten()
+                torch.stack([v_pos, v_off, v_tr, v_off], dim=1).flatten()
             )
-            # Lg visual residual after V1 wall suppression: dynamic playfield onset + unsubtracted bottom paddle row
+            # Lg visual residual after V1 wall suppression: dynamic playfield onset + bottom paddle row
             lg_vis = v_pos.clone()
             lg_vis[pad_start:] = f[pad_start:]
             lg_vis_list.append(lg_vis)
@@ -1151,50 +1263,63 @@ class DirectFeedbackV1CerebellarPong:
         v1_1_outs = torch.stack([self._forward_sparse_layer(0, s) for s in v1_sources])
         self._calibrate_bcm_state(0, v1_1_outs)
 
-        # Calibrate V1_2 sparse 2nd cortical layer via active-sample coincidence gate (ZOH motor held at 0)
-        zero_mot = torch.zeros(
-            sample_frames.shape[0], self.motor_size, device=self.device
-        )
-        v1_2_samples = torch.cat([v1_1_outs, zero_mot], dim=1)
-        is_v1_2_mot = self.v1_2.source_index >= self.v1_size
+        # Calibrate pure-visual local V1_2 via active-sample coincidence gate
         self.v1_2.bias.copy_(self.v1_2.weight * 0.05)
-        self.v1_2.normalize_active_fan_in(v1_2_samples, scale_fan_in=True)
-        self.v1_2.weight[is_v1_2_mot] *= 0.1
-        self.v1_2.bias[is_v1_2_mot] *= 0.1
+        self.v1_2.normalize_active_fan_in(v1_1_outs, scale_fan_in=True)
         self.ais_threshold[1].zero_()
-        v1_2_integs = torch.stack(
-            [self._forward_sparse_layer(1, s) for s in v1_2_samples]
-        )
+        v1_2_integs = torch.stack([self._forward_sparse_layer(1, s) for s in v1_1_outs])
         nz1 = v1_2_integs[v1_2_integs > 0]
         if nz1.numel() > 0:
             self.ais_threshold[1].fill_(float(torch.quantile(nz1, 0.35).item()))
-        v1_2_outs = torch.stack(
-            [self._forward_sparse_layer(1, s) for s in v1_2_samples]
-        )
+        v1_2_outs = torch.stack([self._forward_sparse_layer(1, s) for s in v1_1_outs])
         if float((v1_2_outs > 0).to(torch.float32).mean().item()) < 0.005:
             self.ais_threshold[1].mul_(0.5)
             v1_2_outs = torch.stack(
-                [self._forward_sparse_layer(1, s) for s in v1_2_samples]
+                [self._forward_sparse_layer(1, s) for s in v1_1_outs]
             )
         self._calibrate_bcm_state(1, v1_2_outs)
 
-        # Quiet init for top-down prediction
-        self.v1_pred.normalize_active_fan_in(v1_2_outs, scale_fan_in=True)
+        # Calibrate V1_3 1-to-1 sensorimotor correction layer (1-to-1 V1_2 pass-through + quiet ZOH L_motor)
+        tonic_mot = torch.full(
+            (sample_frames.shape[0], self.motor_size), 0.5, device=self.device
+        )
+        is_v1_3_v2 = self.v1_3.source_index < self.v1_2_size
+        self.v1_3.weight[is_v1_3_v2] = 1.0
+        self.v1_3.bias[is_v1_3_v2] = 0.0
+        self.v1_3.weight[~is_v1_3_v2] = 0.02
+        self.v1_3.bias[~is_v1_3_v2] = 0.01
+        self.ais_threshold[8].zero_()
+        v1_3_samples = torch.cat([v1_2_outs, tonic_mot], dim=1)
+        v1_3_outs = torch.stack(
+            [self._forward_sparse_layer(8, s) for s in v1_3_samples]
+        )
+        self._calibrate_bcm_state(8, v1_3_outs)
+
+        # Quiet init for top-down prediction from V1_3
+        self.v1_pred.normalize_active_fan_in(v1_3_outs, scale_fan_in=True)
         self.v1_pred.weight.mul_(0.25)
         self.v1_pred.bias.zero_()
 
-        # Calibrate Lg with coincidence gating and quiet motor-efference weights
-        lg_samples = torch.cat([v1_2_outs, lg_vis_samples, zero_mot], dim=1)
+        # Calibrate Lg with coincidence gating and quiet motor-efference / recurrent weights
+        if self.recurrent_granule:
+            zero_lg = torch.zeros(
+                sample_frames.shape[0], self.granule_size, device=self.device
+            )
+            lg_samples = torch.cat(
+                [v1_3_outs, lg_vis_samples, tonic_mot, zero_lg], dim=1
+            )
+        else:
+            lg_samples = torch.cat([v1_3_outs, lg_vis_samples, tonic_mot], dim=1)
         mot_start = self.v1_2_size + self.pixel_count
-        is_mot_edge = self.lg.source_index >= mot_start
+        is_aux_edge = self.lg.source_index >= mot_start
         self.lg.bias.copy_(self.lg.weight * 0.05)
         self.lg.normalize_active_fan_in(lg_samples, scale_fan_in=True)
-        self.lg.weight[is_mot_edge] *= 0.1
-        self.lg.bias[is_mot_edge] *= 0.1
+        self.lg.weight[is_aux_edge] *= 0.1
+        self.lg.bias[is_aux_edge] *= 0.1
         self.ais_threshold[3].zero_()
         lg_integs = torch.stack([self._forward_sparse_layer(3, s) for s in lg_samples])
         self.ais_threshold[3].copy_(
-            torch.quantile(lg_integs, 0.85, dim=0).clamp_min(0.0)
+            torch.quantile(lg_integs, 0.70, dim=0).clamp_min(0.0)
         )
         lg_outs = torch.stack([self._forward_sparse_layer(3, s) for s in lg_samples])
         if float((lg_outs > 0).to(torch.float32).mean().item()) < 0.02:
@@ -1237,10 +1362,14 @@ class DirectFeedbackV1CerebellarPong:
         self._calibrate_bcm_state(4, lp_outs)
 
         self.l_motor.normalize_active_fan_in(lp_outs, scale_fan_in=True)
-        self.l_motor.weight.mul_(0.25)
+        self.l_motor.weight.mul_(0.5)
         self.l_motor.bias.zero_()
+        self.ais_threshold[5].fill_(-1.0)
+        self.lg_value.normalize_active_fan_in(lg_outs, scale_fan_in=True)
+        self.lg_value.weight.mul_(0.10)
+        self.lg_value.bias.zero_()
         # Lock calibrated initial Lp & L_motor state as the initial dopamine anchor
-        self.apply_dopamine(1.0)
+        self.apply_dopamine(1.0, use_eligibility=False)
         self.reset_state()
 
     def save(self, path: Path | str) -> Path:
@@ -1252,6 +1381,7 @@ class DirectFeedbackV1CerebellarPong:
                 "grid_size": self.grid_size,
                 "v1_orientations": self.v1_orientations,
                 "v1_2_channels": self.v1_2_channels,
+                "v1_2_size": self.v1_2_size,
                 "v1_mask_mode": self.v1_mask_mode,
                 "granule_side": self.granule_side,
                 "purkinje_side": self.purkinje_side,
@@ -1269,6 +1399,7 @@ class DirectFeedbackV1CerebellarPong:
                 "vel_trace_decay": self.vel_trace_decay,
                 "v1_2_state_decay": self.v1_2_state_decay,
                 "action_deadzone": self.action_deadzone,
+                "recurrent_granule": self.recurrent_granule,
                 "seed": self.seed,
             },
             "layers": [
@@ -1277,6 +1408,11 @@ class DirectFeedbackV1CerebellarPong:
                     "target_index": layer.target_index.detach().cpu(),
                     "weight": layer.weight.detach().cpu(),
                     "bias": layer.bias.detach().cpu(),
+                    "valid_mask": (
+                        layer.valid_mask.detach().cpu()
+                        if layer.valid_mask is not None
+                        else None
+                    ),
                 }
                 for layer in self.layers
             ],
@@ -1325,6 +1461,9 @@ class DirectFeedbackV1CerebellarPong:
             layer.target_index = saved["target_index"].to(device)
             layer.weight = saved["weight"].to(device)
             layer.bias = saved["bias"].to(device)
+            vm = saved.get("valid_mask", None)
+            layer.valid_mask = vm.to(device) if vm is not None else None
+            layer._refresh_topology_cache()
         for ctrl, saved in zip(model.bias_controllers, data["controllers"]):
             ctrl.integral = saved["integral"].to(device)
         for idx, t in enumerate(data.get("ais_threshold", [])):

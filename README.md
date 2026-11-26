@@ -98,7 +98,7 @@ correction and current activation still gate every threshold update. The rule
 regulates intrinsic plasticity rather than directly forcing activity and
 imposes no fixed firing-rate target.
 
-## Current architecture
+## Neuron & plasticity model
 
 ### Connection and neuron equations
 
@@ -169,137 +169,6 @@ positive and negative channel:
 \]
 
 The predicted next frame is the current frame plus this residual.
-
-### Spatial and temporal organization
-
-Hidden layers preserve two-dimensional Cartesian topology. In the multi-dot
-benchmark, the hidden maps contract linearly from a configured peak side
-length to the 16×16 output side. For example, depth three and peak side 42 use
-hidden sides `42 → 29 → 16`.
-
-An optional cerebellar-style skip topology connects every granule map directly
-to the predictive output. In a two-layer model, the second map still receives
-the first map sequentially, while the output receives their concatenation.
-Output correction is split back across both direct source ranges; the first
-map also receives correction replayed through the second map. When both
-requests exist they are averaged. The Purkinje-like side readout already taps
-every depth, so this option changes the predictive path rather than merely
-adding another diagnostic tap.
-
-Connections are sampled with two-dimensional Gaussian locality. Cartesian
-models apply locality to input, hidden, and output projections; a
-hidden-only locality scope would break the spatial interpretation.
-
-The first hidden layer (Layer 0) replaces an explicit temporal-difference
-operator with a discrete-time opponent inhibitory feedback loop. Each spatial
-column \(k \in \{0, \dots, N_0 - 1\}\) contains an interleaved neuron pair: an
-ON-transient neuron at even index \(j = 2k\) and an OFF-transient neuron at odd
-index \(j = 2k + 1\). Layer 0 receives the current sensory frame
-\(x[t] \in \mathbb{R}_{\ge 0}^{N_{\mathrm{in}}}\) concatenated with a one-step
-delayed column feedback state \(f[t-1] \in \mathbb{R}_{\ge 0}^{N_0}\):
-
-\[
-\tilde{x}[t] = \begin{bmatrix} x[t] \\ f[t-1] \end{bmatrix},
-\qquad
-q_{ij}[t] = \operatorname{ReLU}\!\left(w_{ij}\tilde{x}_i[t] - b_{ij}\right).
-\]
-
-Sensory and delayed feedback connections enter the paired column neurons with
-opponent signs:
-
-- **Sensory inputs** (\(i < N_{\mathrm{in}}\)) excite the ON neuron
-  (\(s_{i,2k} = +1\)) and inhibit the OFF neuron (\(s_{i,2k+1} = -1\)) across a
-  shared local Gaussian receptive field \(\mathcal{E}_{\mathrm{sens}}(k)\).
-- **Column-local delayed feedback** (\(i = N_{\mathrm{in}} + k\)) inhibits the
-  ON neuron (\(s_{N_{\mathrm{in}}+k,\,2k} = -1\)) and excites the OFF neuron
-  (\(s_{N_{\mathrm{in}}+k,\,2k+1} = +1\)).
-
-The integrated drives and post-AIS outputs for column \(k\) are therefore
-
-\[
-u_{2k}[t]
-= \sum_{i \in \mathcal{E}_{\mathrm{sens}}(2k)} q_{i,2k}[t]
-
-- q_{N_{\mathrm{in}}+k,\,2k}[t],
-  \qquad
-  y_{2k}[t]
-  = a_{2k}\operatorname{ReLU}\!\left(u_{2k}[t] - \theta_{2k}\right),
-  \]
-
-\[
-u_{2k+1}[t]
-= q_{N_{\mathrm{in}}+k,\,2k+1}[t]
-
-- \sum_{i \in \mathcal{E}_{\mathrm{sens}}(2k+1)} q_{i,2k+1}[t],
-  \qquad
-  y_{2k+1}[t]
-  = a_{2k+1}\operatorname{ReLU}\!\left(u_{2k+1}[t] - \theta_{2k+1}\right).
-  \]
-
-To prevent period-2 oscillation across multi-frame trajectories when a stimulus
-remains within a column's receptive field, the delayed feedback state \(f_k[t]\)
-is driven by the column's uninhibited sensory activation normalized by its
-initial calibrated feedback weight \(\bar{w}_{\mathrm{fb},k}\):
-
-\[
-g_k[t]
-= a_{2k}\operatorname{ReLU}\!\left(
-\sum_{i \in \mathcal{E}_{\mathrm{sens}}(2k)} q_{i,2k}[t] - \theta_{2k}
-\right),
-\qquad
-f_k[t] = \frac{g_k[t]}{\bar{w}_{\mathrm{fb},k}},
-\qquad
-\bar{w}_{\mathrm{fb},k}
-= \frac{1}{2}\left(
-w_{N_{\mathrm{in}}+k,\,2k}[0] + w_{N_{\mathrm{in}}+k,\,2k+1}[0]
-\right).
-\]
-
-Every sensory and feedback synapse on Layer 0 learns through the exact same
-local plasticity rule as all other layers, without an inverse
-temporal-difference target rule. Ordinary later hidden layers remain stateless
-between frames.
-
-### Cortical predictive subtraction & cerebellar MPC control
-
-Following Rao & Ballard predictive coding [[19](#references)] and the local receptive-field organization that originally inspired CNNs (LeCun et al. [[18](#references)], generalized here without sliding weight sharing), the active architecture in [`experiments/pong/network.py`](experiments/pong/network.py) separates **cortical sensory prediction** from **cerebellar MPC motor control**:
-
-1. **Direct Input Subtraction (No Interleaved Residual Neuron)**: Top-down prediction $\hat{x}[t]$ from cortical `V1` directly inhibits/subtracts every neuron of the input signal ($e[t] = x[t] - \hat{x}[t]$) rather than appending a separate interleaved ON/OFF layer. Non-vanishing $L_0$ motion transients and unexpected onset $\operatorname{ReLU}(e[t])$ excite `V1`, while over-prediction $\operatorname{ReLU}(-e[t])$ suppresses stale `V1` expectations.
-2. **Unshared Oriented-Line V1 Microcolumns & Zero-Order-Hold Motor Efference**: Over each `5×5` patch of the `16×16` grid, `8–16` pyramidal microcolumns (`build_v1_line_mask`) retain synapses strictly along a 1-pixel-wide oriented line at angle $\theta_c = \pi c / C$, owning independent weights per spatial location. The second cortical layer `V1_2` integrates local `V1_1` orientations together with a fully connected zero-order-hold (`ZOH`) ascending motor efference copy `L_motor[t-1]` (`[prev_left, prev_right]`, modeling the cerebello-thalamo-cortical projection).
-3. **Closed-Loop Cerebellar MPC Controller ($L_g \to L_p \to L\_{\text{motor}} \xrightarrow{\text{ZOH}} V1\_2, L_g$)**: Granule expansion $L_g$ combines `V1_2` cortical states, `V1`'s 1-step-ahead residual prediction, visual transients (including the bottom paddle row), and zero-order-hold motor efference `L_motor[t-1]`; broad parallel fibers feed Purkinje 2D sheet $L_p$ (with connectivity-matched basket-cell WTA); and $L_p$ drives opponent `[Left, Right]` motor outputs `L_motor`. `L_motor[t-1] → V1_2` acts as a zero-order-hold efference copy so `V1_2` learns to predict paddle motion from its own incoming weights, while cerebellar climbing-fiber error acts purely on $L_p$ / `L_motor` without cortical or granule feedback corrupting climbing-fiber motor error.
-
-```
-Sensory Frame x[t] ──▶ (+)◀──(-)── v1_pred(V1_2[t-1])       [Direct subtraction on every input neuron]
-                        │
-                        ▼  L0 motion Δx[t] + e[t] = x[t] - x̂[t]
-                V1_1 Oriented Microcolumns (unshared 5×5 lines, 8–16 channels)
-                        │
-                        ▼  ◀─────── ZOH L_motor[t-1] (fully connected cerebello-thalamo-cortical loop)
-                      V1_2 (Local 2D cortical integration + motor efference)
-                        │
-                        ├──▶ v1_pred ──▶ next-frame residual Δx̂[t+1|t] & top-down x̂[t]
-                        │
-                        ▼  (+ Δx̂⁺[t+1|t] + visual/paddle row 15 + ZOH L_motor[t-1])
-                Lg (Cerebellar Granule Expansion, coincidence-gated, predicts V1_2)
-                        │
-                        ▼  (broad parallel fibers)
-                Lp (Purkinje 2D Sheet, Basket-Cell WTA) ─── [Cerebellar MPC Controller]
-                        │
-                        ▼
-                L_motor [Left, Right] ──▶ Paddle Arrow Commands (16×16 Pong) & ZOH Feedback
-```
-
-_(An earlier transitional moving-dot visual predictor that attached `l2_vel_head` and visual prediction `Lout` to $L_p$ is preserved in [`experiments/moving_dot/cerebellar_network.py`](experiments/moving_dot/cerebellar_network.py) for comparison.)_
-
-### Credit percolation and learning dynamics
-
-1. **Two-Stage Self-Supervised Error Percolation**: Learned predictive connections update via NLMS-normalized causal plasticity replay with signed excitatory/inhibitory outgoing weights while calibrated $L_0, L_1$ sensory front-ends remain fixed:
-   - Using opponent signed ON/OFF velocity error $\operatorname{opp}(L_0[t+1] - \widehat{L_0})$ per pixel pair, $L_{2 \to 0}$ updates from the baseline prediction error ($L_0[t+1] - \widehat{L_0}_{\text{base}}[t+1]$) and percolates $\delta L_{2,\text{head}}$ back to $L_2$.
-   - The cerebellar loop $L_{\text{out}} \to L_p \to L_g \to L_2$ updates from the total prediction error ($L_0[t+1] - \widehat{L_0}[t+1]$) with `learning_rate_scale=0.5` on $L_{\text{out}}$, combining at $L_g$ with `0.2 * delta_lg_from_l2_pred` from $L_{g \to 2}$ and combining at $L_2$ as $\delta L_2 = \delta L_{2,\text{head}} + 0.2\,\delta L_{2,g}$.
-2. **Fast/Slow EMA Firing-History Homeostasis**: Each neuron in $L_2, L_g, L_p$ tracks a fast recent squared-activity EMA ($F_j$, gain $10^{-3}$ on $L_2, L_g$ and $10^{-2}$ on $L_p$ to avoid lag-induced threshold overshoot) against a slow historical target EMA ($S_j$, gain $2 \times 10^{-5}$) initialized during calibration. Deviations between $\sqrt{F_j}$ and $\sqrt{S_j}$ smoothly regulate somatic AIS threshold $\theta_j$ on $L_2$ and dendritic gate thresholds $b_{ij}$ on $L_g, L_p$ (with symmetric relative-error clamping $[-1, 1]$ on $L_p$ and target activity $0.15$) without resetting PI integral memory traces.
-3. **Open-Loop Calibration**: Initial active fan-in normalization, somatic coincidence thresholding on $L_2$, and quiet output initialization ($0.25\times$ scaling on `l2_vel_head`, `lg_pred`, and `Lout`) are performed with feedback held at zero ($L_p[-1] = 0.0$), preventing recurrent loop amplification before weights are bounded.
-4. **Sensory Frame Gain Metrics**: Predictive improvement is evaluated in image-frame space against persistence ($x[t]$) using both RMSE and MSE reductions alongside peak dot position accuracy (`Pos Acc %`):
-   $$\text{Gain}_{\text{RMS}} = \left(1 - \frac{\text{RMSE}(\widehat{x}[t+1], x[t+1])}{\text{RMSE}(x[t], x[t+1])}\right) \times 100\%, \qquad \text{Gain}_{\text{MSE}} = \left(1 - \frac{\text{MSE}(\widehat{x}[t+1], x[t+1])}{\text{MSE}(x[t], x[t+1])}\right) \times 100\%.$$
 
 ## Local learning rule
 
@@ -499,11 +368,14 @@ where:
 - \(c_j\) is the correction requested at target neuron \(j\);
 - \(x_i\) is the exact source activation recorded during the forward pass.
 
-Positive updates are additive until the weight reaches `1.0`. Depression is
-multiplicative, so a connection approaches the configured positive floor
-without crossing sign or dying irreversibly. A saturated outward update is
-discarded, and only the weight change actually applied is available to deeper
-credit propagation.
+Potentiation and depression are symmetrically soft-bounded: depression is
+multiplicative toward the positive floor ($w \exp(u / w)$), and potentiation is
+multiplicative toward the upper ceiling
+($w_{\max} - (w_{\max} - w)\exp(-u / (w_{\max} - w))$ with $w_{\max} = 1.0$),
+so connections approach either bound smoothly without crossing sign, dying
+irreversibly, or ratcheting upward under zero-mean noise. A saturated outward
+update is discarded, and only the weight change actually applied is available to
+deeper credit propagation.
 
 ### Credit propagation through depth
 
@@ -534,6 +406,144 @@ state with neighboring connections.
 
 This ownership also gives the neuron one aggregate homeostatic signal and
 requires two activity values per neuron rather than two values per connection.
+
+## System architectures
+
+### Spatial and temporal organization
+
+Hidden layers preserve two-dimensional Cartesian topology. In the multi-dot
+benchmark, the hidden maps contract linearly from a configured peak side
+length to the 16×16 output side. For example, depth three and peak side 42 use
+hidden sides `42 → 29 → 16`.
+
+An optional cerebellar-style skip topology connects every granule map directly
+to the predictive output. In a two-layer model, the second map still receives
+the first map sequentially, while the output receives their concatenation.
+Output correction is split back across both direct source ranges; the first
+map also receives correction replayed through the second map. When both
+requests exist they are averaged. The Purkinje-like side readout already taps
+every depth, so this option changes the predictive path rather than merely
+adding another diagnostic tap.
+
+Connections are sampled with two-dimensional Gaussian locality. Cartesian
+models apply locality to input, hidden, and output projections; a
+hidden-only locality scope would break the spatial interpretation.
+
+The first hidden layer (Layer 0) replaces an explicit temporal-difference
+operator with a discrete-time opponent inhibitory feedback loop. Each spatial
+column \(k \in \{0, \dots, N_0 - 1\}\) contains an interleaved neuron pair: an
+ON-transient neuron at even index \(j = 2k\) and an OFF-transient neuron at odd
+index \(j = 2k + 1\). Layer 0 receives the current sensory frame
+\(x[t] \in \mathbb{R}_{\ge 0}^{N_{\mathrm{in}}}\) concatenated with a one-step
+delayed column feedback state \(f[t-1] \in \mathbb{R}_{\ge 0}^{N_0}\):
+
+\[
+\tilde{x}[t] = \begin{bmatrix} x[t] \\ f[t-1] \end{bmatrix},
+\qquad
+q_{ij}[t] = \operatorname{ReLU}\!\left(w_{ij}\tilde{x}_i[t] - b_{ij}\right).
+\]
+
+Sensory and delayed feedback connections enter the paired column neurons with
+opponent signs:
+
+- **Sensory inputs** (\(i < N_{\mathrm{in}}\)) excite the ON neuron
+  (\(s_{i,2k} = +1\)) and inhibit the OFF neuron (\(s_{i,2k+1} = -1\)) across a
+  shared local Gaussian receptive field \(\mathcal{E}_{\mathrm{sens}}(k)\).
+- **Column-local delayed feedback** (\(i = N_{\mathrm{in}} + k\)) inhibits the
+  ON neuron (\(s_{N_{\mathrm{in}}+k,\,2k} = -1\)) and excites the OFF neuron
+  (\(s_{N_{\mathrm{in}}+k,\,2k+1} = +1\)).
+
+The integrated drives and post-AIS outputs for column \(k\) are therefore
+
+\[
+u_{2k}[t]
+= \sum_{i \in \mathcal{E}_{\mathrm{sens}}(2k)} q_{i,2k}[t]
+
+- q_{N_{\mathrm{in}}+k,\,2k}[t],
+  \qquad
+  y_{2k}[t]
+  = a_{2k}\operatorname{ReLU}\!\left(u_{2k}[t] - \theta_{2k}\right),
+  \]
+
+\[
+u_{2k+1}[t]
+= q_{N_{\mathrm{in}}+k,\,2k+1}[t]
+
+- \sum_{i \in \mathcal{E}_{\mathrm{sens}}(2k+1)} q_{i,2k+1}[t],
+  \qquad
+  y_{2k+1}[t]
+  = a_{2k+1}\operatorname{ReLU}\!\left(u_{2k+1}[t] - \theta_{2k+1}\right).
+  \]
+
+To prevent period-2 oscillation across multi-frame trajectories when a stimulus
+remains within a column's receptive field, the delayed feedback state \(f_k[t]\)
+is driven by the column's uninhibited sensory activation normalized by its
+initial calibrated feedback weight \(\bar{w}_{\mathrm{fb},k}\):
+
+\[
+g_k[t]
+= a_{2k}\operatorname{ReLU}\!\left(
+\sum_{i \in \mathcal{E}_{\mathrm{sens}}(2k)} q_{i,2k}[t] - \theta_{2k}
+\right),
+\qquad
+f_k[t] = \frac{g_k[t]}{\bar{w}_{\mathrm{fb},k}},
+\qquad
+\bar{w}_{\mathrm{fb},k}
+= \frac{1}{2}\left(
+w_{N_{\mathrm{in}}+k,\,2k}[0] + w_{N_{\mathrm{in}}+k,\,2k+1}[0]
+\right).
+\]
+
+Every sensory and feedback synapse on Layer 0 learns through the exact same
+local plasticity rule as all other layers, without an inverse
+temporal-difference target rule. Ordinary later hidden layers remain stateless
+between frames.
+
+### Cortical predictive subtraction & cerebellar MPC control
+
+Following Rao & Ballard predictive coding [[19](#references)] and the local receptive-field organization that originally inspired CNNs (LeCun et al. [[18](#references)], generalized here without sliding weight sharing), the active architecture in [`experiments/pong/network.py`](experiments/pong/network.py) separates **cortical sensory prediction** from **cerebellar MPC motor control**:
+
+1. **Direct Input Subtraction (No Interleaved Residual Neuron)**: Top-down prediction $\hat{x}[t]$ from cortical `V1` directly inhibits/subtracts every neuron of the input signal ($e[t] = x[t] - \hat{x}[t]$) rather than appending a separate interleaved ON/OFF layer. Non-vanishing $L_0$ motion transients and unexpected onset $\operatorname{ReLU}(e[t])$ excite `V1`, while over-prediction $\operatorname{ReLU}(-e[t])$ suppresses stale `V1` expectations.
+2. **Unshared Oriented-Line `V1_1` Microcolumns, Local `V1_2`, and 1-to-1 Sensorimotor `V1_3`**: Over each `5×5` patch of the `16×16` grid, `8–16` pyramidal microcolumns (`build_v1_line_mask`) retain synapses strictly along a 1-pixel-wide oriented line at angle $\theta_c = \pi c / C$, owning independent weights per spatial location (single CNN-like local feature layer). The second cortical layer `V1_2` (`16×16×8`) integrates pure local `V1_1` orientations with fan-in-normalized homeostasis (`h_gain = 1 / mean_fan_in`). A lightweight 1-to-1 sensorimotor correction layer `V1_3` (`K = 3` per neuron: `V1_2[j]` + fully connected zero-order-hold `L_motor[t-1]`) modulates each cortical feature with motor efference before projecting to `v1_pred` (predicting the full 16×16 paired ON/OFF velocity residual, including the paddle row) and cerebellar granule expansion `Lg`.
+3. **Closed-Loop Cerebellar MPC Controller ($L_g \to L_p \to L\_{\text{motor}} \xrightarrow{\text{ZOH}} V1\_2, L_g$) & Biological TD-Dopamine ($L_g \to [V^+, V^-]$)**: Granule expansion $L_g$ combines `V1_2` cortical states, `V1`'s 1-step-ahead residual prediction, visual transients (including the bottom paddle row), and zero-order-hold motor efference `L_motor[t-1]` (with optional ZOH recurrent `Lg[t-1] → Lg[t]` via `--recurrent-granule`); broad parallel fibers feed the 100% inhibitory (GABAergic) Purkinje 2D sheet $L_p$ (with connectivity-matched basket-cell WTA); and $L_p$ sculpts tonically active opponent `[Left, Right]` Deep Cerebellar Nuclei (`L_motor`, negative AIS threshold $\theta_{\text{DCN}} = -1.0$ so zero Purkinje input yields tonic `[1, 1]` requiring Purkinje inhibition and disinhibitory pauses to steer). `L_motor[t-1] → V1_2` acts as a zero-order-hold efference copy so `V1_2` learns to predict both ball and paddle motion from its own incoming weights, without cortical or granule feedback corrupting cerebellar motor error. Instead of any hardcoded visual-intercept parser or task-specific action logic, a paired non-negative value readout $L_g \to [V^+, V^-]$ ($V[t] = V^+[t] - V^-[t]$) learns expected hit/miss value via TD($\lambda$) ($\delta_{\text{TD}}[t] = r[t] + \gamma V[t] - V[t-1]$ with `0.90` replacing eligibility traces and silent-step aggregation `min(6, sqrt(steps_since_reward))` on real outcomes), driving task-agnostic centered motor credit `(motor_out - mean(motor_out))` on `L_motor → Lp → Lg` and 3-state continuous eligibility-gated dopamine (positive lock-in / neutral / negative rollback) on real reward events.
+
+```
+Sensory Frame x[t] ──▶ (+)◀──(-)── v1_pred(V1_2[t-1])       [Direct subtraction on full 16×16 frame]
+                        │
+                        ▼  L0 motion Δx[t] + e[t] = x[t] - x̂[t]
+                V1_1 Oriented Microcolumns (unshared 5×5 lines, 8 channels, CNN-like)
+                        │
+                        ▼  (local 2D pure visual integration)
+                      V1_2 (Local 16×16×8, fan-in-normalized homeostasis)
+                        │
+                        ▼  1-to-1 V1_2[j]  ◀── ZOH L_motor[t-1] (K=3 sensorimotor correction)
+                      V1_3 (2048, motor-modulated cortical representation)
+                        │
+                        ├──▶ v1_pred (local) ──▶ next-frame residual Δx̂[t+1|t] & top-down x̂[t]
+                        │
+                        ▼  (+ Δx̂⁺[t+1|t] + visual/paddle row 15 + ZOH L_motor[t-1])
+                Lg (Cerebellar Granule Expansion, coincidence-gated, predicts V1_2)
+                        │
+                        ├──▶ lg_value [V+, V-] ──▶ expected hit/miss value V[t] = V⁺[t] - V⁻[t] (TD-dopamine)
+                        │
+                        ▼  (broad parallel fibers)
+                Lp (100% Inhibitory GABAergic Purkinje 2D Sheet, Basket-Cell WTA)
+                        │  (inhibitory synapses, lp_output_sign = -1)
+                        ▼
+                L_motor / DCN [Left, Right] (Tonic baseline θ = -1.0 → [1, 1] at zero Lp; steered by disinhibition)
+```
+
+_(An earlier transitional moving-dot visual predictor that attached `l2_vel_head` and visual prediction `Lout` to $L_p$ is preserved in [`experiments/moving_dot/cerebellar_network.py`](experiments/moving_dot/cerebellar_network.py) for comparison.)_
+
+### Credit percolation and learning dynamics
+
+1. **Two-Stage Self-Supervised Error Percolation**: Learned predictive connections update via NLMS-normalized causal plasticity replay with signed excitatory/inhibitory outgoing weights while calibrated $L_0, L_1$ sensory front-ends remain fixed:
+   - Using opponent signed ON/OFF velocity error $\operatorname{opp}(L_0[t+1] - \widehat{L_0})$ per pixel pair, $L_{2 \to 0}$ updates from the baseline prediction error ($L_0[t+1] - \widehat{L_0}_{\text{base}}[t+1]$) and percolates $\delta L_{2,\text{head}}$ back to $L_2$.
+   - The cerebellar loop $L_{\text{out}} \to L_p \to L_g \to L_2$ updates from the total prediction error ($L_0[t+1] - \widehat{L_0}[t+1]$) with `learning_rate_scale=0.5` on $L_{\text{out}}$, combining at $L_g$ with `0.2 * delta_lg_from_l2_pred` from $L_{g \to 2}$ and combining at $L_2$ as $\delta L_2 = \delta L_{2,\text{head}} + 0.2\,\delta L_{2,g}$.
+2. **Fast/Slow EMA Firing-History Homeostasis**: Each neuron in $L_2, L_g, L_p$ tracks a fast recent squared-activity EMA ($F_j$, gain $10^{-3}$ on $L_2, L_g$ and $10^{-2}$ on $L_p$ to avoid lag-induced threshold overshoot) against a slow historical target EMA ($S_j$, gain $2 \times 10^{-5}$) initialized during calibration. Deviations between $\sqrt{F_j}$ and $\sqrt{S_j}$ smoothly regulate somatic AIS threshold $\theta_j$ on $L_2$ and dendritic gate thresholds $b_{ij}$ on $L_g, L_p$ (with symmetric relative-error clamping $[-1, 1]$ on $L_p$ and target activity $0.15$) without resetting PI integral memory traces.
+3. **Open-Loop Calibration**: Initial active fan-in normalization, somatic coincidence thresholding on $L_2$, and quiet output initialization ($0.25\times$ scaling on `l2_vel_head`, `lg_pred`, and `Lout`) are performed with feedback held at zero ($L_p[-1] = 0.0$), preventing recurrent loop amplification before weights are bounded.
+4. **Sensory Frame Gain Metrics**: Predictive improvement is evaluated in image-frame space against persistence ($x[t]$) using both RMSE and MSE reductions alongside peak dot position accuracy (`Pos Acc %`):
+   $$\text{Gain}_{\text{RMS}} = \left(1 - \frac{\text{RMSE}(\widehat{x}[t+1], x[t+1])}{\text{RMSE}(x[t], x[t+1])}\right) \times 100\%, \qquad \text{Gain}_{\text{MSE}} = \left(1 - \frac{\text{MSE}(\widehat{x}[t+1], x[t+1])}{\text{MSE}(x[t], x[t+1])}\right) \times 100\%.$$
 
 ## Biological interpretation
 

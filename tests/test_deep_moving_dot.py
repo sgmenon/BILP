@@ -39,7 +39,11 @@ def test_soft_weight_potentiation_saturates_at_maximum() -> None:
         maximum_weight=1.0,
     )
 
-    assert torch.equal(weight, torch.ones(2))
+    expected = torch.tensor(
+        [1.0 - 0.1 * float(torch.exp(torch.tensor(-2.0)).item()), 1.0]
+    )
+    assert torch.allclose(weight, expected, atol=1e-5)
+    assert torch.all(weight <= 1.0)
 
 
 def test_requested_replay_survives_applied_weight_saturation() -> None:
