@@ -1,925 +1,380 @@
 # Backout Backprop
 
-Backout Backprop is a computational hypothesis for how a biologically inspired
-network could learn continuously from local mechanisms. It is a
-different neural-network paradigm rather than an argument that
-backpropagation should be discarded. The implementation asks whether sparse
-prediction can be learned without automatic differentiation, a separate
-feedback network, or backpropagation through time.
+Backout Backprop is a computational hypothesis for how a biologically inspired neural network can learn continuously from local mechanisms—without automatic differentiation, backpropagation through time, or a separate feedback network.
 
-The current model predicts the next-frame residual and exposes side readouts
-for task features. Learning uses recorded activity on the forward path and a
-signed correction that travels through the same sparse graph.
+Learning operates directly over the sparse forward graph using recorded presynaptic/postsynaptic activity, connection-local eligibility and memory traces, neuron-owned homeostatic regulation, and a signed error signal that propagates backward through the same physical connections.
 
-This repository is research code. Its biological correspondences are explicit
-hypotheses, not claims that the brain implements these equations.
+> **Research disclaimer:** This repository is research code. Biological terms describe computational inspiration and explicit hypotheses, not claims that cortex or cerebellum literally implements these equations. Experiment-specific hyperparameters, benchmark runs, and CLI recipes live in the dedicated experiment logs linked in the [Repository Guide](#9-repository-guide--experiment-logs).
 
-## Research thesis and biological motivation
+---
 
-The project begins from a biological constraint rather than from a desire to
-approximate backpropagation: a physical synapse can observe activity on its two
-sides, retain local chemical state, and respond to broader modulatory signals,
-but it cannot inspect an arbitrary global computation graph. Animals also learn
-continuously without separating inference into a forward phase and a
-derivative-based training phase. Three-factor plasticity and eligibility-trace
-research show that local coincidence can interact with delayed neuromodulation
-over useful timescales [[4](#references), [5](#references)].
+## 1. Connectivity & State Ownership
 
-The working hypothesis is that prediction can provide the dense teaching
-signal needed to organize such a network. Predicting the next-frame residual is
-not claimed to be the cerebellum's literal objective. It is a controlled way to
-ask whether locally corrected connections can discover a predictive basis from
-which a smaller task-sensitive pathway can read object count, appearance,
-motion, and physical behavior. This follows the broad motivation of predictive
-representation learning while testing a very different learning rule
-[[1](#references), [2](#references), [11](#references)].
+A Backout Backprop network is a directed sparse graph of neurons:
 
-The names used in the code describe computational inspiration:
+- **Many-to-many sparse wiring:** Each postsynaptic neuron $j$ receives signals from a set of incoming presynaptic connections $i \in \mathcal{E}_{\mathrm{in}}(j)$ (multiple incoming dendrites), and each presynaptic neuron $i$ fans out to multiple postsynaptic targets $j \in \mathcal{E}_{\mathrm{out}}(i)$.
+- **Fixed Dale's-law signs:** Every presynaptic neuron $i$ has a fixed outgoing sign $s_i \in \{+1, -1\}$ (excitatory or inhibitory). Weights themselves remain strictly positive, so a connection can never flip sign during learning.
+- **Non-negative signals & paired opponent channels:** Every neuron output is non-negative ($y_j \ge 0$), and every dendritic contribution is non-negative ($q_{ij} \ge 0$). Any signed physical quantity—such as a frame prediction residual $\widehat{\Delta x} = \widehat{\Delta x}^+ - \widehat{\Delta x}^-$ or an opponent motor command—is represented by paired positive (`+ve`) and negative (`-ve`) channels rather than by negative neuron outputs.
+- **Local state separation:**
 
-- **Cortical oriented V1 microcolumns & direct subtractive feedback.** Across local `5×5` sensory neighborhoods, `8–16` microcolumns per patch trim synapses along specific oriented line axes without weight sharing—capturing the local orientation filtering that inspired convolutional neural networks (Hubel & Wiesel simple cells; LeCun et al. [[18](#references)]) via sparse pyramidal wiring. Top-down cortical predictions directly **subtract/inhibit every neuron of the input signal** ($e_i = x_i - \hat{x}_i$, following Rao & Ballard predictive coding [[19](#references)]) instead of spawning an extra interleaved residual neuron.
-- **Granule-like predictive expansion ($L_g$).** A large, sparse cerebellar granule population expands cortical V1 features, inhibited sensory residuals, and motor efference copy into high-dimensional coincidence states.
-- **Golgi-like / basket-cell inhibition.** Fixed inhibitory interneurons participate inside the learned graph alongside connectivity-matched Purkinje basket-cell lateral WTA inhibition.
-- **Purkinje MPC controller ($L_p$).** The Purkinje sheet ($L_p$) is **never** used to predict raw sensory pixels; it acts as a **Model Predictive Control (MPC) motor controller** reading broad parallel fibers from $L_g$ and driving downstream motor actuators [[12](#references)].
-- **Cerebellar motor output ($L\_{\text{motor}}$).** Purkinje signals drive opponent agonist/antagonist arrow controllers (`[Left, Right]` torque on `16×16` Pong) trained online by climbing-fiber motor error via backout and PI bias memory.
+| Owner                       | State Variables                                                                                                                                                                   | Role                                                                                              |
+| :-------------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------ |
+| **Per synapse $(i \to j)$** | Weight $w_{ij} \in [w_{\min}, w_{\max}]$, dendritic bias $b_{ij} \ge 0$, leaky integral $I_{ij} \in [-I_{\max}, I_{\max}]$                                                        | Forward efficacy, local coincidence gate, slow maintenance trace                                  |
+| **Per neuron $j$**          | Output gain $a_j > 0$, somatic AIS threshold $\theta_j$, fast/slow squared-activity EMAs $(F_j, S_j)$, adaptive proportional gains $(K_{P,w,j}, K_{P,b,j}, K_{P,\mathrm{AIS},j})$ | Somatic excitability, homeostatic set-point, shared correction-persistence & metaplasticity gains |
 
-The central engineering claim under test is therefore narrower than
-“biological intelligence”: useful deep prediction may emerge from recorded
-active paths, connection-local state, neuron-local activity regulation, and a
-broad teaching signal, without automatic differentiation or a learned
-feedback network.
+All shared primitives implementing these equations live in [`experiments/common/sparse_connections.py`](experiments/common/sparse_connections.py) and [`experiments/common/adaptive_correction.py`](experiments/common/adaptive_correction.py).
 
-### Synaptic-control hypothesis
+---
 
-The model deliberately separates several forms of connection state because
-they represent different control timescales:
+## 2. Forward Pass: Synapse & Neuron Equations
 
-- Connection weight is the forward efficacy of a pathway. AMPA-receptor
-  trafficking is the closest biological analogy, although the scalar model
-  omits receptor kinetics and synapse morphology
-  [[15](#references)].
-- Connection bias is a local activation threshold. NMDA-dependent coincidence
-  and dendritic excitability motivate a gate that records whether a pathway
-  actually participated.
-- The proportional correction is a fast signed teaching action. Phasic
-  dopamine and reward-prediction error motivate a spatially broad signal that
-  acts only where local eligibility exists [[6](#references)]. The mapping
-  from dopamine to \(K_P\) is an original hypothesis, not an established
-  equivalence.
-- The integral trace is slow connection-local memory. Activity-dependent H2S
-  signaling and protein persulfidation can facilitate NMDA-dependent
-  plasticity [[7](#references), [14](#references)]. The project hypothesizes
-  that accumulated maintenance and its withdrawal can play a control role
-  analogous to a leaky integral. Evidence linking reduced H2S/persulfidation
-  with Alzheimer pathology motivates the maintenance interpretation
-  [[8](#references)]; it does not prove a signed neural \(K_I\).
-- The neuron-owned sliding activity threshold is a BCM-inspired
-  metaplasticity signal [[13](#references)]. NMDA-receptor state and subunit
-  composition are possible biological substrates for a changing plasticity
-  threshold. The implementation is only BCM-like because it modulates a local
-  correction rule rather than reproducing the canonical BCM equation.
-- Neuron-wide activity can coordinate excitatory synaptic scaling with
-  intrinsic excitability through shared calcium-dependent signaling
-  [[17](#references)]. AIS position and composition also change
-  homeostatically with activity [[16](#references)]. These results motivate
-  neuron-owned AIS regulation, but do not establish the model's exact
-  multiplier or a mapping from firing activity to dendritic gain.
-- Dendritic proportional gain instead follows correction persistence: repeated
-  same-direction correction raises \(K_P\), while reversal lowers it. This is
-  an engineering control hypothesis; no specific molecular equivalence is
-  claimed.
-- Calcium buffering, including calbindin dynamics in Purkinje cells, motivates
-  the possibility of derivative-like damping [[9](#references)]. This remains
-  a weak hypothesis because calcium follows membrane and spike dynamics, not
-  the derivative of prediction error. The active model has no \(K_D\) term.
+Throughout these equations, $i$ indexes a presynaptic source neuron with recorded activity $x_i[t] \ge 0$, and $j$ indexes a postsynaptic target neuron.
 
-For an overactive neuron, the current BCM-like rule lowers its stored AIS
-proportional gain; for an underactive neuron it raises that gain. Task
-correction and current activation still gate every threshold update. The rule
-regulates intrinsic plasticity rather than directly forcing activity and
-imposes no fixed firing-rate target.
+### Dendritic gate (per synapse)
 
-## Neuron & plasticity model
+Each incoming dendrite $(i \to j)$ gates its weighted input against a non-negative local threshold $b_{ij} \ge 0$:
 
-### Connection and neuron equations
+$$
+q_{ij}[t] = \operatorname{ReLU}\!\left(w_{ij}\, x_i[t] - b_{ij}\right) \ge 0.
+$$
 
-Throughout these equations, \(j\) indexes the postsynaptic neuron and \(i\)
-indexes one of neuron \(j\)'s incoming dendrites. Each dendrite is connected
-to a source neuron and stores a weight \(w_{ij}\), bias \(b_{ij}\), and PI
-integral \(I_{ij}\). Every target neuron stores two activity averages used by
-BCM-like plasticity.
+A connection **participated** in the forward pass—and is therefore **eligible** for plasticity and backward credit propagation—if and only if its dendritic contribution is strictly positive:
 
-The connection contribution is
+$$
+m_{ij}[t] = \mathbb{1}\!\left[q_{ij}[t] > 0\right] \in \{0, 1\}.
+$$
 
-\[
-q_{ij}=\operatorname{ReLU}(w_{ij}x_i-b_{ij}),
-\]
+### Somatic integration & activation (per neuron)
 
-where:
+Postsynaptic neuron $j$ sums its signed dendritic contributions and applies its somatic axon-initial-segment (AIS) threshold $\theta_j$ and output gain $a_j$:
 
-- \(x_i\) is the recorded output feeding incoming dendrite \(i\);
-- \(w_{ij}\) is the learned strength of dendrite \(i\) on neuron \(j\);
-- \(b_{ij}\) is that connection's learned activation threshold;
-- \(q_{ij}\) is the nonnegative contribution sent over the connection.
-
-The target neuron computes
-
-\[
-u_j=\sum_i s_iq_{ij},
+$$
+u_j[t] = \sum_{i \in \mathcal{E}_{\mathrm{in}}(j)} s_i\, q_{ij}[t],
 \qquad
-y_j=a_j\operatorname{ReLU}(u_j-\theta_j),
-\]
+y_j[t] = a_j \operatorname{ReLU}\!\left(u_j[t] - \theta_j\right) \ge 0.
+$$
 
-where:
+- **Weight & bias bounds:** Connection weights are bounded to $[w_{\min}, w_{\max}]$ with $w_{\min} > 0$ and $w_{\max} = 1.0$; dendritic biases satisfy $b_{ij} \ge 0$.
+- **Somatic threshold $\theta_j$:** Ordinary excitatory-driven neurons use $\theta_j \ge 0$ (no upper clamp). Tonically active pacemaker neurons use a negative resting threshold $\theta_j < 0$ (see [Tonic Pacemaker Neurons](#tonic-pacemaker-neurons)).
+- **Neuron output gain $a_j$:** Explicit in both the forward pass and drive-correction scaling ($d_j = e_j / a_j$), currently held at $a_j = 1$ in active implementations. There is no hard upper output clamp on $y_j$.
 
-- \(s_i\) is the feeding source neuron's fixed outgoing sign: \(+1\) for an
-  excitatory neuron and \(-1\) for an inhibitory neuron;
-- \(u_j\) is target neuron \(j\)'s signed integrated dendritic drive;
-- \(a_j\) is neuron \(j\)'s output weight;
-- \(\theta_j\) is its AIS-like activation threshold;
-- \(y_j\) is the nonnegative output of the whole target neuron.
+---
 
-There is no output clamp. Connection weights are bounded above by `1.0`;
-connection biases are clamped at zero. AIS thresholds have a zero lower bound
-but no upper bound. The current experiment keeps \(a_j=1\): the neuron weight
-is explicit in the forward model but is not presently plastic. Disabling AIS
-homeostasis fixes \(\theta_j=0\).
+## 3. Post-Synaptic Plasticity: Dendritic PI Bias (STP) & Soft-Bounded Weights
 
-#### Fast/slow EMA firing-history homeostasis
+When postsynaptic neuron $j$ receives a signed correction signal $e_j[t]$ (either external error at a terminal layer or propagated credit from downstream layers), it first converts the output-space correction into somatic drive space by dividing by its positive output gain $a_j > 0$:
 
-Homeostasis regulates each neuron's excitability and plasticity gain by comparing its recent firing history against a slower historical target:
+$$
+d_j[t] = \frac{e_j[t]}{a_j} \qquad \bigl(\text{implemented defensively as } \tfrac{e_j[t]}{\max(a_j, 10^{-12})}\bigr).
+$$
 
-- Each neuron maintains a fast recent squared-output EMA \(F_j\) (gain \(\alpha = 10^{-3}\)) and a slow reference EMA \(S_j\) (gain \(\beta = 2 \times 10^{-5}\)), both initialized to the neuron's calibrated mean squared activity \(\mathbb{E}[y_j^2]\):
-  \[
-  F_j[t] = (1 - \alpha) F_j[t-1] + \alpha y_j[t]^2,
-  \qquad
-  S_j[t] = (1 - \beta) S_j[t-1] + \beta y_j[t]^2.
-  \]
-- The activity ratio \(\rho_j = \sqrt{\frac{F_j + \epsilon_A}{S_j + \epsilon_A}}\) measures whether recent firing exceeds (\(\rho_j > 1\)) or lags (\(\rho_j < 1\)) the slow target, adjusting both the neuron's stored proportional plasticity gain \(K_{P,\mathrm{AIS},j}\) and its synaptic gate thresholds \(b_{ij} \ge 0\):
-  \[
-  b_{ij}[t] \leftarrow \max\!\left(0,\; b_{ij}[t-1] + 0.1\, K_P\, \operatorname{clip}\!\left(\frac{\sqrt{F_j[t]} - \sqrt{S_j[t]}}{\max(\sqrt{S_j[t]},\, 10^{-3})},\; -1,\; 2\right)\right).
-  \]
-- When a neuron becomes overactive relative to its slow baseline (\(\sqrt{F_j} > \sqrt{S_j}\)), its thresholds \(b_{ij}\) rise to curb runaway excitation; when activity drops below baseline (\(\sqrt{F_j} < \sqrt{S_j}\)), \(b_{ij}\) relaxes downward while preserving all dendritic PI integral memory traces. When a layer uses a non-zero somatic AIS coincidence threshold \(\theta_j > 0\) (such as \(L_2\)), homeostasis drifts \(\theta_j\) instead of \(b_{ij}\) so dendritic coincidence sensitivity stays intact.
+Because $a_j > 0$ by construction (and is presently locked at $a_j = 1$), $a_j$ cannot reach $0$; the $10^{-12}$ floor is strictly a defensive numerical guard.
 
-Frame residuals can be positive or negative, so each output pixel has a
-positive and negative channel:
+### Per-dendrite correction & target-NLMS normalization
 
-\[
-\widehat{\Delta x}
-=\widehat{\Delta x}^{+}-\widehat{\Delta x}^{-}.
-\]
+Each incoming synapse $(i \to j)$ receives a signed correction gated by its forward participation $m_{ij}[t]$ and normalized by the active presynaptic energy entering neuron $j$:
 
-The predicted next frame is the current frame plus this residual.
-
-## Local learning rule
-
-### Output correction
-
-For true velocity $L_0[t+1]$ and predicted velocity $\widehat{L_0}[t+1]$, the physical error is
-
-\[
-e=L_0[t+1]-\widehat{L_0}[t+1].
-\]
-
-The positive and negative output channels receive corrections \([e,-e]\).
-Only connections active during the recorded prediction are eligible for an
-update.
-
-### Bias PI controller
-
-Each connection owns one bounded integral trace:
-
-\[
-I_{ij}[t]
-=\operatorname{clip}
-\left(
-\lambda I_{ij}[t-1]+c_{ij}[t],
--I_{\max},
-I_{\max}
-\right),
-\]
-
-where:
-
-- \(t\) is the learning cycle;
-- \(c_{ij}[t]\) is the signed correction assigned to incoming dendrite \(i\)
-  on neuron \(j\);
-- \(\lambda\) is the passive integral-decay factor;
-- \(I_{\max}\) is the anti-windup limit.
-
-The connection bias update is
-
-\[
-\Delta b_{ij}
-=K_{P,b,j}c_{ij}+K_{I,b}I_{ij},
+$$
+\tilde{c}_{ij}[t] = s_i\, d_j[t]\, m_{ij}[t],
 \qquad
-b_{ij}\leftarrow\max(0,b_{ij}-\Delta b_{ij}),
-\]
+Z_j[t] = \max\!\left(1.0,\; \sum_{k \in \mathcal{E}_{\mathrm{in}}(j)} m_{kj}[t]\, x_k[t]^2\right),
+\qquad
+c_{ij}[t] = \frac{\tilde{c}_{ij}[t]}{Z_j[t]}.
+$$
 
-where:
+Note that $c_{ij}[t]$ is **discontinuous** across the dendritic threshold $w_{ij} x_i[t] = b_{ij}$: an inactive synapse ($q_{ij}[t] = 0$) receives $c_{ij}[t] = 0$ and zero update.
 
-- \(K_{P,b,j}\) is neuron \(j\)'s dendritic-bias proportional gain, shared by
-  its incoming connections;
-- \(K_{I,b}\) is the fixed connection-bias integral gain.
+### PI dendritic bias controller (short-term plasticity & leaky maintenance)
 
-The proportional term reacts immediately. The integral term accumulates
-persistent correction, decays during inactivity, and unwinds when correction
-changes sign. The integral is per connection; \(K_I\) itself is not adaptive.
+Each synapse owns a bounded leaky integral trace $I_{ij}[t]$ (analogous to slow maintenance memory) that accumulates persistent directional corrections and decays passively during inactivity:
+
+$$
+I_{ij}[t] = \operatorname{clip}\!\left(\lambda\, I_{ij}[t-1] + c_{ij}[t],\; -I_{\max},\; I_{\max}\right).
+$$
+
+The dendritic bias updates via a proportional–integral (PI) rule combining fast short-term proportional correction ($K_{P,b,j}[t]$) with the fixed integral gain ($K_{I,b}$):
+
+$$
+\Delta b_{ij}[t] = K_{P,b,j}[t]\, c_{ij}[t] + K_{I,b}\, I_{ij}[t],
+\qquad
+b_{ij} \leftarrow \max\!\left(0,\; b_{ij} - \Delta b_{ij}[t]\right).
+$$
+
+Crucially, **$K\_{P,b,j}[t]$ and $K\_{P,w,j}[t]$ are not fixed constants**—they adapt online per neuron from correction persistence (Section 4). $K_{I,b}$ remains fixed.
+
+### Soft-bounded dendritic weight update
+
+After the bias step, only synapses that remain eligible ($m'_{ij}[t] = m_{ij}[t] \cdot \mathbb{1}[w_{ij} x_i[t] - b_{ij}^{\mathrm{new}} > 0]$) request a weight update:
+
+$$
+u_{ij}[t] = \frac{K_{P,w,j}[t]}{Z_j[t]}\, s_i\, d_j[t]\, x_i[t]\, m'_{ij}[t].
+$$
+
+Outward requests at the upper ceiling ($w_{ij} \ge w_{\max}$ with $u_{ij}[t] > 0$) are discarded. Remaining updates apply symmetrically soft-bounded multiplicative potentiation and depression so weights approach $w_{\min}$ and $w_{\max} = 1.0$ smoothly without crossing sign, dying irreversibly, or ratcheting upward under zero-mean noise:
+
+$$
+w_{ij} \leftarrow
+\begin{cases}
+w_{\max} - (w_{\max} - w_{ij})\exp\!\left(-\dfrac{u_{ij}[t]}{w_{\max} - w_{ij}}\right), & u_{ij}[t] > 0, \\[10pt]
+w_{ij}\exp\!\left(\dfrac{u_{ij}[t]}{w_{ij}}\right), & u_{ij}[t] < 0,
+\end{cases}
+$$
+
+clamped to $[w_{\min}, w_{\max}]$.
+
+---
+
+## 4. Neuron-Level Gain & Threshold Adaptation
+
+While weights ($w_{ij}$), dendritic thresholds ($b_{ij}$), and integral traces ($I_{ij}$) belong to individual synapses, **proportional plasticity gains and somatic excitability belong to the postsynaptic neuron $j$**.
 
 ### Correction-persistence gain adaptation
 
-Firing rate cannot say whether a task correction is persistent or oscillatory.
-The multi-dot model therefore compares each current connection correction with
-its existing integral trace before adding the current correction:
+Firing rate alone cannot tell whether a task correction is moving consistently toward a solution or oscillating across an overshoot. Before adding $c_{ij}[t]$ into $I_{ij}[t]$, neuron $j$ computes the cosine similarity $p_j[t]$ between its current incoming dendritic corrections and their decayed integral histories over eligible synapses:
 
-\[
-p_j[t]
-=
+$$
+p_j[t] =
+\frac{\sum_{i} c_{ij}[t]\, I_{ij}[t-1]}
+{\sqrt{\left(\sum_{i} c_{ij}[t]^2\right)\left(\sum_{i} I_{ij}[t-1]^2\right)} + \epsilon_P}
+\in [-1, +1].
+$$
 
-\frac{\sum_i c_{ij}[t]I_{ij}[t-1]}
-{\sqrt{
-\left(\sum_i c_{ij}[t]^2\right)
-\left(\sum_i I_{ij}[t-1]^2\right)
-}+\epsilon_P}.
-\]
+- $p_j[t] \approx +1$ when corrections stay in the same direction (accelerate learning).
+- $p_j[t] \approx -1$ when corrections reverse sign (damp oscillation).
+- $p_j[t] = 0$ when there is no usable history.
 
-Here \(p_j\) is the cosine similarity between the current signed corrections
-and their decayed histories over neuron \(j\)'s eligible incoming connections.
-The value is near \(+1\) when correction keeps the same direction, near
-\(-1\) when it reverses, and zero when there is no usable history.
-\(\epsilon_P\) prevents division by zero.
+This single neuron-level persistence signal adapts both dendritic proportional gains shared across neuron $j$'s incoming synapses:
 
-The same persistence signal changes the two dendritic proportional gains:
+$$
+K_{P,b,j}[t] = \operatorname{clip}\!\left(K_{P,b,j}[t-1] + \gamma\, K_{P,b,0}\, p_j[t],\; \nu_{\min} K_{P,b,0},\; \nu_{\max} K_{P,b,0}\right),
+$$
 
-\[
-K_{P,b,j}[t]
-=\operatorname{clip}\left(
-K_{P,b,j}[t-1]+\gamma K_{P,b,0}p_j[t],
-\nu_{\min}K_{P,b,0},
-\nu_{\max}K_{P,b,0}
-\right),
-\]
+$$
+K_{P,w,j}[t] = \operatorname{clip}\!\left(K_{P,w,j}[t-1] + \gamma\, K_{P,w,0}\, p_j[t],\; \nu_{\min} K_{P,w,0},\; \nu_{\max} K_{P,w,0}\right),
+$$
 
-\[
-K_{P,w,j}[t]
-=\operatorname{clip}\left(
-K_{P,w,j}[t-1]+\gamma K_{P,w,0}p_j[t],
-\nu_{\min}K_{P,w,0},
-\nu_{\max}K_{P,w,0}
-\right).
-\]
+where $K_{P,b,0}$ and $K_{P,w,0}$ are initial gain scales, $\gamma$ is the adaptation rate, and $[\nu_{\min}, \nu_{\max}]$ are relative saturation bounds.
 
-In these equations, \(K_{P,b,0}\) and \(K_{P,w,0}\) are the initial bias and
-weight gains; \(\gamma\) is the additive adaptation rate; and
-\(\nu_{\min},\nu_{\max}\) are relative saturation bounds. The multi-dot
-default uses \(\gamma=0.0003\) and bounds `0.25×–4×`. \(K_{I,b}\) remains fixed.
-This is a correction-dynamics controller, not dendritic firing-rate
-homeostasis.
+### Somatic gain & AIS threshold
 
-### Neuron-shared BCM-like adaptation
+- The somatic output gain $a_j$ scales the neuron's output ($y_j = a_j \operatorname{ReLU}(u_j - \theta_j)$) and inversely scales drive correction ($d_j = e_j / a_j$); it is presently held fixed at $a_j = 1$.
+- The somatic AIS threshold $\theta_j$ is initialized during open-loop calibration (e.g., parameter-free 1-sigma init $\theta_j = \max(0, \mu_j + \sigma_j)$ on expansion layers) and regulated continuously by BCM-like homeostasis (Section 5).
 
-Every target neuron tracks two activity timescales from its output \(y_j\):
+---
 
-\[
-F_j[t]
-=(1-\alpha)F_j[t-1]+\alpha y_j[t]^2,
-\]
+## 5. BCM-Like Homeostatic Plasticity ($F_j, S_j$)
 
-\[
-S_j[t]
-=(1-\beta)S_j[t-1]+\beta y_j[t]^2,
-\]
+Each postsynaptic neuron $j$ regulates its long-run excitability by comparing two parallel exponential moving averages of its own squared output $y_j[t]^2$:
 
-where:
-
-- \(F_j\) is the fast exponential moving average of recent squared neuron
-  output;
-- \(S_j\) is a slower EMA of the same squared neuron output;
-- \(\alpha=0.001\) is the fast averaging gain;
-- \(\beta\) is the slow averaging gain and the additive gain-adaptation rate.
-  The current swept default is `0.00002`; it is an engineering parameter, not
-  a biologically fixed constant.
-
-Both windows observe \(y_j^2\) directly. Earlier experiments cascaded the
-windows by making the slow EMA observe the fast EMA. The parallel form is
-easier to interpret.
-
-The activity ratio is
-
-\[
-\rho_j
-=\sqrt{
-\frac{F_j+\epsilon_A}
-{S_j+\epsilon_A}
-},
-\]
-
-where \(\epsilon_A\) is a small layer-relative floor that prevents division by
-zero. The symbol \(\rho_j\) is used here to distinguish this activity ratio
-from the pre-weight AIS activation \(r_j\).
-
-The activity error is
-
-\[
-h_j=1-\rho_j.
-\]
-
-An overactive neuron has \(\rho_j>1\) and therefore \(h_j<0\); an underactive
-neuron has \(h_j>0\). The additive correction updates the neuron-owned AIS
-proportional gain:
-
-\[
-K_{P,\mathrm{AIS},j}[t]
-=\operatorname{clip}\left(
-K_{P,\mathrm{AIS},j}[t-1]+\beta K_{P,b}h_j,
-\mu_{\min}K_{P,b},
-\mu_{\max}K_{P,b}
-\right),
-\]
-
-Here \(K_{P,b}\) supplies the initial AIS-gain scale, \(\mu_{\min}\) and
-\(\mu_{\max}\) are its relative floor and ceiling, and \(\beta\) is reused
-from the slow activity window rather than adding another controller rate.
-Each dendritic connection retains its own correction, eligibility, weight,
-bias, and PI integral. The neuron-shared dendritic proportional gains, when
-enabled, are controlled separately by correction persistence.
-
-This is BCM-like rather than canonical BCM. The original
-Bienenstock-Cooper-Munro rule combines instantaneous pre- and postsynaptic
-activity with a slowly varying postsynaptic activity average. This
-implementation similarly owns the sliding activity state at the postsynaptic
-neuron, but uses its ratio to modulate the project's local correction rule
-rather than the original BCM synaptic evolution equation.
-
-### Weight correction
-
-For an eligible active connection, the requested update is
-
-\[
-\Delta w_{ij}^{\mathrm{request}}
-=\underbrace{K_{P,w,j}}_{\eta_{w,j}}s_i c_j x_i,
-\]
-
-where:
-
-- \(K_{P,w,j}\), named the neuron dendritic weight gain in the implementation,
-  is the proportional weight-correction gain shared by neuron \(j\)'s incoming
-  connections;
-- \(s_i\) is the source neuron's fixed outgoing sign;
-- \(c_j\) is the correction requested at target neuron \(j\);
-- \(x_i\) is the exact source activation recorded during the forward pass.
-
-Potentiation and depression are symmetrically soft-bounded: depression is
-multiplicative toward the positive floor ($w \exp(u / w)$), and potentiation is
-multiplicative toward the upper ceiling
-($w_{\max} - (w_{\max} - w)\exp(-u / (w_{\max} - w))$ with $w_{\max} = 1.0$),
-so connections approach either bound smoothly without crossing sign, dying
-irreversibly, or ratcheting upward under zero-mean noise. A saturated outward
-update is discarded, and only the weight change actually applied is available to
-deeper credit propagation.
-
-### Credit propagation through depth
-
-The final hidden layer receives a correction formed from the output error and
-the recorded contributions of its active outgoing edges. Earlier hidden
-layers use plasticity replay: the local weight change requested by the next
-layer is converted into a desired source-signal change and averaged across
-eligible outgoing edges.
-
-This is a local credit-assignment heuristic. It is not the gradient:
-
-- no derivative chain is evaluated;
-- no backward forward-pass with inverted weights is run;
-- conflicting downstream requests are averaged;
-- an inactive edge receives no update;
-- a source with no eligible outgoing edge receives no correction.
-
-Forward and correction work are linear in the number of physically present
-edges, apart from evaluation and task-slot assignment.
-
-## BCM state ownership
-
-BCM activity state belongs to the postsynaptic neuron, while learned efficacy,
-threshold, eligibility, and PI memory remain connection-specific. This is
-still a local rule: every incoming dendrite can respond to the same
-postsynaptic voltage/calcium environment without sharing its own synaptic
-state with neighboring connections.
-
-This ownership also gives the neuron one aggregate homeostatic signal and
-requires two activity values per neuron rather than two values per connection.
-
-## System architectures
-
-### Spatial and temporal organization
-
-Hidden layers preserve two-dimensional Cartesian topology. In the multi-dot
-benchmark, the hidden maps contract linearly from a configured peak side
-length to the 16×16 output side. For example, depth three and peak side 42 use
-hidden sides `42 → 29 → 16`.
-
-An optional cerebellar-style skip topology connects every granule map directly
-to the predictive output. In a two-layer model, the second map still receives
-the first map sequentially, while the output receives their concatenation.
-Output correction is split back across both direct source ranges; the first
-map also receives correction replayed through the second map. When both
-requests exist they are averaged. The Purkinje-like side readout already taps
-every depth, so this option changes the predictive path rather than merely
-adding another diagnostic tap.
-
-Connections are sampled with two-dimensional Gaussian locality. Cartesian
-models apply locality to input, hidden, and output projections; a
-hidden-only locality scope would break the spatial interpretation.
-
-The first hidden layer (Layer 0) replaces an explicit temporal-difference
-operator with a discrete-time opponent inhibitory feedback loop. Each spatial
-column \(k \in \{0, \dots, N_0 - 1\}\) contains an interleaved neuron pair: an
-ON-transient neuron at even index \(j = 2k\) and an OFF-transient neuron at odd
-index \(j = 2k + 1\). Layer 0 receives the current sensory frame
-\(x[t] \in \mathbb{R}_{\ge 0}^{N_{\mathrm{in}}}\) concatenated with a one-step
-delayed column feedback state \(f[t-1] \in \mathbb{R}_{\ge 0}^{N_0}\):
-
-\[
-\tilde{x}[t] = \begin{bmatrix} x[t] \\ f[t-1] \end{bmatrix},
+$$
+F_j[t] = (1 - \alpha) F_j[t-1] + \alpha\, y_j[t]^2,
 \qquad
-q_{ij}[t] = \operatorname{ReLU}\!\left(w_{ij}\tilde{x}_i[t] - b_{ij}\right).
-\]
+S_j[t] = (1 - \beta) S_j[t-1] + \beta\, y_j[t]^2,
+$$
 
-Sensory and delayed feedback connections enter the paired column neurons with
-opponent signs:
+where $F_j$ is the fast recent activity EMA ($\alpha \gg \beta$) and $S_j$ is the slower historical reference EMA, both initialized during calibration to the neuron's baseline mean squared activity $S_{j,0}$. To prevent slow target runaway over long runs, $S_j$ is clamped relative to its calibrated baseline:
 
-- **Sensory inputs** (\(i < N_{\mathrm{in}}\)) excite the ON neuron
-  (\(s_{i,2k} = +1\)) and inhibit the OFF neuron (\(s_{i,2k+1} = -1\)) across a
-  shared local Gaussian receptive field \(\mathcal{E}_{\mathrm{sens}}(k)\).
-- **Column-local delayed feedback** (\(i = N_{\mathrm{in}} + k\)) inhibits the
-  ON neuron (\(s_{N_{\mathrm{in}}+k,\,2k} = -1\)) and excites the OFF neuron
-  (\(s_{N_{\mathrm{in}}+k,\,2k+1} = +1\)).
+$$
+S_j[t] \leftarrow \operatorname{clip}\!\left(S_j[t],\; 0.5\, S_{j,0},\; 2.0\, S_{j,0}\right).
+$$
 
-The integrated drives and post-AIS outputs for column \(k\) are therefore
+### Homeostatic AIS gain & fan-in-scaled threshold drift
 
-\[
-u_{2k}[t]
-= \sum_{i \in \mathcal{E}_{\mathrm{sens}}(2k)} q_{i,2k}[t]
+From $(F_j, S_j)$, neuron $j$ forms the dimensionless activity ratio $\rho_j$ and relative RMS deviation $\delta_{\mathrm{RMS},j}$:
 
-- q_{N_{\mathrm{in}}+k,\,2k}[t],
+$$
+\rho_j[t] = \sqrt{\frac{F_j[t] + \epsilon_A}{S_j[t] + \epsilon_A}},
+\qquad
+\delta_{\mathrm{RMS},j}[t] = \operatorname{clip}\!\left(\frac{\sqrt{F_j[t] + 10^{-12}} - \sqrt{S_j[t] + 10^{-12}}}{\max(\sqrt{S_j[t] + 10^{-12}},\, 10^{-3})},\; -1,\; \delta_{\max}\right).
+$$
+
+1. **Neuron AIS plasticity gain ($K\_{P,\mathrm{AIS},j}$):** Overactivity ($\rho_j > 1$) lowers $K_{P,\mathrm{AIS},j}$; underactivity ($\rho_j < 1$) raises it:
+   $$
+   K_{P,\mathrm{AIS},j}[t] = \operatorname{clip}\!\left(K_{P,\mathrm{AIS},j}[t-1] + \beta\, K_{P,b,0}\, (1 - \rho_j[t]),\; \mu_{\min} K_{P,b,0},\; \mu_{\max} K_{P,b,0}\right).
+   $$
+2. **Fan-in-scaled threshold regulation:** Rather than using arbitrary per-layer drift constants, threshold drift scales with the layer's mean fan-in $\overline{K}_{\mathrm{in}} = E / N_{\mathrm{target}}$:
+   - **Somatic AIS regulation** (applied to the single somatic threshold $\theta_j$, whose pre-activation fluctuations scale as $1/\sqrt{\overline{K}_{\mathrm{in}}}$ by the Central Limit Theorem):
+     $$
+     \theta_j \leftarrow \max\!\left(0,\; \theta_j + \frac{h_{\mathrm{som}}}{\sqrt{\overline{K}_{\mathrm{in}}}}\, K_{P,b,0}\, \delta_{\mathrm{RMS},j}[t]\right).
+     $$
+   - **Dendritic bias regulation** (applied across all $\overline{K}_{\mathrm{in}}$ incoming dendrites, so their summed somatic effect is $O(1)$):
+     $$
+     b_{ij} \leftarrow \max\!\left(0,\; b_{ij} + \frac{\sigma_{\mathrm{pol}}}{\overline{K}_{\mathrm{in}}}\, K_{P,b,0}\, \delta_{\mathrm{RMS},j}[t]\right),
+     $$
+     where $\sigma_{\mathrm{pol}} = +1$ for standard excitatory-dominated layers and $\sigma_{\mathrm{pol}} = -1$ for purely inhibitory inputs onto tonic neurons.
+
+### Why BCM & proportional gains are shared per neuron (not per synapse)
+
+A neuron's somatic voltage and calcium environment are shared across its dendritic arbor. Storing $(F_j, S_j)$ and $(K_{P,w,j}, K_{P,b,j}, K_{P,\mathrm{AIS},j})$ **per neuron** rather than per synapse:
+
+- reduces state storage from $O(E)$ to $O(N)$ (two EMA scalars per neuron instead of two per connection);
+- gives every incoming dendrite a coherent aggregate homeostatic signal while preserving connection-specific weights, biases, eligibility, and PI integrals;
+- **empirically improved stability and accuracy** in ablations comparing neuron-shared vs. per-synapse BCM/gain ownership (documented in [JOURNAL.md](JOURNAL.md) and [MODEL_DEEP_DIVES.md](MODEL_DEEP_DIVES.md)).
+
+---
+
+## 6. Credit Assignment & Backward Error Propagation
+
+### Terminal (output-layer) error
+
+At any terminal layer where a physical target exists, the signed scalar error $e$ is split across paired non-negative opponent channels as $[+e, -e]$:
+
+- **Sensory residual prediction:** $e_p = (x_p[t] - x_p[t-1]) - (\widehat{\Delta x}_p^+ - \widehat{\Delta x}_p^-)$, yielding $+e_p$ on the ON channel and $-e_p$ on the OFF channel.
+- **Opponent motor control:** A signed directional error $e_{\mathrm{lat}}$ yields $[-e_{\mathrm{lat}}, +e_{\mathrm{lat}}]$ on `[Left, Right]` motor outputs.
+
+### Hidden-layer credit propagation
+
+At any layer, each incoming synapse $(i \to j)$ has already received its unnormalized, eligibility-gated signed drive request:
+
+$$
+\tilde{c}_{ij}[t] = s_i\, d_j[t]\, m_{ij}[t],
+\qquad
+d_j[t] = \frac{e_j[t]}{\max(a_j, 10^{-12})},
+\qquad
+m_{ij}[t] = \mathbb{1}\!\left[q_{ij}[t] > 0\right].
+$$
+
+Notice how $e_j[t]$ at neuron $j$ maps to each synapse:
+
+1. $e_j[t]$ is divided by neuron gain $a_j$ to form $d_j[t]$ (the somatic drive adjustment needed at neuron $j$).
+2. $d_j[t]$ is flipped by the source neuron's fixed sign $s_i \in \{+1, -1\}$ and gated discontinuously by $m_{ij}[t] = \mathbb{1}[q_{ij}[t] > 0]$.
+3. For local weight/bias plasticity (Section 3), $\tilde{c}_{ij}[t]$ is normalized by target energy $Z_j[t]$ to give $c_{ij}[t] = \tilde{c}_{ij}[t] / Z_j[t]$.
+4. To propagate credit backward to presynaptic neuron $i$, each active outgoing synapse $(i \to j)$ weights $\tilde{c}_{ij}[t]$ by its \**updated forward weight $w_{ij}$** and averages across all active, error-carrying outgoing edges, damped by the layer's mean valid weight $\bar{w}$ and gated by presynaptic activity $\mathbb{1}[x_i[t] > 0]$:
+
+$$
+e_i^{\mathrm{prev}}[t] =
+\mathbb{1}\!\left[x_i[t] > 0\right] \cdot
+\frac{\sum_{j \in \mathcal{E}_{\mathrm{out}}(i)} w_{ij}\, \tilde{c}_{ij}[t]}
+{\bar{w} + \sum_{j \in \mathcal{E}_{\mathrm{out}}(i)} w_{ij}\, \mathbb{1}\!\left[|d_j[t]| > 10^{-6} \;\wedge\; m_{ij}[t] = 1\right]}.
+$$
+
+This propagated scalar $e_i^{\mathrm{prev}}[t]$ then becomes the target correction $e_j[t]$ for the preceding layer.
+
+### Properties & open limitations
+
+This is an explicit **local credit-assignment heuristic**, not backpropagation of exact gradients:
+
+- No derivative chain or separate transpose feedback network is used; compute is linear in the number of physically present edges.
+- Conflicting requests from multiple downstream targets are weight-averaged rather than summed unboundedly (the $\bar{w}$ denominator prevents single-edge blow-up).
+- Any inactive edge ($q_{ij} = 0$) or silent presynaptic neuron ($x_i = 0$) receives zero credit.
+- **Known open edge case (inhibitory dendritic gating):** Because $m_{ij} = \mathbb{1}[q_{ij} > 0]$ is discontinuous at $b_{ij}$, if an inhibitory ($s_i = -1$) synapse has its dendritic gate $b_{ij}$ pushed above $w_{ij} x_i$, it shuts off ($q_{ij} = 0$) and loses eligibility to lower $b_{ij}$ back down via error backout. In mixed E/I layers this is masked by excitatory inputs, whereas in purely inhibitory projections onto tonic neurons it can cause a one-way synaptic silencing ratchet (an active focus of ongoing investigation).
+
+---
+
+## 7. Architectural Building Blocks
+
+Experiments in this repository compose networks from four reusable structural motifs built on the same neuron and plasticity equations above:
+
+### V1-style unshared microcolumns (CNN-like local wiring)
+
+- **2D Cartesian locality without weight sharing:** Each spatial patch hosts a bank of unshared oriented-line microcolumns (inspired by Hubel & Wiesel simple cells and local convolutional receptive fields [[18](#references)], generalized without sliding weight sharing). Multi-channel spatial inputs are **pixel-interleaved** rather than block-concatenated so every local microcolumn samples all channels at each pixel.
+- **Direct per-neuron predictive subtraction ($L\_{\mathrm{fb}}$):** Following Rao & Ballard predictive coding [[19](#references)], top-down predictions $\hat{x}[t]$ directly inhibit every input neuron ($e[t] = x[t] - \hat{x}[t]$) via a fixed 1-to-1 comparator, exposing non-negative onset ($\operatorname{ReLU}(e[t])$) and over-prediction ($\operatorname{ReLU}(-e[t])$) residuals.
+- **Discrete-time opponent temporal-difference feedback ($L_0$):** Paired ON/OFF column neurons combine current sensory input $x[t]$ with a one-step delayed column feedback state $f[t-1]$ of opposite sign, producing motion onset and offset transients without hardcoded frame subtraction:
+  $$
+  u_{2k}[t] = \sum_{i \in \mathcal{E}_{\mathrm{sens}}} q_{i,2k}[t] - q_{\mathrm{fb},2k}[t],
   \qquad
-  y_{2k}[t]
-  = a_{2k}\operatorname{ReLU}\!\left(u_{2k}[t] - \theta_{2k}\right),
-  \]
+  u_{2k+1}[t] = q_{\mathrm{fb},2k+1}[t] - \sum_{i \in \mathcal{E}_{\mathrm{sens}}} q_{i,2k+1}[t],
+  $$
+  with $f_k[t]$ driven by uninhibited sensory activation normalized by calibrated feedback weight to prevent period-2 oscillation.
 
-\[
-u_{2k+1}[t]
-= q_{N_{\mathrm{in}}+k,\,2k+1}[t]
+### Cerebellar / MPC-style expansion–bottleneck & sensorimotor bridges
 
-- \sum_{i \in \mathcal{E}_{\mathrm{sens}}(2k+1)} q_{i,2k+1}[t],
-  \qquad
-  y_{2k+1}[t]
-  = a_{2k+1}\operatorname{ReLU}\!\left(u_{2k+1}[t] - \theta_{2k+1}\right).
-  \]
+- **Proximally connected sensorimotor bridge ($L\_{\mathrm{sm}}$):** Inspired by primate parietal / smooth-pursuit (`FEF_sem`) visuomotor transforms, $L_{\mathrm{sm}}$ bridges cortical visual features (`V1_3`) to motor coordinates using broader proximal locality than V1 (either a 2D retinotopic sheet or a 1D effector-axis strip with full-depth, axis-proximal receptive fields and lateral WTA). Its output sign is inhibitory ($-1$) when driving a tonic motor nucleus directly, or excitatory / paired ($\pm 1$) when feeding a cerebellum.
+- **Granule expansion ($L_g$) & Purkinje bottleneck ($L_p$):** In cerebellar MPC mode, $L_g$ expands sensorimotor features and motor efference copy (`ZOH` $L_{\mathrm{motor}}[t-1]$) into a sparse high-dimensional representation (optionally pixel-interleaving 2D cortical features with vertically tiled 1D $L_{\mathrm{sm}}$) trained densely every frame via next-state prediction (`lg_pred`). Compressed, 100% inhibitory Purkinje cells ($L_p$) apply lateral basket-cell winner-take-all (WTA) competition before driving motor output [[12](#references)].
 
-To prevent period-2 oscillation across multi-frame trajectories when a stimulus
-remains within a column's receptive field, the delayed feedback state \(f_k[t]\)
-is driven by the column's uninhibited sensory activation normalized by its
-initial calibrated feedback weight \(\bar{w}_{\mathrm{fb},k}\):
+### Tonic pacemaker neurons
 
-\[
-g_k[t]
-= a_{2k}\operatorname{ReLU}\!\left(
-\sum_{i \in \mathcal{E}_{\mathrm{sens}}(2k)} q_{i,2k}[t] - \theta_{2k}
-\right),
-\qquad
-f_k[t] = \frac{g_k[t]}{\bar{w}_{\mathrm{fb},k}},
-\qquad
-\bar{w}_{\mathrm{fb},k}
-= \frac{1}{2}\left(
-w_{N_{\mathrm{in}}+k,\,2k}[0] + w_{N_{\mathrm{in}}+k,\,2k+1}[0]
-\right).
-\]
+- **Negative somatic threshold ($\theta_j < 0$):** Setting $\theta_j = -1.0$ yields a resting baseline output $y_j = \operatorname{ReLU}(1.0 - \sum_i q_{ij}) \in [0, 1]$ under zero inhibition.
+- **Antagonist motor control:** Paired tonic nuclei (e.g., `[Left, Right]`) rest symmetrically at `[1, 1]` (`Stay`) when uninhibited and move toward a direction when purely inhibitory Purkinje or $L_{\mathrm{sm}}$ afferents suppress the opposing channel—bounding motor outputs naturally in $[0, 1]$ without positive-feedback runaway.
 
-Every sensory and feedback synapse on Layer 0 learns through the exact same
-local plasticity rule as all other layers, without an inverse
-temporal-difference target rule. Ordinary later hidden layers remain stateless
-between frames.
-
-### Cortical predictive subtraction & cerebellar MPC control
-
-Following Rao & Ballard predictive coding [[19](#references)] and the local receptive-field organization that originally inspired CNNs (LeCun et al. [[18](#references)], generalized here without sliding weight sharing), the active architecture in [`experiments/pong/network.py`](experiments/pong/network.py) separates **cortical sensory prediction** from **cerebellar MPC motor control**:
-
-1. **Direct Input Subtraction (No Interleaved Residual Neuron)**: Top-down prediction $\hat{x}[t]$ from cortical `V1` directly inhibits/subtracts every neuron of the input signal ($e[t] = x[t] - \hat{x}[t]$) rather than appending a separate interleaved ON/OFF layer. Non-vanishing $L_0$ motion transients and unexpected onset $\operatorname{ReLU}(e[t])$ excite `V1`, while over-prediction $\operatorname{ReLU}(-e[t])$ suppresses stale `V1` expectations.
-2. **Unshared Oriented-Line `V1_1` Microcolumns, Local `V1_2`, and 1-to-1 Sensorimotor `V1_3`**: Over each `5×5` patch of the `16×16` grid, `8–16` pyramidal microcolumns (`build_v1_line_mask`) retain synapses strictly along a 1-pixel-wide oriented line at angle $\theta_c = \pi c / C$, owning independent weights per spatial location (single CNN-like local feature layer). The second cortical layer `V1_2` (`16×16×8`) integrates pure local `V1_1` orientations with fan-in-normalized homeostasis (`h_gain = 1 / mean_fan_in`). A lightweight 1-to-1 sensorimotor correction layer `V1_3` (`K = 3` per neuron: `V1_2[j]` + fully connected zero-order-hold `L_motor[t-1]`) modulates each cortical feature with motor efference before projecting to `v1_pred` (predicting the full 16×16 paired ON/OFF velocity residual, including the paddle row) and cerebellar granule expansion `Lg`.
-3. **Closed-Loop Cerebellar MPC Controller ($L_g \to L_p \to L\_{\text{motor}} \xrightarrow{\text{ZOH}} V1\_2, L_g$) & Biological TD-Dopamine ($L_g \to [V^+, V^-]$)**: Granule expansion $L_g$ combines `V1_2` cortical states, `V1`'s 1-step-ahead residual prediction, visual transients (including the bottom paddle row), and zero-order-hold motor efference `L_motor[t-1]` (with optional ZOH recurrent `Lg[t-1] → Lg[t]` via `--recurrent-granule`); broad parallel fibers feed the 100% inhibitory (GABAergic) Purkinje 2D sheet $L_p$ (with connectivity-matched basket-cell WTA); and $L_p$ sculpts tonically active opponent `[Left, Right]` Deep Cerebellar Nuclei (`L_motor`, negative AIS threshold $\theta_{\text{DCN}} = -1.0$ so zero Purkinje input yields tonic `[1, 1]` requiring Purkinje inhibition and disinhibitory pauses to steer). `L_motor[t-1] → V1_2` acts as a zero-order-hold efference copy so `V1_2` learns to predict both ball and paddle motion from its own incoming weights, without cortical or granule feedback corrupting cerebellar motor error. Instead of any hardcoded visual-intercept parser or task-specific action logic, a paired non-negative value readout $L_g \to [V^+, V^-]$ ($V[t] = V^+[t] - V^-[t]$) learns expected hit/miss value via TD($\lambda$) ($\delta_{\text{TD}}[t] = r[t] + \gamma V[t] - V[t-1]$ with `0.90` replacing eligibility traces and silent-step aggregation `min(6, sqrt(steps_since_reward))` on real outcomes), driving task-agnostic centered motor credit `(motor_out - mean(motor_out))` on `L_motor → Lp → Lg` and 3-state continuous eligibility-gated dopamine (positive lock-in / neutral / negative rollback) on real reward events.
+### Conceptual system flow
 
 ```
-Sensory Frame x[t] ──▶ (+)◀──(-)── v1_pred(V1_2[t-1])       [Direct subtraction on full 16×16 frame]
+Sensory Frame x[t] ──▶ (+)◀──(-)── Top-down prediction x̂[t]   [L_fb direct subtraction]
                         │
-                        ▼  L0 motion Δx[t] + e[t] = x[t] - x̂[t]
-                V1_1 Oriented Microcolumns (unshared 5×5 lines, 8 channels, CNN-like)
+                        ▼  L_0 opponent motion transients + residual e[t]
+                 V1_1 Microcolumns (unshared oriented local patches, pixel-interleaved)
                         │
-                        ▼  (local 2D pure visual integration)
-                      V1_2 (Local 16×16×8, fan-in-normalized homeostasis)
+                        ▼  local 2D or global visual integration
+                      V1_2 (fan-in-scaled homeostasis)
                         │
-                        ▼  1-to-1 V1_2[j]  ◀── ZOH L_motor[t-1] (K=3 sensorimotor correction)
-                      V1_3 (2048, motor-modulated cortical representation)
+                        ▼  1-to-1 V1_2[j]  ◀── ZOH L_motor[t-1] (efference copy)
+                      V1_3 (motor-modulated cortical representation)
                         │
-                        ├──▶ v1_pred (local) ──▶ next-frame residual Δx̂[t+1|t] & top-down x̂[t]
+                        ├──▶ v1_pred ──▶ paired [Δx̂⁺, Δx̂⁻] next-frame residual
                         │
-                        ▼  (+ Δx̂⁺[t+1|t] + visual/paddle row 15 + ZOH L_motor[t-1])
-                Lg (Cerebellar Granule Expansion, coincidence-gated, predicts V1_2)
+                        ▼  (proximal connectivity, lateral WTA)
+                      L_sm (2D sheet or 1D effector strip)
                         │
-                        ├──▶ lg_value [V+, V-] ──▶ expected hit/miss value V[t] = V⁺[t] - V⁻[t] (TD-dopamine)
-                        │
-                        ▼  (broad parallel fibers)
-                Lp (100% Inhibitory GABAergic Purkinje 2D Sheet, Basket-Cell WTA)
-                        │  (inhibitory synapses, lp_output_sign = -1)
+        ┌───────────────┴───────────────────────┐
+        │ Direct mode (100% I)                  │ Cerebellar MPC mode (E / paired ±1)
+        │                                       ▼
+        │                                     L_g (Granule expansion, predicts V1_3)
+        │                                       │
+        │                                       ▼
+        │                                     L_p (100% I Purkinje, 2D basket WTA)
+        └───────────────┬───────────────────────┘
                         ▼
-                L_motor / DCN [Left, Right] (Tonic baseline θ = -1.0 → [1, 1] at zero Lp; steered by disinhibition)
+                 L_motor [Left, Right] (Tonic pacemaker θ = -1.0, bounded [0, 1])
 ```
 
-_(An earlier transitional moving-dot visual predictor that attached `l2_vel_head` and visual prediction `Lout` to $L_p$ is preserved in [`experiments/moving_dot/cerebellar_network.py`](experiments/moving_dot/cerebellar_network.py) for comparison.)_
+---
 
-### Credit percolation and learning dynamics
+## 8. Biological Inspiration & Non-Equivalences
 
-1. **Two-Stage Self-Supervised Error Percolation**: Learned predictive connections update via NLMS-normalized causal plasticity replay with signed excitatory/inhibitory outgoing weights while calibrated $L_0, L_1$ sensory front-ends remain fixed:
-   - Using opponent signed ON/OFF velocity error $\operatorname{opp}(L_0[t+1] - \widehat{L_0})$ per pixel pair, $L_{2 \to 0}$ updates from the baseline prediction error ($L_0[t+1] - \widehat{L_0}_{\text{base}}[t+1]$) and percolates $\delta L_{2,\text{head}}$ back to $L_2$.
-   - The cerebellar loop $L_{\text{out}} \to L_p \to L_g \to L_2$ updates from the total prediction error ($L_0[t+1] - \widehat{L_0}[t+1]$) with `learning_rate_scale=0.5` on $L_{\text{out}}$, combining at $L_g$ with `0.2 * delta_lg_from_l2_pred` from $L_{g \to 2}$ and combining at $L_2$ as $\delta L_2 = \delta L_{2,\text{head}} + 0.2\,\delta L_{2,g}$.
-2. **Fast/Slow EMA Firing-History Homeostasis**: Each neuron in $L_2, L_g, L_p$ tracks a fast recent squared-activity EMA ($F_j$, gain $10^{-3}$ on $L_2, L_g$ and $10^{-2}$ on $L_p$ to avoid lag-induced threshold overshoot) against a slow historical target EMA ($S_j$, gain $2 \times 10^{-5}$) initialized during calibration. Deviations between $\sqrt{F_j}$ and $\sqrt{S_j}$ smoothly regulate somatic AIS threshold $\theta_j$ on $L_2$ and dendritic gate thresholds $b_{ij}$ on $L_g, L_p$ (with symmetric relative-error clamping $[-1, 1]$ on $L_p$ and target activity $0.15$) without resetting PI integral memory traces.
-3. **Open-Loop Calibration**: Initial active fan-in normalization, somatic coincidence thresholding on $L_2$, and quiet output initialization ($0.25\times$ scaling on `l2_vel_head`, `lg_pred`, and `Lout`) are performed with feedback held at zero ($L_p[-1] = 0.0$), preventing recurrent loop amplification before weights are bounded.
-4. **Sensory Frame Gain Metrics**: Predictive improvement is evaluated in image-frame space against persistence ($x[t]$) using both RMSE and MSE reductions alongside peak dot position accuracy (`Pos Acc %`):
-   $$\text{Gain}_{\text{RMS}} = \left(1 - \frac{\text{RMSE}(\widehat{x}[t+1], x[t+1])}{\text{RMSE}(x[t], x[t+1])}\right) \times 100\%, \qquad \text{Gain}_{\text{MSE}} = \left(1 - \frac{\text{MSE}(\widehat{x}[t+1], x[t+1])}{\text{MSE}(x[t], x[t+1])}\right) \times 100\%.$$
+### Explicit hypotheses
 
-## Biological interpretation
-
-### Established biological facts used as inspiration
-
-- Synaptic efficacy can change locally and depends on presynaptic activity,
-  postsynaptic state, and neuromodulatory signals.
-- AMPA-receptor trafficking contributes to changes in excitatory synaptic
-  efficacy.
-- NMDA receptors participate in coincidence detection and plasticity
-  induction; receptor composition, including GluN2 subunits, affects
-  plasticity thresholds and timescales.
-- Dopamine can carry reward-prediction information and modulate
-  NMDA-dependent plasticity.
-- Activity-dependent H2S signaling and protein persulfidation can facilitate
-  NMDA-dependent plasticity. H2S and polysulfides also modulate NMDA receptors
-  and neurotransmitter release in learning and memory.
-- Calcium buffers such as calbindin shape calcium-transient amplitude and
-  timing.
-
-These facts motivate local state and multiple timescales. They do not establish
-the mathematical correspondences below.
-
-### Explicit hypotheses in this project
-
-- **Connection weight \(w\_{ij}\) ↔ synaptic efficacy.** AMPAR-mediated
-  efficacy is the closest interpretation of the forward weight.
-- **Connection bias \(b\_{ij}\) ↔ dendritic activation threshold.** It
-  represents whether a source signal is strong enough to contribute, not a
-  literal receptor voltage.
-- **Fast signed correction ↔ dopamine-like teaching modulation.** Dopamine is
-  spatially broad and is not literally \(K_P\) or a universal scalar error.
-  The analogy is that a broad teaching signal acts only where a local
-  eligibility state exists.
-- **Fast/slow activity averages ↔ BCM-like metaplasticity.** A possible
-  substrate is activity-dependent NMDA-receptor state or subunit composition.
-  Finite receptor availability is qualitatively consistent with bounded
-  AIS plasticity gain, but the numerical `0.25×–4×` limits are engineering
-  choices.
-- **PI integral ↔ slow H2S/persulfidation maintenance.** The hypothesis is
-  that repeated eligible activity accumulates a slower state and withdrawal
-  lets it decay. The evidence supports a role in plasticity and maintenance,
-  not a signed mathematical integral.
-- **Calcium buffering ↔ derivative-like damping.** This is the weakest
-  analogy. Calcium dynamics respond to voltage and spikes, not directly to the
-  derivative of prediction error. No \(K_D\) term is currently implemented.
+- **Weight $w\_{ij}$ ↔ AMPA-mediated synaptic efficacy** [[15](#references)].
+- **Dendritic bias $b\_{ij}$ ↔ local NMDA coincidence / excitability gate.**
+- **Fast proportional correction ($K_P$) ↔ short-term glutamatergic teaching activation**, distinct from slower neuromodulatory consolidation (e.g., outcome-driven phasic dopamine anchoring motor weights [[4](#references), [5](#references), [6](#references)]).
+- **Leaky integral trace $I\_{ij}$ ↔ slow H2S / protein-persulfidation maintenance** [[7](#references), [8](#references), [14](#references)].
+- **Neuron-owned $(F_j, S_j)$ ↔ BCM-like metaplasticity & AIS homeostatic plasticity** [[13](#references), [16](#references), [17](#references)].
+- **Correction-persistence $p_j[t]$:** An engineering control hypothesis for separating steady drift from oscillation; no molecular equivalence is claimed.
+- **No $K_D$ term:** Calcium buffering (e.g., calbindin [[9](#references)]) motivates investigating derivative damping, but no $K_D$ term is currently implemented.
 
 ### Important non-equivalences
 
-- The model does not claim that cortex or cerebellum performs these tensor
-  operations.
-- Purkinje-like taps are computational side readouts, not anatomical Purkinje
-  cells.
-- Fixed inhibitory signs are a modeling abstraction, not a complete account
-  of Golgi, basket, stellate, or deep cerebellar circuitry.
-- The discrete-time delayed feedback state on Layer 0 is a synchronous
-  modeling abstraction for local inhibitory/excitatory temporal opponency, not
-  a continuous-time biophysical membrane model.
-- Pixel prediction is used to train a predictive basis; it is not asserted to
-  be the biological objective of the cerebellum.
+- The model does not claim that cortex or cerebellum executes these tensor operations or literal signed integrals.
+- Fixed Dale's-law signs and synchronous discrete-time delayed feedback on $L_0$ are modeling abstractions, not biophysical membrane models.
+- Next-frame pixel prediction is a controlled dense teaching signal for studying local credit assignment [[1](#references), [2](#references), [11](#references)], not a claim about the biological objective of the cerebellum.
 
-## Empirical findings and ablation summary
+---
 
-The central mechanisms of Backout Backprop have undergone extensive ablation testing across shallow and deep benchmarks. Detailed chronological campaign notes, numerical logs, and design progressions are maintained in the [Research Journal](JOURNAL.md), with unsuccessful mechanisms documented in [Unsuccessful experiments](UNSUCCESSFUL_EXPERIMENTS.md) and viable dormant ideas in [Alternative designs](ALTERNATIVE_DESIGNS.md).
+## 9. Repository Guide & Experiment Logs
 
-Key empirical conclusions include:
+- [`experiments/common/`](experiments/common/): Shared sparse layers (`SparseConnectionLayer`, `OpponentFeedbackLayer`, `TwoInputComparatorLayer`, WTA, spatial masks) and local plasticity / homeostasis primitives (`PICorrection`, `backout_sparse_layer`, `update_bcm_activity`, `update_correction_gains`, `apply_soft_weight_update_`).
+- [`experiments/pong/`](experiments/pong/): `16×16` Pong environment, cortical–sensorimotor–cerebellar controller, online training, and playback.
+- [`experiments/moving_dot/`](experiments/moving_dot/): Single-dot, multi-dot physics, cerebellar predictive hierarchy, and ConvLSTM baseline benchmarks.
+- [`experiments/video/`](experiments/video/): Physion and generic video prediction experiments.
+- [`tests/`](tests/): Deterministic unit and integration tests (`pytest`).
+- **Experiment tracking & design history:**
+  - [Pong V1 & Cerebellar Experiment Log](EXPERIMENT_PONG_V1_CEREBELLAR.md)
+  - [Research Journal](JOURNAL.md)
+  - [Model Deep Dives](MODEL_DEEP_DIVES.md)
+  - [Alternative Designs](ALTERNATIVE_DESIGNS.md)
+  - [Unsuccessful Experiments](UNSUCCESSFUL_EXPERIMENTS.md)
 
-1. **Hidden local correction is functional**: On controlled motion benchmarks, the full learner reaches high predictive accuracy while freezing hidden weights and biases reduces accuracy to near-zero (`0.08%`), proving that hidden layers discover a genuinely predictive basis rather than merely presenting fixed random features.
-2. **Integral memory ($K_I$) removes persistent threshold error**: PI connection controllers consistently outperform proportional-only updates across matched ablations (e.g. `46.7%` vs `33.2%` in residual-state tests, and `93.6%` vs `89.4%` in pruning tests), confirming the necessity of a connection-local leaky memory trace.
-3. **Discrete-time opponent feedback replaces hand-coded differences**: Replacing hardcoded temporal-difference operators with discrete-time opponent inhibitory feedback loops ($L_0$) matches the hand-coded performance within sampling noise (`74.2%` vs `74.5%`), demonstrating that temporal opponency can be learned and balanced through ordinary local plasticity.
-4. **Correction-gated AIS homeostasis stabilizes depth**: Shared postsynaptic activity regulation on axon initial segment (AIS) thresholds prevents deep networks from falling into saturation or silence, dramatically closing the performance gap between shallow and multi-layer networks.
-5. **Spatial locality is an essential inductive bias**: Preserving 2D Cartesian spatial geometry across input, hidden, and output projections is critical for feature specialization; index-only or non-spatial wiring harms generalization.
-6. **Self-supervision decouples task from representation**: Rather than relying on external supervised labels to force feature discovery, a closed-loop forward model that predicts future sensory dynamics ($L_{out} \to L_0$) allows velocity and acceleration representations to emerge organically.
-
-## Benchmarks
-
-### Multi-dot physics
-
-The main intermediate task uses two to six dots on a 16×16 grayscale canvas.
-Dots have different intensities. At least one dot reflects from boundaries and
-one wraps through them. Dots pass through one another; overlapping dots render
-the brighter value without changing either trajectory.
-
-Two scores must remain separate:
-
-- **Granule score:** one-step MSE reduction relative to persistence.
-- **Purkinje accuracy:** one minus group-weighted, permutation-matched feature
-  error.
-
-Purkinje gain, autoregressive rollout gain, count accuracy, velocity accuracy,
-physics accuracy, hidden activity, edge activity, and throughput are reported
-separately. A high feature score does not imply accurate next-frame prediction.
-
-The current neuron-shared BCM result at depth three, peak side 42, seed 3, and
-50,000 observations is:
-
-- granule gain: `29.7%`;
-- rollout gain: `31.2%`;
-- Purkinje accuracy: `81.0%`;
-- count accuracy: `62.5%`;
-- velocity accuracy: `0.0%`;
-- physics accuracy: `96.7%`.
-
-Velocity remains unsolved. The readout can classify static or shortcut
-features while the predictive trunk still fails to estimate motion accurately.
-
-Run the benchmark with:
-
-```bash
-python -m experiments.moving_dot.multi_dot_embedding \
-  --hidden-layers=3 \
-  --hidden-size=42
-```
-
-Run the supervised ConvLSTM task baseline with:
-
-```bash
-python -m experiments.moving_dot.convlstm_baseline
-```
-
-The ConvLSTM is a downstream-task baseline, not a matched learning-rule
-ablation. Convolutional weight sharing and backpropagation give it different
-inductive bias and computation.
-
-### Cerebellar predictive network
-
-The modular cerebellar predictive hierarchy ([`experiments/moving_dot/cerebellar_network.py`](experiments/moving_dot/cerebellar_network.py)) evaluates self-supervised predictive tracking on single-dot and multi-dot scenes using 2D Gaussian retinotopic wiring, fixed inhibitory interneurons, open-loop fan-in normalization, and fast/slow EMA firing-history homeostasis.
-
-#### 1. Running online training and saving model weights
-
-The runner ([`experiments/moving_dot/cerebellar_sweep.py`](experiments/moving_dot/cerebellar_sweep.py)) trains online from streamed trajectories, monitors progress against held-out validation scenes, and automatically saves the trained model weights:
-
-```bash
-# Single moving dot using default two-stage coincidence configuration (5x5 grid, 10000 steps)
-python -m experiments.moving_dot.cerebellar_sweep
-
-# Explicit sparse 2D retinotopic configuration (6x6 grid)
-python -m experiments.moving_dot.cerebellar_sweep \
-  --grid-size=6 \
-  --dots=1 \
-  --observations=10000 \
-  --eval-interval=1000 \
-  --embedding-side=16 \
-  --granule-side=40 \
-  --purkinje-side=16 \
-  --connectivity-ratio=0.06 \
-  --granule-connectivity=0.04 \
-  --embedding-connectivity=0.10 \
-  --locality-sigma=0.40 \
-  --inhibitory-fraction=0.06 \
-  --lr=0.05 \
-  --save-weights=artifacts/cerebellar_model.pt
-
-# Two moving dots (5x5 or 6x6 grid, multi-dot scene)
-python -m experiments.moving_dot.cerebellar_sweep \
-  --grid-size=6 \
-  --dots=2 \
-  --observations=10000 \
-  --eval-interval=1000 \
-  --embedding-side=16 \
-  --granule-side=40 \
-  --purkinje-side=16 \
-  --connectivity-ratio=0.06 \
-  --granule-connectivity=0.04 \
-  --embedding-connectivity=0.10 \
-  --locality-sigma=0.40 \
-  --inhibitory-fraction=0.06 \
-  --lr=0.05 \
-  --save-weights=artifacts/cerebellar_model_2dots.pt
-```
-
-Key CLI options for `cerebellar_sweep`:
-
-- `--grid-size`: Canvas side length (default: `5`, e.g. `6` for 6×6).
-- `--dots`: Number of concurrently moving dots in scene (default: `1`).
-- `--observations`: Total online streaming observation steps (default: `10000`).
-- `--eval-interval`: Interval between evaluations on held-out scenes (default: `1000`).
-- `--embedding-side`: 2D side length for coincidence-gated embedding sheet $L_2$ (default: `16` $\to$ 256 units).
-- `--granule-side`: 2D side length for granule expansion sheet $L_g$ (default: `40` $\to$ 1600 units).
-- `--purkinje-side`: 2D side length for Purkinje sheet $L_p$ translated by $L_{\text{out}}$ into $L_0$ (default: `16` $\to$ 256 units).
-- `--connectivity-ratio`: Base retinotopic connectivity fraction (default: `0.06`).
-- `--granule-connectivity`: Connectivity ratio override for $L_g$ parallel fibers (default: `0.04`).
-- `--embedding-connectivity`: Connectivity ratio override for $L_2$ embedding connections (default: `0.10`).
-- `--locality-sigma`: Gaussian 2D retinotopic locality width $\sigma$ (default: `0.40`).
-- `--inhibitory-fraction`: Fraction of fixed inhibitory neurons in $L_2, L_g, L_p$ (default: `0.06`).
-- `--kp` / `--ki`: Proportional and integral gains for dendritic bias PI controllers (default: `1.5e-3` / `1.5e-4`).
-- `--lr` (or `--learning-rate`): Synaptic weight learning rate $\eta_w$ (default: `0.05`).
-- `--save-weights`: Path to save serialized model weights `.pt` file (default: `artifacts/cerebellar_model.pt`).
-- `--output-csv` / `--output-json`: Optional export paths for trial summaries and full step logs.
-
-#### 2. Generating 8-panel diagnostic visual animations (GIF)
-
-To render real-time tracking showing camera frames, model predictions, prediction error heatmaps, physical sensory motion deltas, and internal $L_2, L_g, L_p$ retinotopic sheets ([`experiments/moving_dot/cerebellar_visualization.py`](experiments/moving_dot/cerebellar_visualization.py)), the script loads the pre-trained weights directly **without retraining**:
-
-```bash
-# Render 25-frame GIF for a single moving dot from saved weights
-python -m experiments.moving_dot.cerebellar_visualization \
-  --weights=artifacts/cerebellar_model.pt \
-  --dots=1 \
-  --output-gif=artifacts/cerebellar_prediction.gif
-
-# Render 25-frame GIF for two moving dots from saved weights
-python -m experiments.moving_dot.cerebellar_visualization \
-  --weights=artifacts/cerebellar_model_2dots.pt \
-  --dots=2 \
-  --output-gif=artifacts/cerebellar_prediction_2dots.gif
-```
-
-Key CLI options for `cerebellar_visualization`:
-
-- `--weights`: Path to saved model weights `.pt` file generated by `cerebellar_sweep` (default: `artifacts/cerebellar_model.pt`). Loads instantly without retraining.
-- `--dots`: Number of moving dots in test scene (`1` or `2`, default: `1`).
-- `--trajectory-length`: Number of animation frames in test trajectory (default: `25`).
-- `--duration`: Milliseconds per frame in output animation (default: `350` ms).
-- `--output-gif`: Output GIF destination path (default: `artifacts/cerebellar_prediction.gif`).
-- `--save-frames-dir`: Optional directory to save individual PNG frames.
-
-#### 3. Running unit and integration tests
-
-Run the dedicated test suite for the cerebellar network:
-
-```bash
-pytest tests/test_cerebellar_network.py -v
-```
-
-Or run the full repository test suite:
-
-```bash
-pytest
-```
-
-### Cerebellar motor control on 16×16 Pong (`experiments/pong/`)
-
-Because biological cerebellum drives **motor control** rather than visual pixel prediction, and biological V1 extracts local **oriented lines** without weight sharing while predictive feedback directly **inhibits each input neuron**, [`experiments/pong/`](experiments/pong/network.py) implements a three-part cortical–cerebellar motor controller on a self-contained [`Pong16x16`](experiments/pong/env.py) environment:
-
-1. **Direct Per-Neuron Subtractive Feedback**: Top-down V1 prediction (`v1_pred`) directly subtracts/inhibits each of the `256` sensory input neurons ($e_i[t] = x_i[t] - \hat{x}_i[t]$) rather than creating redundant interleaved ON/OFF residual neurons.
-2. **Unshared Oriented V1 Microcolumns (`build_v1_line_mask`)**: Across local `5×5` patches over the `16×16` grid, `8–16` microcolumns per center trim their synapses to 1-pixel-wide oriented lines without weight sharing.
-3. **Cerebellar Left/Right Motor Loop (`Lg -> Lp -> L_motor`)**: Granule coincidence expansion `Lg` (`32×32`) and Purkinje sheet `Lp` (`16×16`, connectivity-matched basket-cell WTA) output opponent `[Left, Right]` arrow drives trained online via climbing-fiber lateral error backout (no autograd).
-
-Run online Pong training, evaluation, weight saving, and playback/GIF rendering (`12,000` steps reaches **`+38.6%`** dynamic interior MSE gain at `--max-speed=1` [`57.1%` hit rate, `65.9%` action match] and **`+36.9%`** at variable `--max-speed=2` [`82.0%` wall suppression, `58.2%` final / `65.3%` peak action match]):
-
-```bash
-# Train and save speed-1 and variable-speed (max-speed=2) checkpoints
-python -m experiments.pong.train_pong --observations=12000 --eval-interval=2000 --max-speed=1 --save-weights=artifacts/pong_model.pt
-python -m experiments.pong.train_pong --observations=12000 --eval-interval=2000 --max-speed=2 --save-weights=artifacts/pong_model_speed2.pt --save-gif=artifacts/pong_speed2.gif
-
-# Play Pong directly from saved weights (no retraining)
-python -m experiments.pong.play_pong --weights=artifacts/pong_model.pt --max-speed=1 --episodes=20 --steps=100
-python -m experiments.pong.play_pong --weights=artifacts/pong_model_speed2.pt --max-speed=2 --episodes=20 --steps=100 --render-ascii
-
-pytest tests/test_pong_cerebellar.py -v
-```
-
-### Physion
-
-Physion experiments apply the same predictive trunk to controlled physical
-scenes and optionally train side embeddings from simulator state. Simulator
-metadata is a training target, never a predictive-trunk input.
-
-Relevant entry points are:
-
-```bash
-python -m experiments.video.physion_contact
-python -m experiments.video.physion_embedding
-```
-
-Physion contact and embedding results remain preliminary. Current runs do not
-justify a claim of general physical understanding or successful contact
-prediction.
-
-## Pruning and initialization
-
-Initialization uses unlabeled multi-frame calibration scenes to calibrate
-connection biases, Layer 0 feedback balance, and active fan-in. Signed hidden
-transitions additionally normalize expected excitatory and inhibitory
-contribution.
-
-Pruning is delayed until both frame prediction and feature extraction mature.
-One maturity pass removes connections never observed active during the full
-history. Pruning physically compacts edge topology, PI state, activity
-counters, and initial-value diagnostics together. Neuron-owned BCM state
-remains aligned with the unchanged target-neuron population.
-
-Weight saturation prevents unbounded connection gain. It does not bound neuron
-output, because many active connections can still sum to a large value.
-
-## Scope and success criteria
-
-The project has established that:
-
-- hidden layers can learn from local active-path correction without autograd;
-- plasticity replay remains finite through several layers;
-- side-task correction can shape predictive hidden layers;
-- connection saturation and anti-windup are necessary for stable long runs;
-- a neuron-shared sliding activity threshold can stabilize connection-specific
-  plasticity without storing activity windows on every edge.
-
-It has not established that:
-
-- the rule matches or approximates the gradient;
-- the architecture learns velocity reliably;
-- it beats conventional recurrent or convolutional models on sample
-  efficiency;
-- its biological hypotheses are correct;
-- it is cheaper than backpropagation on GPU or NPU hardware;
-- it generalizes from toy dots to unrestricted physical video.
-
-The next success criterion is a multi-seed neuron-shared model that beats
-persistence in one-step and rollout prediction while retaining stable
-aggregate neuron activity and improving velocity readout.
-
-## Repository guide
-
-- `experiments/common/`: sparse connections and PI correction.
-- `experiments/moving_dot/`: shallow, deep, multi-dot, cerebellar predictive hierarchy, and ConvLSTM benchmarks.
-- `experiments/pong/`: `16×16` Pong environment, oriented-line V1 microcolumns, direct subtractive feedback, and cerebellar Left/Right motor control.
-- `experiments/video/`: Physion and generic video experiments.
-- `tests/`: deterministic unit and integration tests.
-- [Architecture proposal](PROPOSAL_SKIP_L2_AND_NEURAL_TRANSFORMER.md): revised V1 line microcolumns, direct subtractive feedback, and Pong motor control design.
-- [Model deep dives](MODEL_DEEP_DIVES.md): detailed sweeps and measurements.
-- [Alternative designs](ALTERNATIVE_DESIGNS.md): viable designs not currently
-  active.
-- [Unsuccessful experiments](UNSUCCESSFUL_EXPERIMENTS.md): rejected or
-  inconclusive experiments.
+---
 
 ## References
 
-1. LeCun, Y. (2022). [A Path Towards Autonomous Machine
-   Intelligence](https://openreview.net/forum?id=BZ5a1r-kVsf).
-2. Assran, M. et al. (2023). [Self-Supervised Learning from Images with a
-   Joint-Embedding Predictive
-   Architecture](https://arxiv.org/abs/2301.08243).
-3. Lillicrap, T. P. et al. (2016). [Random Synaptic Feedback Weights Support
-   Error Backpropagation for Deep
-   Learning](https://www.nature.com/articles/ncomms13276).
-4. Frémaux, N. & Gerstner, W. (2016). [Neuromodulated Spike-Timing-Dependent
-   Plasticity, and Theory of Three-Factor Learning
-   Rules](https://doi.org/10.3389/fncir.2015.00085).
-5. Gerstner, W. et al. (2018). [Eligibility Traces and Plasticity on Behavioral
-   Time Scales](https://doi.org/10.3389/fncir.2018.00053).
-6. Pignatelli, M. & Bonci, A. (2015). [Role of Dopamine Neurons in Reward and
-   Aversion](https://doi.org/10.1016/j.neuron.2015.04.015).
-7. Li, S. et al. (2017). [Activity-Dependent Sulfhydration Signal Controls
-   NMDA-Receptor-Dependent Synaptic
-   Plasticity](https://doi.org/10.1089/ars.2016.6936).
-8. Giovinazzo, D. et al. (2021). [Hydrogen Sulfide Is Neuroprotective in
-   Alzheimer's Disease](https://doi.org/10.1073/pnas.2017225118).
-9. Schmidt, H. (2012). [Three Functional Facets of Calbindin
-   D-28k](https://pmc.ncbi.nlm.nih.gov/articles/PMC3304297/).
-10. Bear, D. M. et al. (2021). [Physion: Evaluating Physical Prediction from
-    Vision in Humans and
-    Machines](https://datasets-benchmarks-proceedings.neurips.cc/paper/2021/hash/d09bf41544a3365a46c9077ebb5e35c3-Abstract-round1.html).
-11. Bardes, A. et al. (2024). [V-JEPA: Latent Video
-    Prediction](https://openreview.net/forum?id=WFYbBOEOtv).
-12. Apps, R. & Garwicz, M. (2005). [Anatomical and Physiological Foundations
-    of Cerebellar Information
-    Processing](https://doi.org/10.1038/nrn1646).
-13. Bienenstock, E. L., Cooper, L. N. & Munro, P. W. (1982). [Theory for the
-    Development of Neuron Selectivity: Orientation Specificity and Binocular
-    Interaction in Visual
-    Cortex](https://doi.org/10.1523/JNEUROSCI.02-01-00032.1982).
-14. Munteanu, C. et al. (2025). [Hydrogen Sulfide
-    (H2S- or H2Sn-Polysulfides) in Synaptic Plasticity: Modulation of NMDA
-    Receptors and Neurotransmitter Release in Learning and
-    Memory](https://doi.org/10.3390/ijms26073131).
-15. Turrigiano, G. G. (2008). [The Self-Tuning Neuron: Synaptic Scaling of
-    Excitatory Synapses](https://doi.org/10.1016/j.cell.2008.10.008).
-16. Grubb, M. S. & Burrone, J. (2010). [Activity-Dependent Relocation of the
-    Axon Initial Segment Fine-Tunes Neuronal
-    Excitability](https://doi.org/10.1038/nature09160).
-17. Joseph, A. & Turrigiano, G. G. (2017). [All for One But Not One for All:
-    Excitatory Synaptic Scaling and Intrinsic Excitability Are Coregulated by
-    CaMKIV, Whereas Inhibitory Synaptic Scaling Is Under Independent
-    Control](https://www.jneurosci.org/content/37/28/6778).
-18. LeCun, Y. et al. (1989). [Backpropagation Applied to Handwritten Zip Code
-    Recognition](https://doi.org/10.1162/neco.1989.1.4.541).
-19. Rao, R. P. N. & Ballard, D. H. (1999). [Predictive coding in the visual
-    cortex: a functional interpretation of some extra-classical receptive-field
-    effects](https://doi.org/10.1038/4580).
+1. LeCun, Y. (2022). [A Path Towards Autonomous Machine Intelligence](https://openreview.net/forum?id=BZ5a1r-kVsf).
+2. Assran, M. et al. (2023). [Self-Supervised Learning from Images with a Joint-Embedding Predictive Architecture](https://arxiv.org/abs/2301.08243).
+3. Lillicrap, T. P. et al. (2016). [Random Synaptic Feedback Weights Support Error Backpropagation for Deep Learning](https://www.nature.com/articles/ncomms13276).
+4. Frémaux, N. & Gerstner, W. (2016). [Neuromodulated Spike-Timing-Dependent Plasticity, and Theory of Three-Factor Learning Rules](https://doi.org/10.3389/fncir.2015.00085).
+5. Gerstner, W. et al. (2018). [Eligibility Traces and Plasticity on Behavioral Time Scales](https://doi.org/10.3389/fncir.2018.00053).
+6. Pignatelli, M. & Bonci, A. (2015). [Role of Dopamine Neurons in Reward and Aversion](https://doi.org/10.1016/j.neuron.2015.04.015).
+7. Li, S. et al. (2017). [Activity-Dependent Sulfhydration Signal Controls NMDA-Receptor-Dependent Synaptic Plasticity](https://doi.org/10.1089/ars.2016.6936).
+8. Giovinazzo, D. et al. (2021). [Hydrogen Sulfide Is Neuroprotective in Alzheimer's Disease](https://doi.org/10.1073/pnas.2017225118).
+9. Schmidt, H. (2012). [Three Functional Facets of Calbindin D-28k](https://pmc.ncbi.nlm.nih.gov/articles/PMC3304297/).
+10. Bear, D. M. et al. (2021). [Physion: Evaluating Physical Prediction from Vision in Humans and Machines](https://datasets-benchmarks-proceedings.neurips.cc/paper/2021/hash/d09bf41544a3365a46c9077ebb5e35c3-Abstract-round1.html).
+11. Bardes, A. et al. (2024). [V-JEPA: Latent Video Prediction](https://openreview.net/forum?id=WFYbBOEOtv).
+12. Apps, R. & Garwicz, M. (2005). [Anatomical and Physiological Foundations of Cerebellar Information Processing](https://doi.org/10.1038/nrn1646).
+13. Bienenstock, E. L., Cooper, L. N. & Munro, P. W. (1982). [Theory for the Development of Neuron Selectivity: Orientation Specificity and Binocular Interaction in Visual Cortex](https://doi.org/10.1523/JNEUROSCI.02-01-00032.1982).
+14. Munteanu, C. et al. (2025). [Hydrogen Sulfide (H2S- or H2Sn-Polysulfides) in Synaptic Plasticity: Modulation of NMDA Receptors and Neurotransmitter Release in Learning and Memory](https://doi.org/10.3390/ijms26073131).
+15. Turrigiano, G. G. (2008). [The Self-Tuning Neuron: Synaptic Scaling of Excitatory Synapses](https://doi.org/10.1016/j.cell.2008.10.008).
+16. Grubb, M. S. & Burrone, J. (2010). [Activity-Dependent Relocation of the Axon Initial Segment Fine-Tunes Neuronal Excitability](https://doi.org/10.1038/nature09160).
+17. Joseph, A. & Turrigiano, G. G. (2017). [All for One But Not One for All: Excitatory Synaptic Scaling and Intrinsic Excitability Are Coregulated by CaMKIV, Whereas Inhibitory Synaptic Scaling Is Under Independent Control](https://www.jneurosci.org/content/37/28/6778).
+18. LeCun, Y. et al. (1989). [Backpropagation Applied to Handwritten Zip Code Recognition](https://doi.org/10.1162/neco.1989.1.4.541).
+19. Rao, R. P. N. & Ballard, D. H. (1999). [Predictive coding in the visual cortex: a functional interpretation of some extra-classical receptive-field effects](https://doi.org/10.1038/4580).
+20. Van Vreeswijk, C. & Sompolinsky, H. (1996). [Chaos in neuronal networks with balanced excitatory and inhibitory activity](https://doi.org/10.1126/science.274.5293.1724).

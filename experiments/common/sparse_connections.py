@@ -708,10 +708,27 @@ def integrate_sparse_layer(
     *,
     edge_sign: Tensor | None = None,
     source_sign: Tensor | None = None,
+    conductance_mode: bool = False,
+    leak_conductance: float = 1.0,
+    resting_potential: float | Tensor = 0.0,
+    excitatory_reversal: float = 1.0,
+    inhibitory_reversal: float = -1.0,
 ) -> tuple[Tensor, Tensor]:
     """Return signed whole-neuron soma drive u_j and per-edge dendritic contribution q_ij."""
     contribution = layer.edge_contribution(source)
     sign = layer.edge_sign(source_sign) if edge_sign is None else edge_sign
+    if conductance_mode:
+        reversal = torch.where(
+            sign > 0,
+            contribution.new_full((), excitatory_reversal),
+            contribution.new_full((), inhibitory_reversal),
+        )
+        g_sum = layer.sum_by_target(contribution)
+        g_e_sum = layer.sum_by_target(contribution * reversal)
+        u = (leak_conductance * resting_potential + g_e_sum) / (
+            leak_conductance + g_sum
+        ).clamp_min(1e-12)
+        return u, contribution
     return layer.sum_by_target(sign * contribution), contribution
 
 
@@ -724,6 +741,11 @@ def forward_sparse_layer(
     edge_sign: Tensor | None = None,
     source_sign: Tensor | None = None,
     wta_neighbor_mask: Tensor | None = None,
+    conductance_mode: bool = False,
+    leak_conductance: float = 1.0,
+    resting_potential: float | Tensor = 0.0,
+    excitatory_reversal: float = 1.0,
+    inhibitory_reversal: float = -1.0,
 ) -> tuple[Tensor, Tensor, Tensor]:
     """Forward pass y_j = a_j * ReLU(u_j - theta_j), returning (target, active, contribution)."""
     integrated, contribution = integrate_sparse_layer(
@@ -731,6 +753,11 @@ def forward_sparse_layer(
         source,
         edge_sign=edge_sign,
         source_sign=source_sign,
+        conductance_mode=conductance_mode,
+        leak_conductance=leak_conductance,
+        resting_potential=resting_potential,
+        excitatory_reversal=excitatory_reversal,
+        inhibitory_reversal=inhibitory_reversal,
     )
     if ais_threshold is not None:
         activated = torch.relu(integrated - ais_threshold)

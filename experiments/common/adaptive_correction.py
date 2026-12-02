@@ -169,6 +169,7 @@ def update_bcm_activity(
     regulate_somatic_ais: bool = False,
     threshold_drift_gain: float = 0.1,
     upper_rel_clamp: float = 2.0,
+    inhibitory_inputs: bool = False,
 ) -> None:
     """Update fast and slow squared-activity EMAs and modulate per-neuron BCM homeostasis."""
     squared_output = recorded_target.square()
@@ -203,15 +204,12 @@ def update_bcm_activity(
             * bias_proportional_gain
             * rel_err.clamp(-1.0, upper_rel_clamp)
         )
-        if (
-            regulate_somatic_ais
-            and ais_threshold is not None
-            and torch.any(ais_threshold > 0)
-        ):
+        if regulate_somatic_ais and ais_threshold is not None:
             ais_threshold.add_(bias_drift).clamp_min_(0.0)
         else:
+            drift = -bias_drift if inhibitory_inputs else bias_drift
             layer.as_target_grid(layer.bias).add_(
-                layer.broadcast_from_target(bias_drift)
+                layer.broadcast_from_target(drift)
             ).clamp_min_(0.0)
 
 
@@ -268,6 +266,12 @@ def backout_sparse_layer(
     normalization_mode: str = "target_nlms",
     advance_cycle: bool = False,
     compute_source_correction: bool = True,
+    lock_inhibitory_bias: bool = False,
+    conductance_mode: bool = False,
+    leak_conductance: float = 1.0,
+    resting_potential: float | Tensor = 0.0,
+    excitatory_reversal: float = 1.0,
+    inhibitory_reversal: float = -1.0,
 ) -> Tensor:
     """Update sparse layer biases and weights locally and compute requested source corrections."""
     src_at_edges = source[layer.source_index]
@@ -288,10 +292,34 @@ def backout_sparse_layer(
         else target_correction
     )
     edge_sign = layer.edge_sign(source_sign)
+    if conductance_mode:
+        from experiments.common.sparse_connections import integrate_sparse_layer
+
+        u_j, g_ij = integrate_sparse_layer(
+            layer,
+            source,
+            edge_sign=edge_sign,
+            conductance_mode=True,
+            leak_conductance=leak_conductance,
+            resting_potential=resting_potential,
+            excitatory_reversal=excitatory_reversal,
+            inhibitory_reversal=inhibitory_reversal,
+        )
+        g_sum = layer.sum_by_target(g_ij)
+        reversal = torch.where(
+            edge_sign > 0,
+            source.new_full((), excitatory_reversal),
+            source.new_full((), inhibitory_reversal),
+        )
+        u_at_edge = u_j[layer.target_index]
+        denom_at_edge = (leak_conductance + g_sum[layer.target_index]).clamp_min(1e-12)
+        effective_edge_sign = (reversal - u_at_edge) / denom_at_edge
+    else:
+        effective_edge_sign = edge_sign
 
     src_g = layer.as_target_grid(src_at_edges)
     act_g = layer.as_target_grid(recorded_active)
-    sign_g = layer.as_target_grid(edge_sign)
+    sign_g = layer.as_target_grid(effective_edge_sign)
     drive_g = layer.broadcast_from_target(drive_correction)
 
     if normalization_mode == "layer_density":
@@ -330,10 +358,20 @@ def backout_sparse_layer(
         if bias_proportional_gain > 0
         else 1.0
     )
-    deltas = controller.update(norm_assigned_g, proportional_scale=prop_scale_g)
+    if lock_inhibitory_bias:
+        exc_mask = edge_sign > 0
+        exc_mask_g = layer.as_target_grid(exc_mask)
+        deltas = controller.update(
+            norm_assigned_g * exc_mask_g, proportional_scale=prop_scale_g
+        )
+        deltas = deltas * exc_mask
+    else:
+        deltas = controller.update(norm_assigned_g, proportional_scale=prop_scale_g)
     if advance_cycle:
         controller.advance_cycle()
     layer.bias.sub_(deltas).clamp_min_(0.0)
+    if lock_inhibitory_bias:
+        layer.bias.masked_fill_(~(edge_sign > 0), 0.0)
 
     final_active = (
         recorded_active
@@ -365,6 +403,17 @@ def backout_sparse_layer(
     if not compute_source_correction:
         return torch.zeros_like(source)
 
+    return _scatter_source_credit(layer, source, drive_g, act_g, assigned_g)
+
+
+def _scatter_source_credit(
+    layer: SparseConnectionLayer,
+    source: Tensor,
+    drive_g: Tensor,
+    act_g: Tensor,
+    assigned_g: Tensor,
+) -> Tensor:
+    """Propagate weighted target requests back to active source neurons without mutating weights."""
     source_correction_sum = torch.zeros_like(source)
     active_error_weight_sum = torch.zeros_like(source)
     has_error = ((drive_g.abs() > 1e-6) & act_g).view(-1).to(source.dtype)
@@ -379,3 +428,34 @@ def backout_sparse_layer(
     )
     mean_w = max(float(valid_w.mean().item()), 1e-6)
     return (source_correction_sum / (active_error_weight_sum + mean_w)) * (source > 0)
+
+
+def backout_source_credit(
+    layer: SparseConnectionLayer,
+    source: Tensor,
+    target_correction: Tensor,
+    *,
+    neuron_weight: Tensor | None = None,
+    source_sign: Tensor | None = None,
+    eligibility_mode: str = "dendritic",
+) -> Tensor:
+    """Compute read-only source credit through `layer` without modifying weights, biases, or PI traces."""
+    if eligibility_mode == "source":
+        recorded_active = source[layer.source_index] > 0
+        if layer.valid_mask is not None:
+            recorded_active = recorded_active & layer.valid_mask
+    else:
+        recorded_active = layer.edge_contribution(source) > 0
+    if not torch.any(recorded_active):
+        return torch.zeros_like(source)
+
+    drive_correction = (
+        target_correction / neuron_weight.clamp_min(1e-12)
+        if neuron_weight is not None
+        else target_correction
+    )
+    act_g = layer.as_target_grid(recorded_active)
+    sign_g = layer.as_target_grid(layer.edge_sign(source_sign))
+    drive_g = layer.broadcast_from_target(drive_correction)
+    assigned_g = sign_g * drive_g * act_g
+    return _scatter_source_credit(layer, source, drive_g, act_g, assigned_g)

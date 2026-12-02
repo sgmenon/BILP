@@ -195,6 +195,10 @@ class DeepMovingDotPredictor:
         minimum_dendritic_gain_ratio: float = 0.25,
         maximum_dendritic_gain_ratio: float = 4.0,
         plasticity_replay_signal: str = "requested",
+        lock_inhibitory_bias: bool = False,
+        conductance_mode: bool = False,
+        reversal_scale: float = 1.0,
+        leak_conductance: float = 1.0,
     ) -> None:
         if hidden_layer_count < 1:
             raise ValueError("At least one hidden layer is required")
@@ -204,6 +208,10 @@ class DeepMovingDotPredictor:
             raise ValueError("Hidden size must be positive")
         if plasticity_replay_signal not in {"requested", "applied"}:
             raise ValueError("plasticity_replay_signal must be requested or applied")
+        if reversal_scale <= 0:
+            raise ValueError("reversal_scale must be positive")
+        if leak_conductance < 0:
+            raise ValueError("leak_conductance must be nonnegative")
         if output_connectivity_fraction is not None and not (
             0 < output_connectivity_fraction <= 1
         ):
@@ -330,6 +338,10 @@ class DeepMovingDotPredictor:
         self.update_hidden = update_hidden
         self.ais_activity_homeostasis = ais_activity_homeostasis
         self.plasticity_replay_signal = plasticity_replay_signal
+        self.lock_inhibitory_bias = lock_inhibitory_bias
+        self.conductance_mode = conductance_mode
+        self.reversal_scale = reversal_scale
+        self.leak_conductance = leak_conductance
         self.recent_activity_gain = 1e-3
         self.sliding_threshold_gain = sliding_threshold_gain
         self.minimum_ais_gain_ratio = minimum_ais_gain_ratio
@@ -470,6 +482,8 @@ class DeepMovingDotPredictor:
             torch.ones(layer.edge_count) for layer in self.layers
         ]
         self.initial_weight = [layer.weight.clone() for layer in self.layers]
+        if self.lock_inhibitory_bias:
+            self._zero_inhibitory_biases()
         self.initial_bias = [layer.bias.clone() for layer in self.layers]
 
         controller_arguments = {
@@ -1141,6 +1155,14 @@ class DeepMovingDotPredictor:
         self.initial_bias = [bias.to(self.device) for bias in self.initial_bias]
         return self
 
+    def _zero_inhibitory_biases(self, layer_index: int | None = None) -> None:
+        """Keep inhibitory (GABA_A) dendritic biases fixed at zero."""
+        indices = range(len(self.layers)) if layer_index is None else (layer_index,)
+        for idx in indices:
+            inh_mask = ~(self._edge_sign(idx) > 0)
+            if torch.any(inh_mask):
+                self.layers[idx].bias.masked_fill_(inh_mask, 0.0)
+
     def _edge_sign(self, layer_index: int) -> Tensor:
         layer = self.layers[layer_index]
         if getattr(layer, "has_feedback", False):
@@ -1151,6 +1173,24 @@ class DeepMovingDotPredictor:
             return self.output_source_sign[layer.source_index]
         return self.hidden_output_sign[layer_index - 1][layer.source_index]
 
+    def _effective_edge_sign(self, layer_index: int, source: Tensor) -> Tensor:
+        """Return signed drive sensitivity (+1/-1 current-based or (E_i - u_j)/(g_L + sum g) conductance-based)."""
+        edge_sign = self._edge_sign(layer_index)
+        if not getattr(self, "conductance_mode", False):
+            return edge_sign
+        layer = self.layers[layer_index]
+        u_j, g_ij = self._integrated_drive(layer_index, source)
+        g_sum = layer.sum_by_target(g_ij)
+        reversal_scale = getattr(self, "reversal_scale", 1.0)
+        leak = getattr(self, "leak_conductance", 1.0)
+        reversal = torch.where(
+            edge_sign > 0,
+            source.new_full((), reversal_scale),
+            source.new_full((), -reversal_scale),
+        )
+        denom = (leak + g_sum[layer.target_index]).clamp_min(1e-12)
+        return (reversal - u_j[layer.target_index]) / denom
+
     def _forward_layer(
         self,
         layer_index: int,
@@ -1158,12 +1198,19 @@ class DeepMovingDotPredictor:
     ) -> tuple[Tensor, Tensor, Tensor]:
         if not hasattr(self, "ais_threshold"):
             self._ensure_ais_state()
+        conductance_mode = getattr(self, "conductance_mode", False)
+        reversal_scale = getattr(self, "reversal_scale", 1.0)
+        leak = getattr(self, "leak_conductance", 1.0)
         return forward_sparse_layer(
             self.layers[layer_index],
             source,
             ais_threshold=self.ais_threshold[layer_index],
             neuron_weight=self.neuron_weight[layer_index],
             edge_sign=self._edge_sign(layer_index),
+            conductance_mode=conductance_mode,
+            leak_conductance=leak,
+            excitatory_reversal=reversal_scale,
+            inhibitory_reversal=-reversal_scale,
         )
 
     def _integrated_drive(
@@ -1172,10 +1219,17 @@ class DeepMovingDotPredictor:
         source: Tensor,
     ) -> tuple[Tensor, Tensor]:
         """Return signed whole-neuron drive and per-edge dendritic contribution."""
+        conductance_mode = getattr(self, "conductance_mode", False)
+        reversal_scale = getattr(self, "reversal_scale", 1.0)
+        leak = getattr(self, "leak_conductance", 1.0)
         return integrate_sparse_layer(
             self.layers[layer_index],
             source,
             edge_sign=self._edge_sign(layer_index),
+            conductance_mode=conductance_mode,
+            leak_conductance=leak,
+            excitatory_reversal=reversal_scale,
+            inhibitory_reversal=-reversal_scale,
         )
 
     def _sensory_first_raw(
@@ -1510,6 +1564,8 @@ class DeepMovingDotPredictor:
                 sample_sources,
                 quantile,
             )
+            if getattr(self, "lock_inhibitory_bias", False):
+                self._zero_inhibitory_biases(layer_index)
             scale_fan_in = layer_index not in {0, self.output_layer_index}
             _, mean_fan_in = layer.normalize_active_fan_in(
                 source_samples,
@@ -1517,6 +1573,8 @@ class DeepMovingDotPredictor:
             )
             if getattr(layer, "has_feedback", False):
                 layer.balance_feedback(source_samples)
+            if getattr(self, "lock_inhibitory_bias", False):
+                self._zero_inhibitory_biases(layer_index)
             self.initial_weight[layer_index] = layer.weight.clone()
             self.initial_bias[layer_index] = layer.bias.clone()
             self._calibrate_bcm_activity(
@@ -1542,6 +1600,8 @@ class DeepMovingDotPredictor:
             )
             edge_sign = self._edge_sign(layer_index)
             scale = layer.normalize_inhibitory_balance(source_samples, edge_sign)
+            if getattr(self, "lock_inhibitory_bias", False):
+                self._zero_inhibitory_biases(layer_index)
             self.initial_weight[layer_index] = layer.weight.clone()
             self.initial_bias[layer_index] = layer.bias.clone()
             self._calibrate_bcm_activity(layer_index, source_samples)
@@ -1668,7 +1728,8 @@ class DeepMovingDotPredictor:
             self.corrected_edges[layer_index] |= recorded_active & (
                 target_correction[layer.target_index].abs() > 1e-8
             )
-        edge_sign = self._edge_sign(layer_index)
+        raw_edge_sign = self._edge_sign(layer_index)
+        edge_sign = self._effective_edge_sign(layer_index, source)
         self._ensure_bcm_state()
         neuron_bias_gain = self.neuron_bias_proportional_gain[layer_index]
         neuron_weight = self.neuron_weight[layer_index]
@@ -1708,12 +1769,26 @@ class DeepMovingDotPredictor:
                 )
             else:
                 proportional_scale = 1.0
-            ordinary_bias_update = self.bias_controllers[layer_index].update(
-                edge_correction,
-                proportional_scale=proportional_scale,
-            )
-            layer.bias.sub_(ordinary_bias_update)
-            layer.bias.clamp_(min=0.0)
+            lock_inh = getattr(self, "lock_inhibitory_bias", False)
+            if lock_inh:
+                exc_mask = raw_edge_sign > 0
+                ordinary_bias_update = (
+                    self.bias_controllers[layer_index].update(
+                        edge_correction * exc_mask,
+                        proportional_scale=proportional_scale,
+                    )
+                    * exc_mask
+                )
+                layer.bias.sub_(ordinary_bias_update)
+                layer.bias.clamp_(min=0.0)
+                layer.bias.masked_fill_(~exc_mask, 0.0)
+            else:
+                ordinary_bias_update = self.bias_controllers[layer_index].update(
+                    edge_correction,
+                    proportional_scale=proportional_scale,
+                )
+                layer.bias.sub_(ordinary_bias_update)
+                layer.bias.clamp_(min=0.0)
 
         final_active = (layer.edge_contribution(source) > 0) & recorded_active
         dendritic_weight_gain = self.neuron_dendritic_weight_gain[layer_index]
@@ -1778,7 +1853,7 @@ class DeepMovingDotPredictor:
         ).flatten()
         output_edge_correction = (
             hidden_output_correction[output_layer.target_index]
-            * self._edge_sign(output_index)
+            * self._effective_edge_sign(output_index, last_source)
             * record.edge_active[output_index]
         )
         hidden_correction_sum = last_source.new_zeros(output_layer.source_count)
@@ -2198,6 +2273,10 @@ def run_online_experiment(
     minimum_weight: float = 1e-4,
     trajectory_frame_count: int = 10,
     normalize_hidden_active_fan_in: bool = True,
+    lock_inhibitory_bias: bool = False,
+    conductance_mode: bool = False,
+    reversal_scale: float = 1.0,
+    leak_conductance: float = 1.0,
 ) -> tuple[
     DeepMovingDotPredictor,
     list[tuple[int, float, float, int]],
@@ -2219,6 +2298,10 @@ def run_online_experiment(
         minimum_weight=minimum_weight,
         update_hidden=update_hidden,
         ais_activity_homeostasis=True,
+        lock_inhibitory_bias=lock_inhibitory_bias,
+        conductance_mode=conductance_mode,
+        reversal_scale=reversal_scale,
+        leak_conductance=leak_conductance,
     )
     generator = torch.Generator().manual_seed(seed + 1)
     if normalize_hidden_active_fan_in:
@@ -2316,6 +2399,29 @@ def main() -> None:
     parser.add_argument("--minimum-activity-rate", type=float, default=0.001)
     parser.add_argument("--minimum-weight", type=float, default=1e-3)
     parser.add_argument("--freeze-hidden", action="store_true")
+    parser.add_argument("--seed", type=int, default=11)
+    parser.add_argument(
+        "--lock-inhibitory-bias",
+        action="store_true",
+        help="keep inhibitory (GABA_A) dendritic biases fixed at zero",
+    )
+    parser.add_argument(
+        "--conductance-mode",
+        action="store_true",
+        help="use Eq. 3.1 conductance-based somatic integration",
+    )
+    parser.add_argument(
+        "--reversal-scale",
+        type=float,
+        default=1.0,
+        help="excitatory (+scale) / inhibitory (-scale) reversal potential scale",
+    )
+    parser.add_argument(
+        "--leak-conductance",
+        type=float,
+        default=1.0,
+        help="somatic leak conductance g_L in conductance mode",
+    )
     parser.add_argument(
         "--no-normalize-hidden-active-fan-in",
         action="store_true",
@@ -2325,6 +2431,7 @@ def main() -> None:
 
     started = perf_counter()
     model, history = run_online_experiment(
+        seed=args.seed,
         observations=args.observations,
         hidden_size=args.hidden_size,
         hidden_layer_count=args.hidden_layers,
@@ -2342,6 +2449,10 @@ def main() -> None:
         minimum_activity_rate=args.minimum_activity_rate,
         minimum_weight=args.minimum_weight,
         normalize_hidden_active_fan_in=(not args.no_normalize_hidden_active_fan_in),
+        lock_inhibitory_bias=args.lock_inhibitory_bias,
+        conductance_mode=args.conductance_mode,
+        reversal_scale=args.reversal_scale,
+        leak_conductance=args.leak_conductance,
     )
     elapsed = perf_counter() - started
     mse, persistence_mse, accuracy = evaluation_metrics(model)

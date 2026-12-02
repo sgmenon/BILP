@@ -1,4 +1,4 @@
-"""Unit and integration tests for 16x16 Pong, oriented V1 lines, and direct feedback."""
+"""Unit and integration tests for 16x16 Pong, physics simulator, and collicular/cerebellar control."""
 
 from __future__ import annotations
 
@@ -13,6 +13,8 @@ def test_pong_env_walls_hit_and_miss() -> None:
     info = env.reset(randomize=False)
     assert info.frame.shape == (16, 16)
     assert env.paddle_x == 6
+    assert info.score == 0
+    assert info.misses == 0
 
     # Paddle stays clamped inside walls
     for _ in range(20):
@@ -23,31 +25,90 @@ def test_pong_env_walls_hit_and_miss() -> None:
     assert env.paddle_x == env.max_x - env.paddle_width + 1
 
 
+def test_pong_env_physics_inertia_wall_damping_and_score() -> None:
+    # 1. Kinematic mode tracks cumulative score/misses and pre-respawn impact_error
+    kin = Pong16x16(grid_size=16, paddle_width=4, physics=False, seed=3)
+    kin.reset(randomize=False)
+    kin.paddle_x = 1
+    kin.ball_x = 12
+    kin.ball_y = 14
+    kin.ball_vx = 1
+    kin.ball_vy = 1
+    miss_info = kin.step(0)
+    assert miss_info.miss is True
+    assert miss_info.misses == 1
+    assert miss_info.score == 0
+    # Captured before respawn: ball landed at x=13 vs paddle_center=2.5 -> +10.5
+    assert miss_info.impact_error == 10.5
+
+    # 2. Physics mode has paddle inertia (continues sliding after action returns to 0)
+    phys = Pong16x16(grid_size=16, paddle_width=4, physics=True, seed=5)
+    phys.reset(randomize=False)
+    px0 = phys.paddle_xf
+    for _ in range(3):
+        phys.step(1)
+    px_after_push = phys.paddle_xf
+    vx_after_push = phys.paddle_vx
+    assert px_after_push > px0
+    assert vx_after_push > 0.0
+    coast = phys.step(0)
+    assert phys.paddle_xf > px_after_push
+    assert coast.paddle_vx > 0.0
+
+    # 3. Damped wall bounce eliminates corner-parking cycles and keeps wobble-free integer steps
+    assert Pong16x16().paddle_width == 2
+    loop_test = Pong16x16(
+        grid_size=16, paddle_width=2, physics=True, wall_damp_ticks=1, seed=11
+    )
+    loop_test.reset(randomize=False)
+    loop_test.paddle_x = 1
+    loop_test.paddle_xf = 1.0
+    loop_test.paddle_vx = 0.0
+    loop_test.ball_x = 1
+    loop_test.ball_y = 14
+    loop_test.ball_vx = -1
+    loop_test.ball_vy = 1
+    max_rally = 0
+    for _ in range(200):
+        step_info = loop_test.step(0)
+        assert loop_test.ball_vxf == float(loop_test.ball_vx)
+        assert loop_test.ball_vyf == float(loop_test.ball_vy)
+        max_rally = max(max_rally, loop_test.rally)
+        if step_info.miss:
+            break
+    assert step_info.miss is True
+    assert max_rally <= 2
+
+    # 4. Physics mode does not stall near paddle row across 500 continuous steps
+    phys.reset(randomize=True)
+    events = 0
+    for s in range(500):
+        step_info = phys.step((s % 3) - 1)
+        if step_info.hit or step_info.miss:
+            events += 1
+    assert events >= 15
+
+
 def test_v1_microcolumn_line_masks_are_local_and_unshared() -> None:
     mask = build_v1_line_mask(
         grid_size=16, num_orientations=8, patch_radius=2, line_half_width=0.65
     )
     mat = mask.view(16 * 16 * 8, 16 * 16)
 
-    # Center pixel (8, 8): index 8 * 16 + 8
     center_pix = 8 * 16 + 8
-    # Channel 0 is horizontal (theta=0 -> dy=0): should connect strictly to (8, 6..10)
     ch0_weights = mat[center_pix * 8 + 0].view(16, 16)
     assert int(ch0_weights.sum().item()) == 5
     assert ch0_weights[8, 6:11].all()
 
-    # Channel 4 is vertical (theta=pi/2 -> dx=0): should connect strictly to (6..10, 8)
     ch4_weights = mat[center_pix * 8 + 4].view(16, 16)
     assert int(ch4_weights.sum().item()) == 5
     assert ch4_weights[6:11, 8].all()
 
-    # No weight sharing across spatial locations in network (4 input streams: pos/neg/vel_on/vel_off)
     model = DirectFeedbackV1CerebellarPong(grid_size=16, v1_orientations=8, seed=3)
     assert model.v1.target_count == 16 * 16 * 8
     assert model.v1.source_count == 4 * 16 * 16
     assert model.v1.edge_count == 4 * int(mask.sum().item())
 
-    # Random local 5x5 patch control preserves exact fan-in and edge count for A/B testing
     random_model = DirectFeedbackV1CerebellarPong(
         grid_size=16, v1_orientations=8, v1_mask_mode="random", seed=3
     )
@@ -56,68 +117,71 @@ def test_v1_microcolumn_line_masks_are_local_and_unshared() -> None:
 
 def test_direct_subtractive_feedback_and_motor_learning() -> None:
     torch.set_grad_enabled(False)
-    model = DirectFeedbackV1CerebellarPong(
-        grid_size=16, v1_orientations=8, granule_side=24, purkinje_side=12, seed=42
+
+    # 1. Default sensorimotor bridge mode (use_cerebellum=False): L_sm is 100% inhibitory onto tonic L_motor
+    sm_model = DirectFeedbackV1CerebellarPong(
+        grid_size=16, v1_orientations=8, sm_side=12, use_cerebellum=False, seed=42
     )
+    assert sm_model.sm_output_sign.max() == -1.0
+    assert sm_model.sm_source_size == sm_model.v1_2_size
     env = Pong16x16(seed=42)
     frames = [env.step(0).frame for _ in range(40)]
-    model.calibrate(frames)
+    sm_model.calibrate(frames)
+    assert sm_model.v1_pred.target_count == 2 * 16 * 16
+    assert sm_model.l_motor.target_count == 2
 
-    # Paired non-negative ON/OFF residual channels per pixel (2 * 256 = 512)
-    assert model.v1_pred.target_count == 2 * 16 * 16
-    assert model.l_motor.target_count == 2
-
-    # Run brief online training with pure scalar hit/miss rewards and verify V1 prediction improves vs persistence
     train_env = Pong16x16(seed=101)
     info = train_env.reset(randomize=True)
-    model.reset_state()
+    sm_model.reset_state()
     playfield_mask = torch.zeros(16, 16, dtype=torch.bool)
     playfield_mask[1:15, 1:15] = True
     int_mask = playfield_mask.flatten()
     early_in_mses: list[float] = []
     late_in_mses: list[float] = []
-    prev_reward = 0.0
-    prev_action = 0
     for step in range(1500):
-        rec = model.forward(info.frame)
-        model.correct(rec, reward=prev_reward, done=False, prev_action=prev_action)
+        rec = sm_model.forward(info.frame)
+        sm_model.correct(rec)
         if rec.has_prev_step:
             int_mse = float(rec.signed_input_error[int_mask].square().mean().item())
             if 50 <= step < 250:
                 early_in_mses.append(int_mse)
             elif step >= 1300:
                 late_in_mses.append(int_mse)
-        act = model.select_action(
+        act = sm_model.select_action(
             rec.motor_out, explore_prob=0.15, generator=train_env.generator
         )
         info = train_env.step(act)
-        if info.hit:
-            prev_reward = 1.0
-            prev_action = act
-        elif info.miss:
-            model.correct_terminal(rec, reward=-1.0, action=act)
-            model.reset_state()
-            prev_reward = 0.0
-            prev_action = 0
-        else:
-            prev_reward = 0.0
-            prev_action = act
+        if info.hit or info.miss:
+            sm_model.correct_impact(
+                rec, hit=info.hit, miss=info.miss, impact_error=info.impact_error
+            )
+            if info.miss:
+                sm_model.reset_state()
 
     assert sum(late_in_mses) / len(late_in_mses) < sum(early_in_mses) / len(
         early_in_mses
     )
+
+    # 2. Cerebellar mode (use_cerebellum=True): excitatory L_sm -> Lg -> Lp -> tonic DCN + dopamine
+    model = DirectFeedbackV1CerebellarPong(
+        grid_size=16,
+        v1_orientations=8,
+        sm_side=12,
+        granule_side=24,
+        purkinje_side=12,
+        use_cerebellum=True,
+        seed=42,
+    )
+    assert model.sm_output_sign.max() == 1.0
+    model.calibrate(frames)
     assert model.lg_value.target_count == 2
 
-    # Verify eligibility-gated dopamine lock (+1.0) and rollback (-1.0) on Lp/L_motor,
-    # sparing V1, Lg, and inactive synapses
     v1_w_before = model.v1_2.weight.clone()
     lg_w_before = model.lg.weight.clone()
     motor_w_locked = model.l_motor.weight.clone()
-    lp_b_locked = model.lp.bias.clone()
     lp_kp_locked = model.neuron_kp_w[4].clone()
     model.apply_dopamine(1.0, use_eligibility=False)
 
-    # Mark only a subset of Lp neurons eligible
     model.elig_lg.fill_(1.0)
     model.elig_lp.zero_()
     model.elig_lp[:10].fill_(1.0)
@@ -129,7 +193,6 @@ def test_direct_subtractive_feedback_and_motor_learning() -> None:
     model.v1_2.weight.add_(0.123)
     model.lg.weight.add_(0.05)
 
-    # Eligibility-gated rollback (-1.0) restores eligible synapses/neurons while sparing inactive ones + V1 & Lg
     model.apply_dopamine(-1.0, use_eligibility=True)
     active_motor_edges = model.l_motor.source_index < 10
     assert torch.allclose(
@@ -157,20 +220,148 @@ def test_pong_save_load_and_variable_speed(tmp_path) -> None:
         assert env2.min_y <= info.ball_y < env2.paddle_y
     assert 2 in speeds
 
+    for use_cb in (False, True):
+        model = DirectFeedbackV1CerebellarPong(
+            grid_size=16,
+            v1_orientations=8,
+            sm_side=12,
+            sm_channels=2,
+            granule_side=24,
+            purkinje_side=12,
+            use_cerebellum=use_cb,
+            seed=5,
+        )
+        model.calibrate([env2.step(0).frame for _ in range(20)])
+        save_path = model.save(tmp_path / f"pong_test_cb_{int(use_cb)}.pt")
+        loaded = DirectFeedbackV1CerebellarPong.load(save_path)
+        frame = env2.step(1).frame
+        model.reset_state()
+        loaded.reset_state()
+        assert torch.allclose(
+            model.forward(frame).motor_out, loaded.forward(frame).motor_out
+        )
+        for idx in model.dopamine_layer_indices:
+            assert torch.allclose(loaded.anchor_weights[idx], model.anchor_weights[idx])
+            assert torch.allclose(loaded.anchor_biases[idx], model.anchor_biases[idx])
+            assert torch.allclose(
+                loaded.anchor_integrals[idx], model.anchor_integrals[idx]
+            )
+            assert torch.allclose(loaded.anchor_kp_w[idx], model.anchor_kp_w[idx])
+
+
+def test_pong_global_v1_2_save_load(tmp_path) -> None:
+    torch.set_grad_enabled(False)
+    env = Pong16x16(grid_size=16, paddle_width=2, physics=False, seed=9)
+    for s in range(500):
+        step_info = env.step((s % 3) - 1)
+        assert env.min_x <= step_info.ball_x <= env.max_x
+        assert env.min_y <= step_info.ball_y < env.paddle_y
+
     model = DirectFeedbackV1CerebellarPong(
-        grid_size=16, v1_orientations=8, granule_side=24, purkinje_side=12, seed=5
+        grid_size=16,
+        v1_orientations=8,
+        v1_2_size=128,
+        v1_2_mode="global",
+        sm_side=8,
+        use_cerebellum=False,
+        seed=13,
     )
-    model.calibrate([env2.step(0).frame for _ in range(20)])
-    save_path = model.save(tmp_path / "pong_test.pt")
+    assert model.v1_2.target_count == 128
+    assert model.v1_pred.edge_count == 128 * 2 * 16 * 16
+    model.calibrate([env.step(0).frame for _ in range(30)])
+    rec = model.forward(env.step(1).frame)
+    model.correct(rec)
+    model.correct_impact(rec, hit=False, miss=True, impact_error=3.0)
+    save_path = model.save(tmp_path / "pong_global_test.pt")
     loaded = DirectFeedbackV1CerebellarPong.load(save_path)
-    frame = env2.step(1).frame
-    model.reset_state()
-    loaded.reset_state()
-    assert torch.allclose(
-        model.forward(frame).motor_out, loaded.forward(frame).motor_out
+    assert loaded.v1_2_mode == "global"
+    assert loaded.v1_2_size == 128
+
+
+def test_pong_1d_sm_layout(tmp_path) -> None:
+    torch.set_grad_enabled(False)
+    env = Pong16x16(grid_size=8, paddle_width=2, physics=False, seed=42)
+    model = DirectFeedbackV1CerebellarPong(
+        grid_size=8,
+        sm_side=8,
+        sm_channels=4,
+        sm_layout="1d",
+        use_cerebellum=False,
+        seed=42,
     )
-    for idx in model.dopamine_layer_indices:
-        assert torch.allclose(loaded.anchor_weights[idx], model.anchor_weights[idx])
-        assert torch.allclose(loaded.anchor_biases[idx], model.anchor_biases[idx])
-        assert torch.allclose(loaded.anchor_integrals[idx], model.anchor_integrals[idx])
-        assert torch.allclose(loaded.anchor_kp_w[idx], model.anchor_kp_w[idx])
+    assert model.sm_size == 32
+    assert model.sm_source_size == model.v1_2_size
+    assert model.sm_output_sign.max() == -1.0
+
+    cb_model = DirectFeedbackV1CerebellarPong(
+        grid_size=8,
+        sm_side=8,
+        sm_channels=4,
+        sm_layout="1d",
+        use_cerebellum=True,
+        seed=42,
+    )
+    assert int((cb_model.sm_output_sign > 0).sum().item()) == 16
+    assert int((cb_model.sm_output_sign < 0).sum().item()) == 16
+
+    model.calibrate([env.step(0).frame for _ in range(30)])
+    rec = None
+    for s in range(3):
+        rec = model.forward(env.step((s % 3) - 1).frame)
+        model.correct(rec)
+    assert rec is not None
+    assert float(rec.motor_out.max().item()) <= 1.0 + 1e-5
+    model.correct_impact(rec, hit=False, miss=True, impact_error=2.0)
+    model.correct_impact(rec, hit=True, miss=False, impact_error=0.0)
+    assert torch.isfinite(rec.sm_out).all()
+    assert torch.isfinite(rec.motor_out).all()
+    assert torch.isfinite(model.l_sm.weight).all()
+
+    save_path = model.save(tmp_path / "pong_1d_sm_test.pt")
+    loaded = DirectFeedbackV1CerebellarPong.load(save_path)
+    assert loaded.sm_layout == "1d"
+    assert loaded.sm_size == 32
+    assert loaded.sm_source_size == loaded.v1_2_size
+
+
+def test_pong_1d_compact_cerebellum(tmp_path) -> None:
+    torch.set_grad_enabled(False)
+    env = Pong16x16(grid_size=8, paddle_width=2, physics=False, seed=42)
+    cb_model = DirectFeedbackV1CerebellarPong(
+        grid_size=8,
+        sm_side=8,
+        sm_channels=4,
+        sm_layout="1d",
+        use_cerebellum=True,
+        seed=42,
+    )
+    assert cb_model.sm_size == 32
+    assert cb_model.sm_source_size == cb_model.v1_2_size
+    assert cb_model.lg_interleaved_1d is True
+    assert cb_model.granule_size == 64
+    assert cb_model.purkinje_size == 16
+    assert cb_model.lg_spatial_size == 64 * (8 + 4)
+    assert cb_model.lg_source_size == 64 * (8 + 4) + 2
+    assert cb_model.lg_pred.target_count == 64 * 8
+    assert cb_model.lp_output_sign.max() == -1.0
+    assert cb_model.purkinje_basket_neighbor_mask is not None
+    assert int(cb_model.purkinje_basket_neighbor_mask.sum().item()) > 0
+
+    cb_model.calibrate([env.step(0).frame for _ in range(30)])
+    rec = None
+    for s in range(3):
+        rec = cb_model.forward(env.step((s % 3) - 1).frame)
+        cb_model.correct(rec)
+    assert rec is not None
+    cb_model.correct_impact(rec, hit=False, miss=True, impact_error=2.0)
+    assert float(rec.motor_out.max().item()) <= 1.0 + 1e-5
+    assert torch.isfinite(rec.granule_lg).all()
+    assert torch.isfinite(rec.purkinje_lp).all()
+    assert torch.isfinite(rec.motor_out).all()
+
+    save_path = cb_model.save(tmp_path / "pong_1d_cb_test.pt")
+    loaded = DirectFeedbackV1CerebellarPong.load(save_path)
+    assert loaded.granule_size == 64
+    assert loaded.purkinje_size == 16
+    assert loaded.lg_source_size == 64 * (8 + 4) + 2
+    assert loaded.lg_interleaved_1d is True
