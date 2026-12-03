@@ -327,8 +327,9 @@ def test_ais_gain_moves_threshold_without_changing_dendritic_gains() -> None:
     )
 
     assert torch.allclose(model.ais_threshold[0], torch.full((2,), 0.05))
-    assert torch.allclose(layer.bias, torch.full((2,), 0.1))
-    assert torch.allclose(requested, torch.full((2,), -0.2))
+    # Eq. 3.1 conductance sensitivity sigma = (E_E - u)/(g_L + g_sum) = (2 - 1)/(1 + 1) = 0.5
+    assert torch.allclose(layer.bias, torch.full((2,), 0.05))
+    assert torch.allclose(requested, torch.full((2,), -0.1))
 
 
 def test_correction_persistence_adjusts_dendritic_gains_additively() -> None:
@@ -413,9 +414,12 @@ def test_hidden_depth_is_configurable_and_layers_share_initial_ranges() -> None:
     assert model.layers[0].source_count == 84
     assert model.layers[0].target_count == 96
     assert model.layers[1].source_count == 96
-    for layer in model.layers[:-1]:
+    for idx, layer in enumerate(model.layers[:-1]):
+        exc = model._edge_sign(idx) > 0
         assert torch.all((layer.weight >= 0.08) & (layer.weight <= 0.20))
-        assert torch.all((layer.bias >= 0.005) & (layer.bias <= 0.02))
+        assert torch.all((layer.bias[exc] >= 0.005) & (layer.bias[exc] <= 0.02))
+        if torch.any(~exc):
+            assert torch.all(layer.bias[~exc] == 0.0)
 
 
 def test_sampled_inhibitory_balance_reduces_deep_layer_activity() -> None:
@@ -542,19 +546,20 @@ def test_fan_in_scaling_does_not_scale_weight_updates() -> None:
     weight_before = layer.weight.clone()
     bias_before = layer.bias.clone()
 
+    effective_sign = model._effective_edge_sign(layer_index, source)
+
     model._update_layer(layer_index, source, correction, active)
 
-    update = torch.full_like(layer.weight, -model.weight_learning_rate * 0.01)
+    update = model.weight_learning_rate * effective_sign * (-0.01)
     expected_weight = weight_before * torch.exp(
         update / weight_before.clamp_min(model.minimum_weight)
     )
     assert torch.allclose(layer.weight, expected_weight)
     assert torch.allclose(
         layer.bias - bias_before,
-        torch.full_like(
-            layer.bias,
-            0.01 * (model.bias_proportional_gain + model.bias_integral_gain),
-        ),
+        0.01
+        * effective_sign
+        * (model.bias_proportional_gain + model.bias_integral_gain),
     )
 
 
@@ -592,7 +597,7 @@ def test_only_first_hidden_layer_has_temporal_residual_state() -> None:
     first_source = torch.cat([current.flatten(), previous_raw])
     expected_first, _, first_contribution = model._forward_layer(0, first_source)
     expected_raw = model._sensory_first_raw(first_source, first_contribution)
-    expected_second, _ = model.layers[1].forward(expected_first)
+    expected_second, _, _ = model._forward_layer(1, expected_first)
 
     assert torch.allclose(record.hidden[0], expected_first)
     assert torch.allclose(record.hidden[1], expected_second)
@@ -889,7 +894,7 @@ def test_inhibitory_edges_reverse_local_weight_and_bias_updates() -> None:
     assert torch.all(layer.weight[edge_sign > 0] > old_weight[edge_sign > 0])
     assert torch.all(layer.weight[edge_sign < 0] < old_weight[edge_sign < 0])
     assert torch.all(layer.bias[edge_sign > 0] < old_bias[edge_sign > 0])
-    assert torch.all(layer.bias[edge_sign < 0] > old_bias[edge_sign < 0])
+    assert torch.all(layer.bias[edge_sign < 0] == 0.0)
 
 
 def test_connectivity_summary_tracks_inhibitory_layers() -> None:
@@ -1103,7 +1108,8 @@ def test_inhibitory_feedback_first_hidden_computes_opponent_transients() -> None
     assert torch.allclose(model.previous_first_raw, torch.tensor([0.75]))
 
     falling = model.forward(torch.tensor([[0.20]]))
-    assert torch.allclose(falling.hidden[0], torch.tensor([0.0, 0.55]))
+    expected_off = (0.75 * 2.0 - 0.20 * 2.0) / (1.0 + 0.75 + 0.20)
+    assert torch.allclose(falling.hidden[0], torch.tensor([0.0, expected_off]))
 
 
 def test_inhibitory_feedback_scene_calibration_balances_drives() -> None:

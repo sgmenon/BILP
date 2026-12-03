@@ -1,6 +1,6 @@
-# Backout Backprop
+# Continuous Learning ANNs using Three Factor Plasticity
 
-Backout Backprop is a computational hypothesis for how a biologically inspired neural network can learn continuously from local mechanisms—without automatic differentiation, backpropagation through time, or a separate feedback network.
+3FP is a computational hypothesis that emulates how a biologically inspired neural network can learn continuously from local mechanisms—without automatic differentiation, backpropagation through time, or a separate feedback network.
 
 Learning operates directly over the sparse forward graph using recorded presynaptic/postsynaptic activity, connection-local eligibility and memory traces, neuron-owned homeostatic regulation, and a signed error signal that propagates backward through the same physical connections.
 
@@ -10,17 +10,17 @@ Learning operates directly over the sparse forward graph using recorded presynap
 
 ## 1. Connectivity & State Ownership
 
-A Backout Backprop network is a directed sparse graph of neurons:
+A 3FP network is a directed sparse graph of neurons:
 
 - **Many-to-many sparse wiring:** Each postsynaptic neuron $j$ receives signals from a set of incoming presynaptic connections $i \in \mathcal{E}_{\mathrm{in}}(j)$ (multiple incoming dendrites), and each presynaptic neuron $i$ fans out to multiple postsynaptic targets $j \in \mathcal{E}_{\mathrm{out}}(i)$.
-- **Fixed Dale's-law signs:** Every presynaptic neuron $i$ has a fixed outgoing sign $s_i \in \{+1, -1\}$ (excitatory or inhibitory). Weights themselves remain strictly positive, so a connection can never flip sign during learning.
-- **Non-negative signals & paired opponent channels:** Every neuron output is non-negative ($y_j \ge 0$), and every dendritic contribution is non-negative ($q_{ij} \ge 0$). Any signed physical quantity—such as a frame prediction residual $\widehat{\Delta x} = \widehat{\Delta x}^+ - \widehat{\Delta x}^-$ or an opponent motor command—is represented by paired positive (`+ve`) and negative (`-ve`) channels rather than by negative neuron outputs.
+- **Fixed sign classes ($s_i, E_i$):** Every source neuron $i$ has a fixed outgoing sign $s_i \in \{+1, -1\}$ and corresponding signed pull bound $E_i \in \{E_E, E_I\}$ ($E_E > 0$ excitatory ceiling, $E_I < 0$ inhibitory floor; neuroscience: _Dale's-law reversal potential_). Weights $w_{ij}$ and edge activations $g_{ij}$ remain strictly non-negative, so a connection can never flip sign during learning.
+- **Non-negative signals & paired opponent channels:** Every neuron output is non-negative ($y_j \ge 0$), and every gated edge activation is non-negative ($g_{ij} \ge 0$). Any signed physical quantity—such as a frame prediction residual $\widehat{\Delta x} = \widehat{\Delta x}^+ - \widehat{\Delta x}^-$ or an opponent motor command—is represented by paired positive (`+ve`) and negative (`-ve`) channels rather than by negative neuron outputs.
 - **Local state separation:**
 
-| Owner                       | State Variables                                                                                                                                                                   | Role                                                                                              |
-| :-------------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------ |
-| **Per synapse $(i \to j)$** | Weight $w_{ij} \in [w_{\min}, w_{\max}]$, dendritic bias $b_{ij} \ge 0$, leaky integral $I_{ij} \in [-I_{\max}, I_{\max}]$                                                        | Forward efficacy, local coincidence gate, slow maintenance trace                                  |
-| **Per neuron $j$**          | Output gain $a_j > 0$, somatic AIS threshold $\theta_j$, fast/slow squared-activity EMAs $(F_j, S_j)$, adaptive proportional gains $(K_{P,w,j}, K_{P,b,j}, K_{P,\mathrm{AIS},j})$ | Somatic excitability, homeostatic set-point, shared correction-persistence & metaplasticity gains |
+| Owner                              | State Variables                                                                                                                                                                                                                  | Role                                                                                                                   |
+| :--------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :--------------------------------------------------------------------------------------------------------------------- |
+| **Per edge / synapse $(i \to j)$** | Weight $w_{ij} \in [w_{\min}, w_{\max}]$, edge bias $b_{ij} \ge 0$ ($b_{ij} \equiv 0$ if $s_i \le 0$), leaky integral $I_{ij} \in [-I_{\max}, I_{\max}]$                                                                         | Forward weight, excitatory gating bias (locked to $0$ on inhibitory edges), slow bias-memory trace                     |
+| **Per neuron $j$**                 | Output gain $a_j > 0$, baseline pre-activation $u_{\mathrm{rest},j}$, neuron bias/threshold $\theta_j$, fast/slow squared-activity EMAs $(F_j, S_j)$, adaptive proportional gains $(K_{P,w,j}, K_{P,b,j}, K_{P,\mathrm{AIS},j})$ | Output scaling, default resting output, neuron threshold, homeostatic activity target, shared learning-rate adaptation |
 
 All shared primitives implementing these equations live in [`experiments/common/sparse_connections.py`](experiments/common/sparse_connections.py) and [`experiments/common/adaptive_correction.py`](experiments/common/adaptive_correction.py).
 
@@ -30,33 +30,63 @@ All shared primitives implementing these equations live in [`experiments/common/
 
 Throughout these equations, $i$ indexes a presynaptic source neuron with recorded activity $x_i[t] \ge 0$, and $j$ indexes a postsynaptic target neuron.
 
-### Dendritic gate (per synapse)
+### Gated edge activation (per connection; _dendritic conductance_)
 
-Each incoming dendrite $(i \to j)$ gates its weighted input against a non-negative local threshold $b_{ij} \ge 0$:
-
-$$
-q_{ij}[t] = \operatorname{ReLU}\!\left(w_{ij}\, x_i[t] - b_{ij}\right) \ge 0.
-$$
-
-A connection **participated** in the forward pass—and is therefore **eligible** for plasticity and backward credit propagation—if and only if its dendritic contribution is strictly positive:
+Each incoming connection $(i \to j)$ computes a non-negative, bias-gated edge activation $g_{ij}[t]$ from source output $x_i[t] \ge 0$, weight $w_{ij}$, and edge bias $b_{ij}$:
 
 $$
-m_{ij}[t] = \mathbb{1}\!\left[q_{ij}[t] > 0\right] \in \{0, 1\}.
-$$
-
-### Somatic integration & activation (per neuron)
-
-Postsynaptic neuron $j$ sums its signed dendritic contributions and applies its somatic axon-initial-segment (AIS) threshold $\theta_j$ and output gain $a_j$:
-
-$$
-u_j[t] = \sum_{i \in \mathcal{E}_{\mathrm{in}}(j)} s_i\, q_{ij}[t],
+g_{ij}[t] = \mathrm{ReLU}\!\left(w_{ij}\, x_i[t] - b_{ij}\right) \ge 0,
 \qquad
-y_j[t] = a_j \operatorname{ReLU}\!\left(u_j[t] - \theta_j\right) \ge 0.
+\text{with }
+\begin{cases}
+b_{ij} \ge 0 \text{ (plastic)} & \text{if } s_i > 0 \text{ (excitatory)}, \\[4pt]
+b_{ij} \equiv 0 \text{ (locked)} & \text{if } s_i \le 0 \text{ (inhibitory / GABA}_A\text{)}.
+\end{cases}
 $$
 
-- **Weight & bias bounds:** Connection weights are bounded to $[w_{\min}, w_{\max}]$ with $w_{\min} > 0$ and $w_{\max} = 1.0$; dendritic biases satisfy $b_{ij} \ge 0$.
-- **Somatic threshold $\theta_j$:** Ordinary excitatory-driven neurons use $\theta_j \ge 0$ (no upper clamp). Tonically active pacemaker neurons use a negative resting threshold $\theta_j < 0$ (see [Tonic Pacemaker Neurons](#tonic-pacemaker-neurons)).
-- **Neuron output gain $a_j$:** Explicit in both the forward pass and drive-correction scaling ($d_j = e_j / a_j$), currently held at $a_j = 1$ in active implementations. There is no hard upper output clamp on $y_j$.
+A connection **participated** in the forward pass—and is therefore **eligible** for plasticity and backward credit propagation—if and only if its edge activation is strictly positive:
+
+$$
+m_{ij}[t] = \mathbb{1}\!\left[g_{ij}[t] > 0\right] \in \{0, 1\}.
+$$
+
+Because inhibitory connections lock $b_{ij} \equiv 0$, any active inhibitory input ($x_i[t] > 0, w_{ij} \ge w_{\min} > 0$) remains eligible and cannot ratchet irreversibly shut.
+
+### Divisively normalized neuron aggregation & activation (_conductance-based somatic integration_)
+
+For a standard neuron, aggregation is simply the signed sum of active edges **divided by a local normalization term** $1 + \sum_i g_{ij}[t]$ (with a fixed global scale $E = 2$ so outputs can reach $1.0$ without saturating early), followed by a neuron threshold $\theta_j \ge 0$ and output gain $a_j > 0$:
+
+$$
+u_j[t] = \underbrace{\left(\sum_{i \in \mathcal{E}_{\mathrm{in}}(j)} s_i\, g_{ij}[t]\right)}_{\text{signed sum}} \;\cdot\; \underbrace{\frac{E}{1 + \sum_{i \in \mathcal{E}_{\mathrm{in}}(j)} g_{ij}[t]}}_{\text{divisive normalization}},
+\qquad
+y_j[t] = a_j \mathrm{ReLU}\!\left(u_j[t] - \theta_j\right) \ge 0.
+$$
+
+Adding the optional resting baseline $u_{\mathrm{rest},j}$ (used only for tonic pacemaker neurons, where $u_{\mathrm{rest},j} = 1$; otherwise $0$) and writing the anchor constant $g_L$ and signed bound $E_i = E\, s_i \in \{-E, +E\}$ explicitly gives the general form—mathematically identical to the steady-state conductance membrane equation [[21](#references)]:
+
+$$
+u_j[t] = \frac{g_L\, u_{\mathrm{rest},j} + \sum_{i \in \mathcal{E}_{\mathrm{in}}(j)} g_{ij}[t]\, E_i}{g_L + \sum_{i \in \mathcal{E}_{\mathrm{in}}(j)} g_{ij}[t]}
+\qquad \text{(default global constants: } g_L = 1,\; E = 2\text{)}.
+$$
+
+This adds **zero learned parameters per synapse**: $g_L$ and $E$ are fixed global constants, $s_i \in \{+1, -1\}$ is the fixed sign of source neuron $i$, and $g_{ij}[t] = \mathrm{ReLU}(w_{ij} x_i[t] - b_{ij})$ uses the same $(w_{ij}, b_{ij})$ per edge.
+
+**Definition of terms (ANN role & neuroscience equivalent):**
+
+| Symbol                 | ANN Role                                                                                                                       | Neuroscience Term                                          | Typical Value / Range                                                         |
+| :--------------------- | :----------------------------------------------------------------------------------------------------------------------------- | :--------------------------------------------------------- | :---------------------------------------------------------------------------- |
+| $w_{ij}, b_{ij}$       | Connection weight and per-edge gating bias                                                                                     | Synaptic efficacy & local dendritic excitability threshold | $w_{ij} \in [w_{\min}, 1.0]$; $b_{ij} \ge 0$ (exc.), $b_{ij} \equiv 0$ (inh.) |
+| $g_{ij}[t]$            | Non-negative gated edge activation $\mathrm{ReLU}(w_{ij} x_i - b_{ij})$                                                        | Synaptic conductance                                       | $\ge 0$                                                                       |
+| $E_i \in \{E_E, E_I\}$ | Fixed signed ceiling/floor that edge $(i \to j)$ pulls $u_j$ toward                                                            | Synaptic reversal potential                                | $E_E > 0$ (e.g. $+2.0$), $E_I < 0$ (e.g. $-2.0$)                              |
+| $g_L$                  | Baseline anchor weight in the weighted average (prevents division by zero and pulls inactive neurons to $u_{\mathrm{rest},j}$) | Membrane leak conductance                                  | $g_L > 0$ (e.g. $1.0$)                                                        |
+| $u_{\mathrm{rest},j}$  | Default pre-activation when all incoming $g_{ij} = 0$                                                                          | Resting membrane potential                                 | $0.0$ (standard), $1.0$ (tonic pacemaker)                                     |
+| $u_j[t]$               | Bounded pre-activation of neuron $j$ (convex combination of $u_{\mathrm{rest},j}$ and $\{E_i\}$)                               | Steady-state membrane potential                            | $[E_I, E_E]$ (for $u_{\mathrm{rest},j} \in [E_I, E_E]$)                       |
+| $\theta_j$             | Neuron-level bias / activation threshold                                                                                       | Somatic AIS firing threshold                               | $\ge 0$                                                                       |
+| $a_j, y_j[t]$          | Output scale factor and final non-negative neuron output                                                                       | Output gain & firing rate                                  | $a_j = 1.0$, $y_j[t] \ge 0$                                                   |
+
+- **Built-in bounding (no upper clamp):** Because $u_j[t]$ is a weighted average of $u_{\mathrm{rest},j}$ and $\{E_i\}$, it is inherently bounded in $[E_I, E_E]$—as total active input $\sum_i g_{ij}$ grows, outputs saturate smoothly instead of exploding.
+- **Resting baseline $u\_{\mathrm{rest},j}$ & neuron threshold $\theta_j$:** Standard sensory/cortical/expansion neurons use $u_{\mathrm{rest},j} = 0$ and $\theta_j \ge 0$. Tonically active pacemaker neurons set $u_{\mathrm{rest},j} > \theta_j$ (e.g., $u_{\mathrm{rest},j} = 1.0, \theta_j = 0$; see [Tonic Pacemaker Neurons](#tonic-pacemaker-neurons)).
+- **Neuron output gain $a_j$:** Explicit in both the forward pass and backward drive scaling ($d_j = e_j / a_j$), currently held at $a_j = 1$ in active implementations.
 
 ---
 
@@ -70,32 +100,42 @@ $$
 
 Because $a_j > 0$ by construction (and is presently locked at $a_j = 1$), $a_j$ cannot reach $0$; the $10^{-12}$ floor is strictly a defensive numerical guard.
 
-### Per-dendrite correction & target-NLMS normalization
+### Per-edge local sensitivity & target-NLMS normalization
 
-Each incoming synapse $(i \to j)$ receives a signed correction gated by its forward participation $m_{ij}[t]$ and normalized by the active presynaptic energy entering neuron $j$:
+Differentiating the normalized weighted average $u_j[t]$ with respect to edge activation $g_{ij}[t]$ gives the exact local sensitivity (neuroscience: _driving-force sensitivity_):
 
 $$
-\tilde{c}_{ij}[t] = s_i\, d_j[t]\, m_{ij}[t],
+\sigma_{ij}[t] = \frac{\partial u_j[t]}{\partial g_{ij}[t]} = \frac{E_i - u_j[t]}{g_L + \sum_{k \in \mathcal{E}_{\mathrm{in}}(j)} g_{kj}[t]}.
+$$
+
+Notice that $\sigma_{ij}[t] > 0$ for excitatory edges ($E_E > u_j$) and $\sigma_{ij}[t] < 0$ for inhibitory edges ($E_I < u_j$), while smoothly attenuating as $u_j[t]$ approaches its ceiling/floor $E_i$. Each incoming connection $(i \to j)$ receives a signed correction gated by its forward participation $m_{ij}[t]$ and normalized by the active input energy entering neuron $j$:
+
+$$
+\tilde{c}_{ij}[t] = \sigma_{ij}[t]\, d_j[t]\, m_{ij}[t],
 \qquad
 Z_j[t] = \max\!\left(1.0,\; \sum_{k \in \mathcal{E}_{\mathrm{in}}(j)} m_{kj}[t]\, x_k[t]^2\right),
 \qquad
 c_{ij}[t] = \frac{\tilde{c}_{ij}[t]}{Z_j[t]}.
 $$
 
-Note that $c_{ij}[t]$ is **discontinuous** across the dendritic threshold $w_{ij} x_i[t] = b_{ij}$: an inactive synapse ($q_{ij}[t] = 0$) receives $c_{ij}[t] = 0$ and zero update.
+Note that $c_{ij}[t]$ is **discontinuous** across the dendritic threshold $w_{ij} x_i[t] = b_{ij}$: an inactive synapse ($g_{ij}[t] = 0$) receives $c_{ij}[t] = 0$ and zero update.
 
-### PI dendritic bias controller (short-term plasticity & leaky maintenance)
+### PI dendritic bias controller (excitatory NMDA gates only)
 
-Each synapse owns a bounded leaky integral trace $I_{ij}[t]$ (analogous to slow maintenance memory) that accumulates persistent directional corrections and decays passively during inactivity:
+Each excitatory synapse ($s_i > 0$) owns a bounded leaky integral trace $I_{ij}[t]$ that accumulates persistent directional corrections and decays passively during inactivity, while inhibitory synapses ($s_i \le 0$) mask $c_{ij}[t]$ to zero and hold $b_{ij} \equiv 0$:
 
 $$
-I_{ij}[t] = \operatorname{clip}\!\left(\lambda\, I_{ij}[t-1] + c_{ij}[t],\; -I_{\max},\; I_{\max}\right).
+I_{ij}[t] =
+\begin{cases}
+\mathrm{clip}\!\left(\lambda\, I_{ij}[t-1] + c_{ij}[t],\; -I_{\max},\; I_{\max}\right), & s_i > 0, \\[4pt]
+0, & s_i \le 0.
+\end{cases}
 $$
 
 The dendritic bias updates via a proportional–integral (PI) rule combining fast short-term proportional correction ($K_{P,b,j}[t]$) with the fixed integral gain ($K_{I,b}$):
 
 $$
-\Delta b_{ij}[t] = K_{P,b,j}[t]\, c_{ij}[t] + K_{I,b}\, I_{ij}[t],
+\Delta b_{ij}[t] = \left(K_{P,b,j}[t]\, c_{ij}[t] + K_{I,b}\, I_{ij}[t]\right)\mathbb{1}[s_i > 0],
 \qquad
 b_{ij} \leftarrow \max\!\left(0,\; b_{ij} - \Delta b_{ij}[t]\right).
 $$
@@ -104,10 +144,10 @@ Crucially, **$K\_{P,b,j}[t]$ and $K\_{P,w,j}[t]$ are not fixed constants**—the
 
 ### Soft-bounded dendritic weight update
 
-After the bias step, only synapses that remain eligible ($m'_{ij}[t] = m_{ij}[t] \cdot \mathbb{1}[w_{ij} x_i[t] - b_{ij}^{\mathrm{new}} > 0]$) request a weight update:
+After the bias step, only synapses that remain eligible ($m'_{ij}[t] = m_{ij}[t] \cdot \mathbb{1}[w_{ij} x_i[t] - b_{ij}^{\mathrm{new}} > 0]$) request a weight update (both excitatory NMDA and inhibitory $\mathrm{GABA}_A$ synapses remain plastic here):
 
 $$
-u_{ij}[t] = \frac{K_{P,w,j}[t]}{Z_j[t]}\, s_i\, d_j[t]\, x_i[t]\, m'_{ij}[t].
+u_{ij}[t] = \frac{K_{P,w,j}[t]}{Z_j[t]}\, \sigma_{ij}[t]\, d_j[t]\, x_i[t]\, m'_{ij}[t].
 $$
 
 Outward requests at the upper ceiling ($w_{ij} \ge w_{\max}$ with $u_{ij}[t] > 0$) are discarded. Remaining updates apply symmetrically soft-bounded multiplicative potentiation and depression so weights approach $w_{\min}$ and $w_{\max} = 1.0$ smoothly without crossing sign, dying irreversibly, or ratcheting upward under zero-mean noise:
@@ -146,18 +186,18 @@ $$
 This single neuron-level persistence signal adapts both dendritic proportional gains shared across neuron $j$'s incoming synapses:
 
 $$
-K_{P,b,j}[t] = \operatorname{clip}\!\left(K_{P,b,j}[t-1] + \gamma\, K_{P,b,0}\, p_j[t],\; \nu_{\min} K_{P,b,0},\; \nu_{\max} K_{P,b,0}\right),
+K_{P,b,j}[t] = \mathrm{clip}\!\left(K_{P,b,j}[t-1] + \gamma\, K_{P,b,0}\, p_j[t],\; \nu_{\min} K_{P,b,0},\; \nu_{\max} K_{P,b,0}\right),
 $$
 
 $$
-K_{P,w,j}[t] = \operatorname{clip}\!\left(K_{P,w,j}[t-1] + \gamma\, K_{P,w,0}\, p_j[t],\; \nu_{\min} K_{P,w,0},\; \nu_{\max} K_{P,w,0}\right),
+K_{P,w,j}[t] = \mathrm{clip}\!\left(K_{P,w,j}[t-1] + \gamma\, K_{P,w,0}\, p_j[t],\; \nu_{\min} K_{P,w,0},\; \nu_{\max} K_{P,w,0}\right),
 $$
 
 where $K_{P,b,0}$ and $K_{P,w,0}$ are initial gain scales, $\gamma$ is the adaptation rate, and $[\nu_{\min}, \nu_{\max}]$ are relative saturation bounds.
 
 ### Somatic gain & AIS threshold
 
-- The somatic output gain $a_j$ scales the neuron's output ($y_j = a_j \operatorname{ReLU}(u_j - \theta_j)$) and inversely scales drive correction ($d_j = e_j / a_j$); it is presently held fixed at $a_j = 1$.
+- The somatic output gain $a_j$ scales the neuron's output ($y_j = a_j \mathrm{ReLU}(u_j - \theta_j)$) and inversely scales drive correction ($d_j = e_j / a_j$); it is presently held fixed at $a_j = 1$.
 - The somatic AIS threshold $\theta_j$ is initialized during open-loop calibration (e.g., parameter-free 1-sigma init $\theta_j = \max(0, \mu_j + \sigma_j)$ on expansion layers) and regulated continuously by BCM-like homeostasis (Section 5).
 
 ---
@@ -175,7 +215,7 @@ $$
 where $F_j$ is the fast recent activity EMA ($\alpha \gg \beta$) and $S_j$ is the slower historical reference EMA, both initialized during calibration to the neuron's baseline mean squared activity $S_{j,0}$. To prevent slow target runaway over long runs, $S_j$ is clamped relative to its calibrated baseline:
 
 $$
-S_j[t] \leftarrow \operatorname{clip}\!\left(S_j[t],\; 0.5\, S_{j,0},\; 2.0\, S_{j,0}\right).
+S_j[t] \leftarrow \mathrm{clip}\!\left(S_j[t],\; 0.5\, S_{j,0},\; 2.0\, S_{j,0}\right).
 $$
 
 ### Homeostatic AIS gain & fan-in-scaled threshold drift
@@ -185,23 +225,23 @@ From $(F_j, S_j)$, neuron $j$ forms the dimensionless activity ratio $\rho_j$ an
 $$
 \rho_j[t] = \sqrt{\frac{F_j[t] + \epsilon_A}{S_j[t] + \epsilon_A}},
 \qquad
-\delta_{\mathrm{RMS},j}[t] = \operatorname{clip}\!\left(\frac{\sqrt{F_j[t] + 10^{-12}} - \sqrt{S_j[t] + 10^{-12}}}{\max(\sqrt{S_j[t] + 10^{-12}},\, 10^{-3})},\; -1,\; \delta_{\max}\right).
+\delta_{\mathrm{RMS},j}[t] = \mathrm{clip}\!\left(\frac{\sqrt{F_j[t] + 10^{-6}} - \sqrt{S_j[t] + 10^{-6}}}{\sqrt{S_j[t] + 10^{-6}}},\; -1,\; \delta_{\max}\right).
 $$
 
 1. **Neuron AIS plasticity gain ($K\_{P,\mathrm{AIS},j}$):** Overactivity ($\rho_j > 1$) lowers $K_{P,\mathrm{AIS},j}$; underactivity ($\rho_j < 1$) raises it:
    $$
-   K_{P,\mathrm{AIS},j}[t] = \operatorname{clip}\!\left(K_{P,\mathrm{AIS},j}[t-1] + \beta\, K_{P,b,0}\, (1 - \rho_j[t]),\; \mu_{\min} K_{P,b,0},\; \mu_{\max} K_{P,b,0}\right).
+   K_{P,\mathrm{AIS},j}[t] = \mathrm{clip}\!\left(K_{P,\mathrm{AIS},j}[t-1] + \beta\, K_{P,b,0}\, (1 - \rho_j[t]),\; \mu_{\min} K_{P,b,0},\; \mu_{\max} K_{P,b,0}\right).
    $$
 2. **Fan-in-scaled threshold regulation:** Rather than using arbitrary per-layer drift constants, threshold drift scales with the layer's mean fan-in $\overline{K}_{\mathrm{in}} = E / N_{\mathrm{target}}$:
    - **Somatic AIS regulation** (applied to the single somatic threshold $\theta_j$, whose pre-activation fluctuations scale as $1/\sqrt{\overline{K}_{\mathrm{in}}}$ by the Central Limit Theorem):
      $$
      \theta_j \leftarrow \max\!\left(0,\; \theta_j + \frac{h_{\mathrm{som}}}{\sqrt{\overline{K}_{\mathrm{in}}}}\, K_{P,b,0}\, \delta_{\mathrm{RMS},j}[t]\right).
      $$
-   - **Dendritic bias regulation** (applied across all $\overline{K}_{\mathrm{in}}$ incoming dendrites, so their summed somatic effect is $O(1)$):
+   - **Dendritic bias regulation** (applied across all $\overline{K}_{\mathrm{in}}$ excitatory incoming dendrites, with $b_{ij} \equiv 0$ preserved on inhibitory edges):
      $$
-     b_{ij} \leftarrow \max\!\left(0,\; b_{ij} + \frac{\sigma_{\mathrm{pol}}}{\overline{K}_{\mathrm{in}}}\, K_{P,b,0}\, \delta_{\mathrm{RMS},j}[t]\right),
+     b_{ij} \leftarrow \max\!\left(0,\; b_{ij} + \frac{1}{\overline{K}_{\mathrm{in}}}\, K_{P,b,0}\, \delta_{\mathrm{RMS},j}[t]\right) \cdot \mathbb{1}[s_i > 0].
      $$
-     where $\sigma_{\mathrm{pol}} = +1$ for standard excitatory-dominated layers and $\sigma_{\mathrm{pol}} = -1$ for purely inhibitory inputs onto tonic neurons.
+     For inhibitory synapses ($s_i < 0$), $b_{ij}$ remains locked at $0$; in tonic motor nuclei driven purely by $\mathrm{GABA}_A$ inhibition, resting drive is governed smoothly by $u_{\mathrm{rest},j}$ and inhibitory weights $w_{ij}$.
 
 ### Why BCM & proportional gains are shared per neuron (not per synapse)
 
@@ -227,17 +267,19 @@ At any terminal layer where a physical target exists, the signed scalar error $e
 At any layer, each incoming synapse $(i \to j)$ has already received its unnormalized, eligibility-gated signed drive request:
 
 $$
-\tilde{c}_{ij}[t] = s_i\, d_j[t]\, m_{ij}[t],
+\tilde{c}_{ij}[t] = \sigma_{ij}[t]\, d_j[t]\, m_{ij}[t],
 \qquad
-d_j[t] = \frac{e_j[t]}{\max(a_j, 10^{-12})},
+\sigma_{ij}[t] = \frac{E_i - u_j[t]}{g_L + \sum_{k} g_{kj}[t]},
 \qquad
-m_{ij}[t] = \mathbb{1}\!\left[q_{ij}[t] > 0\right].
+d_j[t] = \frac{e_j[t]}{a_j},
+\qquad
+m_{ij}[t] = \mathbb{1}\!\left[g_{ij}[t] > 0\right].
 $$
 
 Notice how $e_j[t]$ at neuron $j$ maps to each synapse:
 
 1. $e_j[t]$ is divided by neuron gain $a_j$ to form $d_j[t]$ (the somatic drive adjustment needed at neuron $j$).
-2. $d_j[t]$ is flipped by the source neuron's fixed sign $s_i \in \{+1, -1\}$ and gated discontinuously by $m_{ij}[t] = \mathbb{1}[q_{ij}[t] > 0]$.
+2. $d_j[t]$ is weighted by the conductance driving-force sensitivity $\sigma_{ij}[t] = (E_i - u_j[t]) / (g_L + \sum_k g_{kj}[t])$ (which flips sign cleanly between $E_E > u_j$ and $E_I < u_j$ while shunting near reversal) and gated discontinuously by $m_{ij}[t] = \mathbb{1}[g_{ij}[t] > 0]$.
 3. For local weight/bias plasticity (Section 3), $\tilde{c}_{ij}[t]$ is normalized by target energy $Z_j[t]$ to give $c_{ij}[t] = \tilde{c}_{ij}[t] / Z_j[t]$.
 4. To propagate credit backward to presynaptic neuron $i$, each active outgoing synapse $(i \to j)$ weights $\tilde{c}_{ij}[t]$ by its \**updated forward weight $w_{ij}$** and averages across all active, error-carrying outgoing edges, damped by the layer's mean valid weight $\bar{w}$ and gated by presynaptic activity $\mathbb{1}[x_i[t] > 0]$:
 
@@ -256,8 +298,9 @@ This is an explicit **local credit-assignment heuristic**, not backpropagation o
 
 - No derivative chain or separate transpose feedback network is used; compute is linear in the number of physically present edges.
 - Conflicting requests from multiple downstream targets are weight-averaged rather than summed unboundedly (the $\bar{w}$ denominator prevents single-edge blow-up).
-- Any inactive edge ($q_{ij} = 0$) or silent presynaptic neuron ($x_i = 0$) receives zero credit.
-- **Known open edge case (inhibitory dendritic gating):** Because $m_{ij} = \mathbb{1}[q_{ij} > 0]$ is discontinuous at $b_{ij}$, if an inhibitory ($s_i = -1$) synapse has its dendritic gate $b_{ij}$ pushed above $w_{ij} x_i$, it shuts off ($q_{ij} = 0$) and loses eligibility to lower $b_{ij}$ back down via error backout. In mixed E/I layers this is masked by excitatory inputs, whereas in purely inhibitory projections onto tonic neurons it can cause a one-way synaptic silencing ratchet (an active focus of ongoing investigation).
+- Any inactive edge ($g_{ij} = 0$) or silent presynaptic neuron ($x_i = 0$) receives zero credit.
+- **No inhibitory silencing ratchet:** Because inhibitory ($\mathrm{GABA}_A$) synapses lock $b_{ij} \equiv 0$, any active presynaptic inhibitory input ($x_i > 0, w_{ij} \ge w_{\min} > 0$) keeps $m_{ij} = 1$ and remains free to potentiate or depress symmetrically without shutting off permanently.
+- **Asymptotic reversal ceiling:** Because equilibrium potential $u_j$ is strictly bounded within $[E_I, E_E]$, reversal potentials must exceed maximum target output magnitude (e.g., $E_E = +2.0, E_I = -2.0$ for targets in $[-1, +1]$) so outputs do not saturate early.
 
 ---
 
@@ -268,7 +311,7 @@ Experiments in this repository compose networks from four reusable structural mo
 ### V1-style unshared microcolumns (CNN-like local wiring)
 
 - **2D Cartesian locality without weight sharing:** Each spatial patch hosts a bank of unshared oriented-line microcolumns (inspired by Hubel & Wiesel simple cells and local convolutional receptive fields [[18](#references)], generalized without sliding weight sharing). Multi-channel spatial inputs are **pixel-interleaved** rather than block-concatenated so every local microcolumn samples all channels at each pixel.
-- **Direct per-neuron predictive subtraction ($L\_{\mathrm{fb}}$):** Following Rao & Ballard predictive coding [[19](#references)], top-down predictions $\hat{x}[t]$ directly inhibit every input neuron ($e[t] = x[t] - \hat{x}[t]$) via a fixed 1-to-1 comparator, exposing non-negative onset ($\operatorname{ReLU}(e[t])$) and over-prediction ($\operatorname{ReLU}(-e[t])$) residuals.
+- **Direct per-neuron predictive subtraction ($L\_{\mathrm{fb}}$):** Following Rao & Ballard predictive coding [[19](#references)], top-down predictions $\hat{x}[t]$ directly inhibit every input neuron ($e[t] = x[t] - \hat{x}[t]$) via a fixed 1-to-1 comparator, exposing non-negative onset ($\mathrm{ReLU}(e[t])$) and over-prediction ($\mathrm{ReLU}(-e[t])$) residuals.
 - **Discrete-time opponent temporal-difference feedback ($L_0$):** Paired ON/OFF column neurons combine current sensory input $x[t]$ with a one-step delayed column feedback state $f[t-1]$ of opposite sign, producing motion onset and offset transients without hardcoded frame subtraction:
   $$
   u_{2k}[t] = \sum_{i \in \mathcal{E}_{\mathrm{sens}}} q_{i,2k}[t] - q_{\mathrm{fb},2k}[t],
@@ -284,8 +327,13 @@ Experiments in this repository compose networks from four reusable structural mo
 
 ### Tonic pacemaker neurons
 
-- **Negative somatic threshold ($\theta_j < 0$):** Setting $\theta_j = -1.0$ yields a resting baseline output $y_j = \operatorname{ReLU}(1.0 - \sum_i q_{ij}) \in [0, 1]$ under zero inhibition.
-- **Antagonist motor control:** Paired tonic nuclei (e.g., `[Left, Right]`) rest symmetrically at `[1, 1]` (`Stay`) when uninhibited and move toward a direction when purely inhibitory Purkinje or $L_{\mathrm{sm}}$ afferents suppress the opposing channel—bounding motor outputs naturally in $[0, 1]$ without positive-feedback runaway.
+- **Positive resting baseline ($u\_{\mathrm{rest},j} > \theta_j$):** Setting $u_{\mathrm{rest},j} = 1.0$ with $\theta_j = 0$ yields a default output $y_j = u_{\mathrm{rest},j} = 1.0$ when all inputs are zero, smoothly pulled down toward $0$ as inhibitory edge activations $g_{ij}$ grow:
+  $$
+  u_j[t] = \frac{g_L\, u_{\mathrm{rest},j} + \sum_i g_{ij}[t]\, E_I}{g_L + \sum_i g_{ij}[t]},
+  \qquad
+  y_j[t] = a_j \mathrm{ReLU}(u_j[t]).
+  $$
+- **Antagonist motor control:** Paired tonic nuclei (e.g., `[Left, Right]`) rest symmetrically at `[1, 1]` (`Stay`) when uninhibited and move toward a direction when purely inhibitory Purkinje or $L_{\mathrm{sm}}$ afferents suppress the opposing channel—bounding motor outputs cleanly in $[0, 1]$ without negative runaway or dead-synapse ratcheting.
 
 ### Conceptual system flow
 
@@ -315,7 +363,7 @@ Sensory Frame x[t] ──▶ (+)◀──(-)── Top-down prediction x̂[t]   
         │                                     L_p (100% I Purkinje, 2D basket WTA)
         └───────────────┬───────────────────────┘
                         ▼
-                 L_motor [Left, Right] (Tonic pacemaker θ = -1.0, bounded [0, 1])
+                 L_motor [Left, Right] (Tonic pacemaker u_rest = 1.0, θ = 0, bounded [0, 1])
 ```
 
 ---
@@ -324,8 +372,8 @@ Sensory Frame x[t] ──▶ (+)◀──(-)── Top-down prediction x̂[t]   
 
 ### Explicit hypotheses
 
-- **Weight $w\_{ij}$ ↔ AMPA-mediated synaptic efficacy** [[15](#references)].
-- **Dendritic bias $b\_{ij}$ ↔ local NMDA coincidence / excitability gate.**
+- **Weight $w\_{ij}$ ↔ AMPA / $\mathrm{GABA}\_A$ ligand-gated synaptic conductance** [[15](#references), [21](#references)].
+- **Dendritic bias $b\_{ij}$ ↔ local dendritic excitability threshold (excitatory only)** [[22](#references), [23](#references), [24](#references)]: models the effective AMPA drive required to overcome local dendritic leak and A-type $\mathrm{K}^+$ ($I_A$ / Kv4.2) shunting so local branch voltage crosses both the forward dendritic-spike threshold and the NMDA $\mathrm{Mg}^{2+}$-unblock threshold for plasticity eligibility. $\mathrm{GABA}_A$ inhibitory synapses lock $b_{ij} \equiv 0$.
 - **Fast proportional correction ($K_P$) ↔ short-term glutamatergic teaching activation**, distinct from slower neuromodulatory consolidation (e.g., outcome-driven phasic dopamine anchoring motor weights [[4](#references), [5](#references), [6](#references)]).
 - **Leaky integral trace $I\_{ij}$ ↔ slow H2S / protein-persulfidation maintenance** [[7](#references), [8](#references), [14](#references)].
 - **Neuron-owned $(F_j, S_j)$ ↔ BCM-like metaplasticity & AIS homeostatic plasticity** [[13](#references), [16](#references), [17](#references)].
@@ -336,6 +384,7 @@ Sensory Frame x[t] ──▶ (+)◀──(-)── Top-down prediction x̂[t]   
 
 - The model does not claim that cortex or cerebellum executes these tensor operations or literal signed integrals.
 - Fixed Dale's-law signs and synchronous discrete-time delayed feedback on $L_0$ are modeling abstractions, not biophysical membrane models.
+- **Single per-edge $b\_{ij}$ as an intentional architectural simplification:** Biologically, A-type $\mathrm{K}^+$ (Kv4.2) forward thresholding and NMDA $\mathrm{Mg}^{2+}$-unblock plasticity gating are distinct channels that are **monotonically co-regulated** (not strictly proportional) and operate at the level of a **dendritic branch / subunit** rather than per individual synapse [[22](#references), [23](#references)]. Because 3FP is an autoregressive neural network architecture rather than true biophysical membrane simulator, collapsing both gates into one per-edge scalar $b_{ij}$ is a deliberate simplicity trade-off.
 - Next-frame pixel prediction is a controlled dense teaching signal for studying local credit assignment [[1](#references), [2](#references), [11](#references)], not a claim about the biological objective of the cerebellum.
 
 ---
@@ -347,8 +396,9 @@ Sensory Frame x[t] ──▶ (+)◀──(-)── Top-down prediction x̂[t]   
 - [`experiments/moving_dot/`](experiments/moving_dot/): Single-dot, multi-dot physics, cerebellar predictive hierarchy, and ConvLSTM baseline benchmarks.
 - [`experiments/video/`](experiments/video/): Physion and generic video prediction experiments.
 - [`tests/`](tests/): Deterministic unit and integration tests (`pytest`).
-- **Experiment tracking & design history:**
+- **Experiment tracking, run commands & design history:**
   - [Pong V1 & Cerebellar Experiment Log](EXPERIMENT_PONG_V1_CEREBELLAR.md)
+  - [Neuron & Plasticity Experiment Log (`moving_dot`)](EXPERIMENT_NEURON_PLASTICITY.md)
   - [Research Journal](JOURNAL.md)
   - [Model Deep Dives](MODEL_DEEP_DIVES.md)
   - [Alternative Designs](ALTERNATIVE_DESIGNS.md)
@@ -378,3 +428,7 @@ Sensory Frame x[t] ──▶ (+)◀──(-)── Top-down prediction x̂[t]   
 18. LeCun, Y. et al. (1989). [Backpropagation Applied to Handwritten Zip Code Recognition](https://doi.org/10.1162/neco.1989.1.4.541).
 19. Rao, R. P. N. & Ballard, D. H. (1999). [Predictive coding in the visual cortex: a functional interpretation of some extra-classical receptive-field effects](https://doi.org/10.1038/4580).
 20. Van Vreeswijk, C. & Sompolinsky, H. (1996). [Chaos in neuronal networks with balanced excitatory and inhibitory activity](https://doi.org/10.1126/science.274.5293.1724).
+21. Gerstner, W. et al. (2014). [Neuronal Dynamics: Section 3.1 Synapses](https://neuronaldynamics.epfl.ch/online/Ch3.S1.html).
+22. Poirazi, P., Brannon, T. & Mel, B. W. (2003). [Pyramidal Neuron as Two-Layer Neural Network](<https://doi.org/10.1016/s0896-6273(03)00149-1>).
+23. Losonczy, A., Makara, J. K. & Magee, J. C. (2008). [Compartmentalized dendritic plasticity and input feature storage in neurons](https://doi.org/10.1038/nature06725).
+24. Hoffman, D. A. et al. (1997). [K+ channel regulation of signal propagation in dendrites of hippocampal pyramidal neurons](https://doi.org/10.1038/43119).

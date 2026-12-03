@@ -202,22 +202,16 @@ class DirectFeedbackV1CerebellarPong:
         action_deadzone: float = 0.02,
         recurrent_granule: bool = False,
         somatic_h_scale: float = 0.5,
-        lock_inhibitory_bias: bool = False,
-        conductance_mode: Literal["none", "motor", "all"] = "none",
         reversal_scale: float = 2.0,
         leak_conductance: float = 1.0,
         seed: int = 42,
     ) -> None:
-        if conductance_mode not in ("none", "motor", "all"):
-            raise ValueError(f"Unsupported conductance_mode: {conductance_mode}")
         if reversal_scale <= 0.0:
             raise ValueError(f"reversal_scale must be positive: {reversal_scale}")
         if leak_conductance < 0.0:
             raise ValueError(
                 f"leak_conductance must be nonnegative: {leak_conductance}"
             )
-        self.lock_inhibitory_bias = bool(lock_inhibitory_bias)
-        self.conductance_mode: Literal["none", "motor", "all"] = conductance_mode
         self.reversal_scale = float(reversal_scale)
         self.leak_conductance = float(leak_conductance)
         self.grid_size = grid_size
@@ -773,13 +767,8 @@ class DirectFeedbackV1CerebellarPong:
             torch.zeros(layer.target_count) for layer in self.layers
         ]
         self.ais_threshold = [torch.zeros(layer.target_count) for layer in self.layers]
-        # Tonic pacemaker baseline on L_motor (zero inhibitory input -> ~1.0 drive)
-        self.ais_threshold[self.motor_idx].fill_(
-            0.0 if self._layer_uses_conductance(self.motor_idx) else -1.0
-        )
         self.neuron_weight = [torch.ones(layer.target_count) for layer in self.layers]
-        if self.lock_inhibitory_bias:
-            self._zero_inhibitory_biases()
+        self._zero_inhibitory_biases()
         self.correction_gain_adaptation_rate = 3e-4
         self.minimum_gain_ratio = 0.25
         self.maximum_gain_ratio = 4.0
@@ -934,17 +923,8 @@ class DirectFeedbackV1CerebellarPong:
         self.elig_motor.zero_()
         self._steps_since_impact = 0
 
-    def _layer_uses_conductance(self, layer_index: int) -> bool:
-        if self.conductance_mode == "all":
-            return True
-        if self.conductance_mode == "motor":
-            return layer_index == self.motor_idx
-        return False
-
     def _layer_resting_potential(self, layer_index: int) -> float:
-        if layer_index == self.motor_idx and self._layer_uses_conductance(layer_index):
-            return 1.0
-        return 0.0
+        return 1.0 if layer_index == self.motor_idx else 0.0
 
     def _zero_inhibitory_biases(self, layer_index: int | None = None) -> None:
         """Keep inhibitory (GABA_A) dendritic biases locked to zero."""
@@ -962,7 +942,6 @@ class DirectFeedbackV1CerebellarPong:
             wta_mask = self.sm_basket_neighbor_mask
         elif self.use_cerebellum and layer_index == 4:
             wta_mask = self.purkinje_basket_neighbor_mask
-        use_cond = self._layer_uses_conductance(layer_index)
         target, _, _ = forward_sparse_layer(
             self.layers[layer_index],
             source,
@@ -970,7 +949,6 @@ class DirectFeedbackV1CerebellarPong:
             neuron_weight=self.neuron_weight[layer_index],
             source_sign=self.layer_source_signs[layer_index],
             wta_neighbor_mask=wta_mask,
-            conductance_mode=use_cond,
             leak_conductance=self.leak_conductance,
             resting_potential=self._layer_resting_potential(layer_index),
             excitatory_reversal=self.reversal_scale,
@@ -1251,10 +1229,8 @@ class DirectFeedbackV1CerebellarPong:
             regulate_somatic_ais=use_somatic_ais,
             threshold_drift_gain=h_gain,
             upper_rel_clamp=1.0,
-            inhibitory_inputs=(layer_index == self.motor_idx),
         )
-        if self.lock_inhibitory_bias:
-            self._zero_inhibitory_biases(layer_index)
+        self._zero_inhibitory_biases(layer_index)
 
     def _ensure_integrals_advanced(self) -> None:
         if not self._integrals_advanced:
@@ -1272,7 +1248,6 @@ class DirectFeedbackV1CerebellarPong:
         learning_rate_scale: float = 1.0,
     ) -> Tensor:
         stop_grad_layers = (0, self.sm_idx)
-        use_cond = self._layer_uses_conductance(layer_index)
         return backout_sparse_layer(
             self.layers[layer_index],
             self.bias_controllers[layer_index],
@@ -1294,8 +1269,6 @@ class DirectFeedbackV1CerebellarPong:
             normalization_mode="target_nlms",
             advance_cycle=False,
             compute_source_correction=(layer_index not in stop_grad_layers),
-            lock_inhibitory_bias=self.lock_inhibitory_bias,
-            conductance_mode=use_cond,
             leak_conductance=self.leak_conductance,
             resting_potential=self._layer_resting_potential(layer_index),
             excitatory_reversal=self.reversal_scale,
@@ -1371,8 +1344,7 @@ class DirectFeedbackV1CerebellarPong:
                 self.neuron_kp_w[idx].add_(
                     n_step * (self.anchor_kp_w[idx] - self.neuron_kp_w[idx])
                 )
-            if self.lock_inhibitory_bias:
-                self._zero_inhibitory_biases(idx)
+            self._zero_inhibitory_biases(idx)
 
     def _accumulate_motor_eligibility(self, record: PongForwardRecord) -> None:
         """Update replacing motor pathway eligibility traces on every forward step."""
@@ -1792,8 +1764,24 @@ class DirectFeedbackV1CerebellarPong:
                 )
                 self.lg.weight.mul_(out_scale)
                 self.lg.bias.mul_(out_scale)
-                self.ais_threshold[3].mul_(out_scale)
-                lg_outs = lg_outs * out_scale
+                self._zero_inhibitory_biases(3)
+                self.ais_threshold[3].zero_()
+                lg_integs = torch.stack(
+                    [self._forward_sparse_layer(3, s) for s in lg_samples]
+                )
+                self.ais_threshold[3].copy_(
+                    (
+                        lg_integs.mean(dim=0) + lg_integs.std(dim=0, unbiased=False)
+                    ).clamp_min(0.0)
+                )
+                lg_outs = torch.stack(
+                    [self._forward_sparse_layer(3, s) for s in lg_samples]
+                )
+                if float((lg_outs > 0).to(torch.float32).mean().item()) < 0.02:
+                    self.ais_threshold[3].mul_(0.5)
+                    lg_outs = torch.stack(
+                        [self._forward_sparse_layer(3, s) for s in lg_samples]
+                    )
             self.lg_pred.normalize_active_fan_in(lg_outs, scale_fan_in=True)
             self.lg_pred.calibrate_biases(lambda: lg_outs, quantile=0.80)
             self.lg_pred.weight.mul_(0.25)
@@ -1801,8 +1789,7 @@ class DirectFeedbackV1CerebellarPong:
             self._calibrate_bcm_state(3, lg_outs)
 
             self.lp.bias.copy_(self.lp.weight * 0.02)
-            if self.lock_inhibitory_bias:
-                self._zero_inhibitory_biases(4)
+            self._zero_inhibitory_biases(4)
             self.lp.normalize_active_fan_in(lg_outs, scale_fan_in=True)
             lp_outs = torch.stack([self._forward_sparse_layer(4, s) for s in lg_outs])
             pos_lp = lp_outs[lp_outs > 0]
@@ -1819,15 +1806,11 @@ class DirectFeedbackV1CerebellarPong:
 
             motor_weight_scale = (
                 0.5 * self.leak_conductance / (self.reversal_scale + 0.5)
-                if self._layer_uses_conductance(5)
-                else 0.5
             )
             self.l_motor.normalize_active_fan_in(lp_outs, scale_fan_in=True)
             self.l_motor.weight.mul_(motor_weight_scale)
             self.l_motor.bias.zero_()
-            self.ais_threshold[5].fill_(
-                0.0 if self._layer_uses_conductance(5) else -1.0
-            )
+            self.ais_threshold[5].zero_()
             motor_outs = torch.stack(
                 [self._forward_sparse_layer(5, s) for s in lp_outs]
             )
@@ -1840,22 +1823,17 @@ class DirectFeedbackV1CerebellarPong:
             # L_sm projects 100% inhibitorily onto tonic L_motor [Left, Right]
             motor_weight_scale = (
                 0.5 * self.leak_conductance / (self.reversal_scale + 0.5)
-                if self._layer_uses_conductance(5)
-                else 0.5
             )
             self.l_motor.normalize_active_fan_in(sm_outs, scale_fan_in=True)
             self.l_motor.weight.mul_(motor_weight_scale)
             self.l_motor.bias.zero_()
-            self.ais_threshold[5].fill_(
-                0.0 if self._layer_uses_conductance(5) else -1.0
-            )
+            self.ais_threshold[5].zero_()
             motor_outs = torch.stack(
                 [self._forward_sparse_layer(5, s) for s in sm_outs]
             )
             self._calibrate_bcm_state(5, motor_outs)
 
-        if self.lock_inhibitory_bias:
-            self._zero_inhibitory_biases()
+        self._zero_inhibitory_biases()
         self.apply_dopamine(1.0, use_eligibility=False)
         self.reset_state()
 
@@ -1896,8 +1874,6 @@ class DirectFeedbackV1CerebellarPong:
                 "action_deadzone": self.action_deadzone,
                 "recurrent_granule": self.recurrent_granule,
                 "somatic_h_scale": self.somatic_h_scale,
-                "lock_inhibitory_bias": self.lock_inhibitory_bias,
-                "conductance_mode": self.conductance_mode,
                 "reversal_scale": self.reversal_scale,
                 "leak_conductance": self.leak_conductance,
                 "seed": self.seed,
@@ -1955,7 +1931,12 @@ class DirectFeedbackV1CerebellarPong:
     ) -> DirectFeedbackV1CerebellarPong:
         """Instantiate and load a trained Pong controller from disk."""
         data = torch.load(path, map_location=device, weights_only=True)
-        model = cls(**data["config"]).to(device)
+        cfg = {
+            k: v
+            for k, v in data["config"].items()
+            if k not in ("lock_inhibitory_bias", "conductance_mode")
+        }
+        model = cls(**cfg).to(device)
         for layer, saved in zip(model.layers, data["layers"]):
             layer.source_index = saved["source_index"].to(device)
             layer.target_index = saved["target_index"].to(device)

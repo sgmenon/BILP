@@ -438,8 +438,6 @@ def run_pong_experiment(
     max_speed: int = 1,
     recurrent_granule: bool = False,
     somatic_h_scale: float = 0.5,
-    lock_inhibitory_bias: bool = False,
-    conductance_mode: str = "none",
     reversal_scale: float = 2.0,
     leak_conductance: float = 1.0,
     calib_steps: int = 2000,
@@ -470,8 +468,6 @@ def run_pong_experiment(
         use_cerebellum=use_cerebellum,
         recurrent_granule=recurrent_granule,
         somatic_h_scale=somatic_h_scale,
-        lock_inhibitory_bias=lock_inhibitory_bias,
-        conductance_mode=conductance_mode,  # type: ignore[arg-type]
         reversal_scale=reversal_scale,
         leak_conductance=leak_conductance,
         seed=seed,
@@ -715,18 +711,6 @@ def main() -> None:
         help="Enable sparse ZOH recurrent granule connections Lg[t-1] -> Lg[t]",
     )
     parser.add_argument("--somatic-h-scale", type=float, default=0.5)
-    parser.add_argument(
-        "--lock-inhibitory-bias",
-        action="store_true",
-        help="keep inhibitory (GABA_A) dendritic biases fixed at zero",
-    )
-    parser.add_argument(
-        "--conductance-mode",
-        type=str,
-        choices=("none", "motor", "all"),
-        default="none",
-        help="Eq. 3.1 conductance integration scope ('none', 'motor', or 'all')",
-    )
     parser.add_argument("--reversal-scale", type=float, default=2.0)
     parser.add_argument("--leak-conductance", type=float, default=1.0)
     parser.add_argument("--save-weights", type=str, default="artifacts/pong_model.pt")
@@ -758,8 +742,6 @@ def main() -> None:
         calib_intmse_threshold=args.calib_intmse_threshold,
         recurrent_granule=args.recurrent_granule,
         somatic_h_scale=args.somatic_h_scale,
-        lock_inhibitory_bias=args.lock_inhibitory_bias,
-        conductance_mode=args.conductance_mode,
         reversal_scale=args.reversal_scale,
         leak_conductance=args.leak_conductance,
         seed=args.seed,

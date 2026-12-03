@@ -887,18 +887,27 @@ class CerebellarMovingDotPredictor:
                 else:
                     hi = mid
             layer.bias.copy_(layer.weight * (best_scale * base))
+        inh_mask = ~(layer.edge_sign(self.layer_source_signs[layer_index]) > 0)
+        if torch.any(inh_mask):
+            layer.bias.masked_fill_(inh_mask, 0.0)
         layer.normalize_active_fan_in(samples, scale_fan_in=scale_fan_in)
         outs = torch.stack(
             [self._forward_sparse_layer(layer_index, s) for s in samples]
         )
         pos_outs = outs[outs > 0]
         if pos_outs.numel() > 0:
+            max_w = max(float(layer.weight.max().item()), 1e-4)
             out_scale = min(
-                max(0.2 / max(float(pos_outs.mean().item()), 1e-4), 0.2), 50.0
+                max(0.2 / max(float(pos_outs.mean().item()), 1e-4), 0.2),
+                0.5 * self.maximum_weight / max_w,
             )
             layer.weight.mul_(out_scale)
             layer.bias.mul_(out_scale)
-            outs = outs * out_scale
+            if torch.any(inh_mask):
+                layer.bias.masked_fill_(inh_mask, 0.0)
+            outs = torch.stack(
+                [self._forward_sparse_layer(layer_index, s) for s in samples]
+            )
         self._calibrate_bcm_state(layer_index, outs)
         return outs
 
@@ -964,13 +973,31 @@ class CerebellarMovingDotPredictor:
                 )
         pos_l2 = l2_outs[l2_outs > 0]
         if pos_l2.numel() > 0:
+            max_w_l2 = max(float(self.l2.weight.max().item()), 1e-4)
             out_scale = min(
-                max(0.2 / max(float(pos_l2.mean().item()), 1e-4), 0.2), 50.0
+                max(0.2 / max(float(pos_l2.mean().item()), 1e-4), 0.2),
+                0.5 * self.maximum_weight / max_w_l2,
             )
             self.l2.weight.mul_(out_scale)
             self.l2.bias.mul_(out_scale)
-            self.ais_threshold[2].mul_(out_scale)
-            l2_outs = l2_outs * out_scale
+            self.ais_threshold[2].zero_()
+            integs = torch.stack(
+                [self._integrate_sparse_layer(2, s) for s in l2_tensor]
+            )
+            ais_q = torch.quantile(integs, 0.85, dim=0).clamp_min(0.0)
+            self.ais_threshold[2].copy_(ais_q)
+            l2_outs = torch.stack([self._forward_sparse_layer(2, s) for s in l2_tensor])
+            if float((l2_outs > 0).to(torch.float32).mean().item()) < 0.01:
+                relaxed = (integs.median(dim=0).values * 0.5).clamp_min(0.0)
+                self.ais_threshold[2].copy_(relaxed)
+                l2_outs = torch.stack(
+                    [self._forward_sparse_layer(2, s) for s in l2_tensor]
+                )
+                if float((l2_outs > 0).to(torch.float32).mean().item()) < 0.01:
+                    self.ais_threshold[2].zero_()
+                    l2_outs = torch.stack(
+                        [self._forward_sparse_layer(2, s) for s in l2_tensor]
+                    )
         self._calibrate_bcm_state(2, l2_outs)
 
         # 2b. Calibrate L2 -> L0 baseline velocity head quietly

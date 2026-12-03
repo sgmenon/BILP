@@ -41,7 +41,7 @@ def test_lock_inhibitory_bias_prevents_ratchet_and_keeps_weights_plastic() -> No
     kp_b = torch.tensor([0.05])
     kp_w = torch.tensor([0.05])
 
-    # Positive error -> wants more output -> less inhibition; under old rule bias[1] ratchets > 0
+    # Positive error -> wants more output -> less inhibition; GABA_A bias stays locked at 0
     for _ in range(15):
         backout_sparse_layer(
             layer,
@@ -55,7 +55,6 @@ def test_lock_inhibitory_bias_prevents_ratchet_and_keeps_weights_plastic() -> No
             weight_learning_rate=0.05,
             minimum_weight=1e-4,
             advance_cycle=True,
-            lock_inhibitory_bias=True,
         )
 
     assert float(layer.bias[1].item()) == 0.0
@@ -78,7 +77,6 @@ def test_lock_inhibitory_bias_prevents_ratchet_and_keeps_weights_plastic() -> No
             weight_learning_rate=0.05,
             minimum_weight=1e-4,
             advance_cycle=True,
-            lock_inhibitory_bias=True,
         )
 
     assert float(layer.bias[1].item()) == 0.0
@@ -95,7 +93,6 @@ def test_conductance_mode_exact_algebra_bounds_and_tonic_neuron() -> None:
         layer,
         source,
         source_sign=source_sign,
-        conductance_mode=True,
         leak_conductance=1.0,
         resting_potential=0.0,
         excitatory_reversal=2.0,
@@ -112,7 +109,6 @@ def test_conductance_mode_exact_algebra_bounds_and_tonic_neuron() -> None:
         layer,
         huge_src,
         source_sign=source_sign,
-        conductance_mode=True,
         leak_conductance=1.0,
         resting_potential=0.0,
         excitatory_reversal=2.0,
@@ -126,7 +122,6 @@ def test_conductance_mode_exact_algebra_bounds_and_tonic_neuron() -> None:
         torch.zeros(2),
         ais_threshold=torch.tensor([0.0]),
         source_sign=source_sign,
-        conductance_mode=True,
         leak_conductance=1.0,
         resting_potential=1.0,
         excitatory_reversal=2.0,
@@ -140,7 +135,6 @@ def test_conductance_mode_exact_algebra_bounds_and_tonic_neuron() -> None:
         torch.tensor([0.0, 2.0]),
         ais_threshold=torch.tensor([0.0]),
         source_sign=torch.tensor([-1.0, -1.0]),
-        conductance_mode=True,
         leak_conductance=1.0,
         resting_potential=1.0,
         excitatory_reversal=2.0,
@@ -165,8 +159,6 @@ def test_conductance_mode_exact_algebra_bounds_and_tonic_neuron() -> None:
         weight_learning_rate=0.05,
         minimum_weight=1e-4,
         advance_cycle=True,
-        lock_inhibitory_bias=True,
-        conductance_mode=True,
         leak_conductance=1.0,
         resting_potential=0.0,
         excitatory_reversal=2.0,
@@ -184,15 +176,13 @@ def test_pong_v45_calibration_correct_and_roundtrip(tmp_path: Path) -> None:
     for i in range(40):
         frames.append(env.step(1 if i % 2 == 0 else -1).frame)
 
-    for cond_mode in ("motor", "all"):
+    for use_cerebellum in (False, True):
         model = DirectFeedbackV1CerebellarPong(
-            sm_layout="1d",
-            sm_channels=4,
-            sm_connectivity=0.12,
-            sm_sigma=0.22,
-            use_cerebellum=True,
-            lock_inhibitory_bias=True,
-            conductance_mode=cond_mode,
+            sm_layout="1d" if use_cerebellum else "2d",
+            sm_channels=4 if use_cerebellum else 1,
+            sm_connectivity=0.12 if use_cerebellum else 0.08,
+            sm_sigma=0.22 if use_cerebellum else 0.16,
+            use_cerebellum=use_cerebellum,
             reversal_scale=2.0,
             leak_conductance=1.0,
             seed=11,
@@ -211,10 +201,9 @@ def test_pong_v45_calibration_correct_and_roundtrip(tmp_path: Path) -> None:
             info = env.step(model.select_action(rec.motor_out))
         assert float(model.l_motor.bias.abs().max().item()) == 0.0
 
-        ckpt = tmp_path / f"pong_{cond_mode}.pt"
+        ckpt = tmp_path / f"pong_cb_{int(use_cerebellum)}.pt"
         model.save(ckpt)
         loaded = DirectFeedbackV1CerebellarPong.load(ckpt)
-        assert loaded.lock_inhibitory_bias is True
-        assert loaded.conductance_mode == cond_mode
         assert loaded.reversal_scale == 2.0
+        assert loaded.leak_conductance == 1.0
         assert float(loaded.l_motor.bias.abs().max().item()) == 0.0
