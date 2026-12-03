@@ -731,11 +731,8 @@ class CerebellarMovingDotPredictor:
 
     @staticmethod
     def _opponent_velocity_error(target_v: Tensor, pred_v: Tensor) -> Tensor:
-        """Compute signed ON/OFF opponent velocity error from target and predicted L0 pairs."""
-        t_pairs = target_v.view(-1, 2)
-        p_pairs = pred_v.view(-1, 2)
-        err = (t_pairs[:, 0] - t_pairs[:, 1]) - (p_pairs[:, 0] - p_pairs[:, 1])
-        return torch.stack([err, -err], dim=1).flatten()
+        """Compute per-channel rectified ON/OFF velocity error without pos=neg cancellation nullspace."""
+        return target_v - pred_v
 
     def correct(
         self,

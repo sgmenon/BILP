@@ -1814,7 +1814,14 @@ class DeepMovingDotPredictor:
         self._update_bcm_activity(record)
         flat_target = target_delta.flatten()
         error = flat_target - record.predicted_delta.flatten()
-        output_correction = torch.stack([error, -error], dim=1).flatten()
+        pred_pairs = record.output.view(-1, 2)
+        output_correction = torch.stack(
+            [
+                torch.relu(flat_target) - pred_pairs[:, 0],
+                torch.relu(-flat_target) - pred_pairs[:, 1],
+            ],
+            dim=1,
+        ).flatten()
         output_index = self.output_layer_index
         last_source = record.layer_source[output_index]
         self._update_layer(
@@ -1825,10 +1832,7 @@ class DeepMovingDotPredictor:
         )
 
         output_layer = self.layers[output_index]
-        hidden_output_correction = torch.stack(
-            [error, -error],
-            dim=1,
-        ).flatten()
+        hidden_output_correction = output_correction
         output_edge_correction = (
             hidden_output_correction[output_layer.target_index]
             * self._effective_edge_sign(output_index, last_source)

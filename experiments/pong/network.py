@@ -1389,8 +1389,14 @@ class DirectFeedbackV1CerebellarPong:
         self._update_ema_homeostasis(2, record.v1_pred_out, regulate_bias=False)
 
         if torch.any(record.prev_v1_3_state > 0):
+            true_delta = record.frame - record.prev_frame
+            pred_pairs = record.v1_pred_out.view(self.pixel_count, 2)
             v1_pred_err = torch.stack(
-                [record.signed_delta_error, -record.signed_delta_error], dim=1
+                [
+                    torch.relu(true_delta) - pred_pairs[:, 0],
+                    torch.relu(-true_delta) - pred_pairs[:, 1],
+                ],
+                dim=1,
             ).flatten()
             delta_v1_3 = self._backout_layer(
                 2,

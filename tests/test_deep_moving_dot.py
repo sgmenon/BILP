@@ -122,6 +122,7 @@ def test_integrals_decay_once_when_two_corrections_share_a_cycle() -> None:
     previous = torch.zeros(2, 2)
     current = torch.ones(2, 2)
     model.prime_state(previous)
+    model.layers[-1].weight.zero_()
     record = model.forward(current)
 
     model.correct_hidden_requests(record, record.hidden)

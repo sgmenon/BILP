@@ -257,10 +257,10 @@ A neuron's somatic voltage and calcium environment are shared across its dendrit
 
 ### Terminal (output-layer) error
 
-At any terminal layer where a physical target exists, the signed scalar error $e$ is split across paired non-negative opponent channels as $[+e, -e]$:
+At any terminal layer where a physical target exists, paired non-negative opponent channels receive per-channel errors:
 
-- **Sensory residual prediction:** $e_p = (x_p[t] - x_p[t-1]) - (\widehat{\Delta x}_p^+ - \widehat{\Delta x}_p^-)$, yielding $+e_p$ on the ON channel and $-e_p$ on the OFF channel.
-- **Opponent motor control:** A signed directional error $e_{\mathrm{lat}}$ yields $[-e_{\mathrm{lat}}, +e_{\mathrm{lat}}]$ on `[Left, Right]` motor outputs.
+- **Sensory residual prediction (rectified ON/OFF channels):** Rather than subtracting $\widehat{\Delta x}_p^+ - \widehat{\Delta x}_p^-$ before computing error (which introduces a co-saturation nullspace where $\widehat{\Delta x}_p^+ = \widehat{\Delta x}_p^- \approx E_E$ has zero net error), the observed frame change $\Delta x_p = x_p[t] - x_p[t-1]$ is split into non-negative ON and OFF targets $\Delta x_p^+ = \operatorname{ReLU}(\Delta x_p)$ and $\Delta x_p^- = \operatorname{ReLU}(-\Delta x_p)$, giving each channel its own direct residual $[\Delta x_p^+ - \widehat{\Delta x}_p^+,\; \Delta x_p^- - \widehat{\Delta x}_p^-]$.
+- **Opponent motor control:** A signed directional error $e_{\mathrm{lat}}$ yields $[-e_{\mathrm{lat}}, +e_{\mathrm{lat}}]$ on tonic antagonist `[Left, Right]` motor outputs.
 
 ### Hidden-layer credit propagation
 
