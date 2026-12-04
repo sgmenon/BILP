@@ -439,7 +439,7 @@ class DirectFeedbackV1CerebellarPong:
         )
         if self.v1_2_mode == "local":
             m_pred = build_spatial_mask(
-                v1_2_coords, pix_pair_coords, 0.06, 0.10, generator
+                v1_2_coords, pix_pair_coords, 0.16, 0.14, generator
             )
             self.v1_pred.filter_edges(m_pred)
 
@@ -772,7 +772,9 @@ class DirectFeedbackV1CerebellarPong:
         self.correction_gain_adaptation_rate = 0.0
         self.minimum_gain_ratio = 0.25
         self.maximum_gain_ratio = 4.0
+        self.derivative_gain = 0.25
         self._vis_err_ema: float | None = None
+        self._prev_drive = [torch.zeros(layer.target_count) for layer in self.layers]
         self.neuron_bias_proportional_gain = [
             torch.full((layer.target_count,), bias_proportional_gain)
             for layer in self.layers
@@ -851,6 +853,7 @@ class DirectFeedbackV1CerebellarPong:
         ]
         self.neuron_kp_w = [k.to(dev) for k in self.neuron_kp_w]
         self.neuron_kp_b = [k.to(dev) for k in self.neuron_kp_b]
+        self._prev_drive = [d.to(dev) for d in self._prev_drive]
         self.prev_frame = self.prev_frame.to(dev)
         self.prev_pred = self.prev_pred.to(dev)
         self.vel_trace = self.vel_trace.to(dev)
@@ -1230,11 +1233,17 @@ class DirectFeedbackV1CerebellarPong:
         learning_rate_scale: float = 1.0,
     ) -> Tensor:
         stop_grad_layers = (0, self.sm_idx)
+        if self.derivative_gain > 0.0:
+            prev = self._prev_drive[layer_index]
+            damped_error = target_error + self.derivative_gain * (target_error - prev)
+            self._prev_drive[layer_index] = 0.5 * prev + 0.5 * target_error.detach()
+        else:
+            damped_error = target_error
         return backout_sparse_layer(
             self.layers[layer_index],
             self.bias_controllers[layer_index],
             source,
-            target_error,
+            damped_error,
             neuron_weight=self.neuron_weight[layer_index],
             source_sign=self.layer_source_signs[layer_index],
             neuron_dendritic_bias_gain=self.neuron_kp_b[layer_index],
@@ -1455,7 +1464,7 @@ class DirectFeedbackV1CerebellarPong:
             self._modulate_kp_from_dopamine(5, delta_mot, self.elig_motor, rate=0.05)
 
         # Bounded signed motor error [-1, +1]: positive impact_error means ball is Right of paddle
-        norm_err = max(-1.0, min(1.0, float(impact_error) / 5.0))
+        norm_err = max(-1.0, min(1.0, float(impact_error) / 2.5))
         step_scale = min(4.0, math.sqrt(float(max(1, self._steps_since_impact))))
 
         if miss:

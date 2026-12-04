@@ -92,10 +92,14 @@ This adds **zero learned parameters per synapse**: $g_L$ and $E$ are fixed globa
 
 ## 3. Post-Synaptic Plasticity: Dendritic PI Bias (STP) & Soft-Bounded Weights
 
-When postsynaptic neuron $j$ receives a signed correction signal $e_j[t]$ (either external error at a terminal layer or propagated credit from downstream layers), it first converts the output-space correction into somatic drive space by dividing by its positive output gain $a_j > 0$:
+When postsynaptic neuron $j$ receives a signed correction signal $e_j[t]$ (either external error at a terminal layer or propagated credit from downstream layers), it converts the output-space correction into somatic drive space by dividing by its positive output gain $a_j > 0$ and applies a neuron-owned filtered derivative term ($K_D \ge 0$, equivalent up to scale to subtracting a decayed history trace $\alpha\, \bar{d}_j[t-1]$) to damp overshoot while sharpening transient error impulses:
 
 $$
-d_j[t] = \frac{e_j[t]}{a_j} \qquad \bigl(\text{implemented defensively as } \tfrac{e_j[t]}{\max(a_j, 10^{-12})}\bigr).
+d_j^{\mathrm{raw}}[t] = \frac{e_j[t]}{a_j},
+\qquad
+d_j[t] = d_j^{\mathrm{raw}}[t] + K_D\bigl(d_j^{\mathrm{raw}}[t] - \bar{d}_j[t-1]\bigr),
+\qquad
+\bar{d}_j[t] = 0.5\, \bar{d}_j[t-1] + 0.5\, d_j^{\mathrm{raw}}[t].
 $$
 
 Because $a_j > 0$ by construction (and is presently locked at $a_j = 1$), $a_j$ cannot reach $0$; the $10^{-12}$ floor is strictly a defensive numerical guard.
@@ -372,7 +376,7 @@ Sensory Frame x[t] ──▶ (+)◀──(-)── Top-down prediction x̂[t]   
 - **Leaky integral trace $I\_{ij}$ ↔ slow H2S / protein-persulfidation maintenance** [[7](#references), [8](#references), [14](#references)].
 - **Neuron-owned $(F_j, S_j)$ ↔ BCM-like metaplasticity & AIS homeostatic plasticity** [[13](#references), [16](#references), [17](#references)].
 - **Correction-persistence $p_j[t]$:** An engineering control hypothesis for separating steady drift from oscillation; no molecular equivalence is claimed.
-- **No $K_D$ term:** Calcium buffering (e.g., calbindin [[9](#references)]) motivates investigating derivative damping, but no $K_D$ term is currently implemented.
+- **Filtered derivative damping ($K_D$) ↔ delayed self-inhibition / adaptation:** Rewritten up to constant scale as $d_j[t] - \alpha\, \bar{d}_j[t-1]$ ($\alpha = \frac{K_D}{1 + K_D}$), the $O(N)$ derivative term models cell-intrinsic adaptation currents ($I_{\mathrm{AHP}}$, M-current) and delayed inhibitory feedback (Golgi / PV interneurons), braking overshoot without requiring external amplification.
 
 ### Important non-equivalences
 
