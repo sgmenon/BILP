@@ -21,7 +21,7 @@ from experiments.common.sparse_connections import (
     OpponentFeedbackLayer,
     SparseConnectionLayer,
     TwoInputComparatorLayer,
-    apply_purkinje_basket_wta,
+    apply_wta,
     build_spatial_mask,
     count_coordinates,
     forward_sparse_layer,
@@ -577,9 +577,7 @@ class CerebellarMovingDotPredictor:
 
     def _apply_purkinje_basket_wta(self, activations: Tensor) -> Tensor:
         """Apply basket-cell lateral inhibition within spatial radius 0.5 * sqrt(connectivity_ratio)."""
-        return apply_purkinje_basket_wta(
-            activations, self.purkinje_basket_neighbor_mask
-        )
+        return apply_wta(activations, self.purkinje_basket_neighbor_mask)
 
     def _forward_sparse_layer(self, layer_index: int, source: Tensor) -> Tensor:
         """Forward pass through a signed sparse layer with AIS threshold."""

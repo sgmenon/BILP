@@ -40,7 +40,7 @@ from experiments.common.sparse_connections import (
     OpponentFeedbackLayer,
     SparseConnectionLayer,
     TwoInputComparatorLayer,
-    apply_purkinje_basket_wta,
+    apply_wta,
     build_spatial_mask,
     count_coordinates,
     forward_sparse_layer,
@@ -938,7 +938,10 @@ class DirectFeedbackV1CerebellarPong:
 
     def _forward_sparse_layer(self, layer_index: int, source: Tensor) -> Tensor:
         wta_mask = None
-        if layer_index == self.sm_idx:
+        wta_col_size = None
+        if layer_index == self.v1_3_idx and self.v1_2_mode == "local":
+            wta_col_size = self.v1_2_channels
+        elif layer_index == self.sm_idx:
             wta_mask = self.sm_basket_neighbor_mask
         elif self.use_cerebellum and layer_index == 4:
             wta_mask = self.purkinje_basket_neighbor_mask
@@ -949,6 +952,7 @@ class DirectFeedbackV1CerebellarPong:
             neuron_weight=self.neuron_weight[layer_index],
             source_sign=self.layer_source_signs[layer_index],
             wta_neighbor_mask=wta_mask,
+            wta_column_size=wta_col_size,
             leak_conductance=self.leak_conductance,
             resting_potential=self._layer_resting_potential(layer_index),
             excitatory_reversal=self.reversal_scale,
@@ -957,9 +961,7 @@ class DirectFeedbackV1CerebellarPong:
         return target
 
     def _apply_purkinje_basket_wta(self, activations: Tensor) -> Tensor:
-        return apply_purkinje_basket_wta(
-            activations, self.purkinje_basket_neighbor_mask
-        )
+        return apply_wta(activations, self.purkinje_basket_neighbor_mask)
 
     def apply_motor_efference(self, action: int) -> None:
         """Sync ZOH efference copy with an externally driven calibration action."""

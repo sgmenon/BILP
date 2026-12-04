@@ -354,7 +354,7 @@ def render_pong_gif(
         g = model.grid_size
         im_frame = info.frame.detach().cpu().view(g, g).numpy()
         im_pred = rec.predicted_input.detach().cpu().view(g, g).numpy()
-        im_res = rec.inhibited_input_pos.detach().cpu().view(g, g).numpy()
+        im_err = im_frame - im_pred
 
         for ax in axes:
             ax.clear()
@@ -369,8 +369,10 @@ def render_pong_gif(
         axes[1].imshow(im_pred, cmap="viridis", vmin=0.0, vmax=1.0)
         axes[1].set_title("V1->Input Prediction", color="white", fontsize=10)
 
-        axes[2].imshow(im_res, cmap="magma", vmin=0.0, vmax=1.0)
-        axes[2].set_title("Direct Inhibited Input (ReLU)", color="white", fontsize=10)
+        axes[2].imshow(im_err, cmap="RdBu_r", vmin=-1.0, vmax=1.0)
+        axes[2].set_title(
+            "Pred Error (x - x̂) [+Red/-Blue]", color="white", fontsize=10
+        )
 
         axes[3].bar(
             ["Left", "Right"],

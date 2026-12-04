@@ -15,7 +15,7 @@ Experiments on `5×5` moving-dot prediction exposed three structural flaws in th
 ### Part A: Direct Per-Neuron Subtractive Feedback (`DirectFeedbackLayer`)
 
 - Instead of duplicating sensory neurons into interleaved `[2k, 2k+1]` pairs, each sensory neuron $i \in \{0 \dots N-1\}$ (`16×16 = 256` pixels) directly receives top-down inhibitory prediction $\hat{x}_i[t]$ learned from V1:
-  $$e_i[t] = x_i[t] - w^{\mathrm{fb}}_i \hat{x}_i[t], \qquad r_i[t] = \operatorname{ReLU}(e_i[t]).$$
+  $$e_i[t] = x_i[t] - w^{\mathrm{fb}}_i \hat{x}_i[t], \qquad r_i[t] = \mathrm{ReLU}(e_i[t]).$$
 - Static features (walls and stationary paddle) are cancelled directly at the input neurons, while moving ball pixels and paddle motion edges survive inhibition and drive V1.
 
 ### Part B: Faithful V1 Microcolumns with Oriented Line Connectivity (`OrientedV1Microcolumns`)

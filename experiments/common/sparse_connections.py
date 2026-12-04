@@ -672,34 +672,44 @@ def build_spatial_mask(
     return keep
 
 
-def apply_purkinje_basket_wta(
+def apply_wta(
     activations: Tensor,
     neighbor_mask: Tensor | None,
+    *,
+    column_size: int | None = None,
+    beta: float = 4.0,
 ) -> Tensor:
-    """Apply basket-cell lateral inhibition within the given spatial neighbor mask."""
-    if neighbor_mask is None or not torch.any(activations > 0):
+    """Apply smooth stellate/basket-cell lateral inhibition via local masked softmax scaling.
+
+    Each active neuron j is scaled by its local softmax share within its competition
+    neighborhood (either a fast O(N) minicolumn of size `column_size` or a spatial
+    `neighbor_mask` including self). Isolated active neurons keep 100% of their drive;
+    inactive neurons remain 0.
+    """
+    if not torch.any(activations > 0):
+        return activations
+    if column_size is not None and column_size > 1:
+        col = activations.view(-1, column_size)
+        active = col > 0
+        logits = torch.where(active, beta * col, torch.full_like(col, -1e9))
+        share = torch.softmax(logits, dim=1)
+        return torch.where(active, col * share, torch.zeros_like(col)).reshape_as(
+            activations
+        )
+    if neighbor_mask is None:
         return activations
     n = activations.numel()
-    nbr_vals = torch.where(
-        neighbor_mask,
-        activations.unsqueeze(0),
-        torch.zeros_like(activations).unsqueeze(0),
+    eye = torch.eye(n, dtype=torch.bool, device=activations.device)
+    hood = neighbor_mask | eye
+    active = activations > 0
+    valid = hood & active.unsqueeze(0)
+    logits = torch.where(
+        valid,
+        beta * activations.unsqueeze(0),
+        torch.full((n, n), -1e9, dtype=activations.dtype, device=activations.device),
     )
-    nbr_max = nbr_vals.max(dim=1).values
-    idx = torch.arange(n, device=activations.device)
-    nbr_min_tie_idx = (
-        torch.where(
-            neighbor_mask & (activations.unsqueeze(0) == nbr_max.unsqueeze(1)),
-            idx.unsqueeze(0),
-            n,
-        )
-        .min(dim=1)
-        .values
-    )
-    is_winner = (activations > 0) & (
-        (activations > nbr_max) | ((activations == nbr_max) & (idx < nbr_min_tie_idx))
-    )
-    return torch.where(is_winner, activations, torch.zeros_like(activations))
+    share = torch.softmax(logits, dim=1).diagonal()
+    return torch.where(active, activations * share, torch.zeros_like(activations))
 
 
 def integrate_sparse_layer(
@@ -738,6 +748,8 @@ def forward_sparse_layer(
     edge_sign: Tensor | None = None,
     source_sign: Tensor | None = None,
     wta_neighbor_mask: Tensor | None = None,
+    wta_column_size: int | None = None,
+    wta_beta: float = 4.0,
     leak_conductance: float = 1.0,
     resting_potential: float | Tensor = 0.0,
     excitatory_reversal: float = 2.0,
@@ -759,6 +771,13 @@ def forward_sparse_layer(
     else:
         activated = torch.relu(integrated)
     target = activated if neuron_weight is None else neuron_weight * activated
-    if wta_neighbor_mask is not None:
-        target = apply_purkinje_basket_wta(target, wta_neighbor_mask)
+    if wta_neighbor_mask is not None or (
+        wta_column_size is not None and wta_column_size > 1
+    ):
+        target = apply_wta(
+            target,
+            wta_neighbor_mask,
+            column_size=wta_column_size,
+            beta=wta_beta,
+        )
     return target, contribution > 0, contribution

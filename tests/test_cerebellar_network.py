@@ -251,15 +251,16 @@ def test_purkinje_basket_cell_wta_respects_connectivity_radius() -> None:
     assert sparse_model.purkinje_basket_neighbor_mask is not None
 
     # Place a local plateau around (1, 1) and a distant peak around (6, 6);
-    # both regions must keep one winner while suppressed neighbors become 0.
+    # equal neighbors share drive symmetrically, weaker neighbors are shunted down,
+    # and an isolated distant peak survives untouched.
     sheet = torch.zeros(8, 8)
     sheet[1, 1] = 0.8
-    sheet[1, 2] = 0.8  # equal neighbor tie -> resolved deterministically
-    sheet[2, 1] = 0.4  # weaker neighbor -> suppressed
-    sheet[6, 6] = 0.9  # distant region -> survives independently
+    sheet[1, 2] = 0.8  # equal neighbor -> symmetric share
+    sheet[2, 1] = 0.4  # weaker neighbor -> smoothly suppressed
+    sheet[6, 6] = 0.9  # distant region -> survives untouched
     filtered = sparse_model._apply_purkinje_basket_wta(sheet.flatten()).view(8, 8)
 
-    assert torch.isclose(filtered[1, 1], torch.tensor(0.8))
-    assert float(filtered[1, 2].item()) == 0.0
-    assert float(filtered[2, 1].item()) == 0.0
+    assert float(filtered[1, 1].item()) > 0.3
+    assert float(filtered[1, 2].item()) > float(filtered[1, 1].item())
+    assert float(filtered[2, 1].item()) < 0.25 * float(filtered[1, 1].item())
     assert torch.isclose(filtered[6, 6], torch.tensor(0.9))

@@ -35,11 +35,11 @@ Throughout these equations, $i$ indexes a presynaptic source neuron with recorde
 Each incoming connection $(i \to j)$ computes a non-negative, bias-gated edge activation $g_{ij}[t]$ from source output $x_i[t] \ge 0$, weight $w_{ij}$, and edge bias $b_{ij}$:
 
 $$
-g_{ij}[t] = \mathrm{ReLU}\!\left(w_{ij}\, x_i[t] - b_{ij}\right) \ge 0,
+g_{ij}[t] = \mathrm{ReLU}\left(w_{ij}\, x_i[t] - b_{ij}\right) \ge 0,
 \qquad
 \text{with }
 \begin{cases}
-b_{ij} \ge 0 \text{ (plastic)} & \text{if } s_i > 0 \text{ (excitatory)}, \\[4pt]
+b_{ij} \ge 0 \text{ (plastic)} & \text{if } s_i > 0 \text{ (excitatory)}, \\
 b_{ij} \equiv 0 \text{ (locked)} & \text{if } s_i \le 0 \text{ (inhibitory / GABA}_A\text{)}.
 \end{cases}
 $$
@@ -47,7 +47,7 @@ $$
 A connection **participated** in the forward pass—and is therefore **eligible** for plasticity and backward credit propagation—if and only if its edge activation is strictly positive:
 
 $$
-m_{ij}[t] = \mathbb{1}\!\left[g_{ij}[t] > 0\right] \in \{0, 1\}.
+m_{ij}[t] = \mathbb{1}\left[g_{ij}[t] > 0\right] \in \{0, 1\}.
 $$
 
 Because inhibitory connections lock $b_{ij} \equiv 0$, any active inhibitory input ($x_i[t] > 0, w_{ij} \ge w_{\min} > 0$) remains eligible and cannot ratchet irreversibly shut.
@@ -59,7 +59,7 @@ For a standard neuron, aggregation is simply the signed sum of active edges **di
 $$
 u_j[t] = \underbrace{\left(\sum_{i \in \mathcal{E}_{\mathrm{in}}(j)} s_i\, g_{ij}[t]\right)}_{\text{signed sum}} \;\cdot\; \underbrace{\frac{E}{1 + \sum_{i \in \mathcal{E}_{\mathrm{in}}(j)} g_{ij}[t]}}_{\text{divisive normalization}},
 \qquad
-y_j[t] = a_j \mathrm{ReLU}\!\left(u_j[t] - \theta_j\right) \ge 0.
+y_j[t] = a_j \mathrm{ReLU}\left(u_j[t] - \theta_j\right) \ge 0.
 $$
 
 Adding the optional resting baseline $u_{\mathrm{rest},j}$ (used only for tonic pacemaker neurons, where $u_{\mathrm{rest},j} = 1$; otherwise $0$) and writing the anchor constant $g_L$ and signed bound $E_i = E\, s_i \in \{-E, +E\}$ explicitly gives the general form—mathematically identical to the steady-state conductance membrane equation [[21](#references)]:
@@ -113,7 +113,7 @@ Notice that $\sigma_{ij}[t] > 0$ for excitatory edges ($E_E > u_j$) and $\sigma_
 $$
 \tilde{c}_{ij}[t] = \sigma_{ij}[t]\, d_j[t]\, m_{ij}[t],
 \qquad
-Z_j[t] = \max\!\left(1.0,\; \sum_{k \in \mathcal{E}_{\mathrm{in}}(j)} m_{kj}[t]\, x_k[t]^2\right),
+Z_j[t] = \max\left(1.0,\; \sum_{k \in \mathcal{E}_{\mathrm{in}}(j)} m_{kj}[t]\, x_k[t]^2\right),
 \qquad
 c_{ij}[t] = \frac{\tilde{c}_{ij}[t]}{Z_j[t]}.
 $$
@@ -127,7 +127,7 @@ Each excitatory synapse ($s_i > 0$) owns a bounded leaky integral trace $I_{ij}[
 $$
 I_{ij}[t] =
 \begin{cases}
-\mathrm{clip}\!\left(\lambda\, I_{ij}[t-1] + c_{ij}[t],\; -I_{\max},\; I_{\max}\right), & s_i > 0, \\[4pt]
+\mathrm{clip}\left(\lambda\, I_{ij}[t-1] + c_{ij}[t],\; -I_{\max},\; I_{\max}\right), & s_i > 0, \\
 0, & s_i \le 0.
 \end{cases}
 $$
@@ -137,7 +137,7 @@ The dendritic bias updates via a proportional–integral (PI) rule combining fas
 $$
 \Delta b_{ij}[t] = \left(K_{P,b,j}[t]\, c_{ij}[t] + K_{I,b}\, I_{ij}[t]\right)\mathbb{1}[s_i > 0],
 \qquad
-b_{ij} \leftarrow \max\!\left(0,\; b_{ij} - \Delta b_{ij}[t]\right).
+b_{ij} \leftarrow \max\left(0,\; b_{ij} - \Delta b_{ij}[t]\right).
 $$
 
 Crucially, **$K\_{P,b,j}[t]$ and $K\_{P,w,j}[t]$ are not fixed constants**—they adapt online per neuron from correction persistence (Section 4). $K_{I,b}$ remains fixed.
@@ -155,8 +155,8 @@ Outward requests at the upper ceiling ($w_{ij} \ge w_{\max}$ with $u_{ij}[t] > 0
 $$
 w_{ij} \leftarrow
 \begin{cases}
-w_{\max} - (w_{\max} - w_{ij})\exp\!\left(-\dfrac{u_{ij}[t]}{w_{\max} - w_{ij}}\right), & u_{ij}[t] > 0, \\[10pt]
-w_{ij}\exp\!\left(\dfrac{u_{ij}[t]}{w_{ij}}\right), & u_{ij}[t] < 0,
+w_{\max} - (w_{\max} - w_{ij})\exp\left(-\dfrac{u_{ij}[t]}{w_{\max} - w_{ij}}\right), & u_{ij}[t] > 0, \\
+w_{ij}\exp\left(\dfrac{u_{ij}[t]}{w_{ij}}\right), & u_{ij}[t] < 0,
 \end{cases}
 $$
 
@@ -186,11 +186,11 @@ $$
 This single neuron-level persistence signal adapts both dendritic proportional gains shared across neuron $j$'s incoming synapses:
 
 $$
-K_{P,b,j}[t] = \mathrm{clip}\!\left(K_{P,b,j}[t-1] + \gamma\, K_{P,b,0}\, p_j[t],\; \nu_{\min} K_{P,b,0},\; \nu_{\max} K_{P,b,0}\right),
+K_{P,b,j}[t] = \mathrm{clip}\left(K_{P,b,j}[t-1] + \gamma\, K_{P,b,0}\, p_j[t],\; \nu_{\min} K_{P,b,0},\; \nu_{\max} K_{P,b,0}\right),
 $$
 
 $$
-K_{P,w,j}[t] = \mathrm{clip}\!\left(K_{P,w,j}[t-1] + \gamma\, K_{P,w,0}\, p_j[t],\; \nu_{\min} K_{P,w,0},\; \nu_{\max} K_{P,w,0}\right),
+K_{P,w,j}[t] = \mathrm{clip}\left(K_{P,w,j}[t-1] + \gamma\, K_{P,w,0}\, p_j[t],\; \nu_{\min} K_{P,w,0},\; \nu_{\max} K_{P,w,0}\right),
 $$
 
 where $K_{P,b,0}$ and $K_{P,w,0}$ are initial gain scales, $\gamma$ is the adaptation rate, and $[\nu_{\min}, \nu_{\max}]$ are relative saturation bounds.
@@ -215,7 +215,7 @@ $$
 where $F_j$ is the fast recent activity EMA ($\alpha \gg \beta$) and $S_j$ is the slower historical reference EMA, both initialized during calibration to the neuron's baseline mean squared activity $S_{j,0}$. To prevent slow target runaway over long runs, $S_j$ is clamped relative to its calibrated baseline:
 
 $$
-S_j[t] \leftarrow \mathrm{clip}\!\left(S_j[t],\; 0.5\, S_{j,0},\; 2.0\, S_{j,0}\right).
+S_j[t] \leftarrow \mathrm{clip}\left(S_j[t],\; 0.5\, S_{j,0},\; 2.0\, S_{j,0}\right).
 $$
 
 ### Homeostatic AIS gain & fan-in-scaled threshold drift
@@ -225,21 +225,21 @@ From $(F_j, S_j)$, neuron $j$ forms the dimensionless activity ratio $\rho_j$ an
 $$
 \rho_j[t] = \sqrt{\frac{F_j[t] + \epsilon_A}{S_j[t] + \epsilon_A}},
 \qquad
-\delta_{\mathrm{RMS},j}[t] = \mathrm{clip}\!\left(\frac{\sqrt{F_j[t] + 10^{-6}} - \sqrt{S_j[t] + 10^{-6}}}{\sqrt{S_j[t] + 10^{-6}}},\; -1,\; \delta_{\max}\right).
+\delta_{\mathrm{RMS},j}[t] = \mathrm{clip}\left(\frac{\sqrt{F_j[t] + 10^{-6}} - \sqrt{S_j[t] + 10^{-6}}}{\sqrt{S_j[t] + 10^{-6}}},\; -1,\; \delta_{\max}\right).
 $$
 
 1. **Neuron AIS plasticity gain ($K\_{P,\mathrm{AIS},j}$):** Overactivity ($\rho_j > 1$) lowers $K_{P,\mathrm{AIS},j}$; underactivity ($\rho_j < 1$) raises it:
    $$
-   K_{P,\mathrm{AIS},j}[t] = \mathrm{clip}\!\left(K_{P,\mathrm{AIS},j}[t-1] + \beta\, K_{P,b,0}\, (1 - \rho_j[t]),\; \mu_{\min} K_{P,b,0},\; \mu_{\max} K_{P,b,0}\right).
+   K_{P,\mathrm{AIS},j}[t] = \mathrm{clip}\left(K_{P,\mathrm{AIS},j}[t-1] + \beta\, K_{P,b,0}\, (1 - \rho_j[t]),\; \mu_{\min} K_{P,b,0},\; \mu_{\max} K_{P,b,0}\right).
    $$
 2. **Fan-in-scaled threshold regulation:** Rather than using arbitrary per-layer drift constants, threshold drift scales with the layer's mean fan-in $\overline{K}_{\mathrm{in}} = E / N_{\mathrm{target}}$:
    - **Somatic AIS regulation** (applied to the single somatic threshold $\theta_j$, whose pre-activation fluctuations scale as $1/\sqrt{\overline{K}_{\mathrm{in}}}$ by the Central Limit Theorem):
      $$
-     \theta_j \leftarrow \max\!\left(0,\; \theta_j + \frac{h_{\mathrm{som}}}{\sqrt{\overline{K}_{\mathrm{in}}}}\, K_{P,b,0}\, \delta_{\mathrm{RMS},j}[t]\right).
+     \theta_j \leftarrow \max\left(0,\; \theta_j + \frac{h_{\mathrm{som}}}{\sqrt{\overline{K}_{\mathrm{in}}}}\, K_{P,b,0}\, \delta_{\mathrm{RMS},j}[t]\right).
      $$
    - **Dendritic bias regulation** (applied across all $\overline{K}_{\mathrm{in}}$ excitatory incoming dendrites, with $b_{ij} \equiv 0$ preserved on inhibitory edges):
      $$
-     b_{ij} \leftarrow \max\!\left(0,\; b_{ij} + \frac{1}{\overline{K}_{\mathrm{in}}}\, K_{P,b,0}\, \delta_{\mathrm{RMS},j}[t]\right) \cdot \mathbb{1}[s_i > 0].
+     b_{ij} \leftarrow \max\left(0,\; b_{ij} + \frac{1}{\overline{K}_{\mathrm{in}}}\, K_{P,b,0}\, \delta_{\mathrm{RMS},j}[t]\right) \cdot \mathbb{1}[s_i > 0].
      $$
      For inhibitory synapses ($s_i < 0$), $b_{ij}$ remains locked at $0$; in tonic motor nuclei driven purely by $\mathrm{GABA}_A$ inhibition, resting drive is governed smoothly by $u_{\mathrm{rest},j}$ and inhibitory weights $w_{ij}$.
 
@@ -259,7 +259,7 @@ A neuron's somatic voltage and calcium environment are shared across its dendrit
 
 At any terminal layer where a physical target exists, paired non-negative opponent channels receive per-channel errors:
 
-- **Sensory residual prediction (rectified ON/OFF channels):** Rather than subtracting $\widehat{\Delta x}_p^+ - \widehat{\Delta x}_p^-$ before computing error (which introduces a co-saturation nullspace where $\widehat{\Delta x}_p^+ = \widehat{\Delta x}_p^- \approx E_E$ has zero net error), the observed frame change $\Delta x_p = x_p[t] - x_p[t-1]$ is split into non-negative ON and OFF targets $\Delta x_p^+ = \operatorname{ReLU}(\Delta x_p)$ and $\Delta x_p^- = \operatorname{ReLU}(-\Delta x_p)$, giving each channel its own direct residual $[\Delta x_p^+ - \widehat{\Delta x}_p^+,\; \Delta x_p^- - \widehat{\Delta x}_p^-]$.
+- **Sensory residual prediction (rectified ON/OFF channels):** Rather than subtracting $\widehat{\Delta x}_p^+ - \widehat{\Delta x}_p^-$ before computing error (which introduces a co-saturation nullspace where $\widehat{\Delta x}_p^+ = \widehat{\Delta x}_p^- \approx E_E$ has zero net error), the observed frame change $\Delta x_p = x_p[t] - x_p[t-1]$ is split into non-negative ON and OFF targets $\Delta x_p^+ = \\mathrm{ReLU}(\Delta x_p)$ and $\Delta x_p^- = \\mathrm{ReLU}(-\Delta x_p)$, giving each channel its own direct residual $[\Delta x_p^+ - \widehat{\Delta x}_p^+,\; \Delta x_p^- - \widehat{\Delta x}_p^-]$.
 - **Opponent motor control:** A signed directional error $e_{\mathrm{lat}}$ yields $[-e_{\mathrm{lat}}, +e_{\mathrm{lat}}]$ on tonic antagonist `[Left, Right]` motor outputs.
 
 ### Hidden-layer credit propagation
@@ -273,7 +273,7 @@ $$
 \qquad
 d_j[t] = \frac{e_j[t]}{a_j},
 \qquad
-m_{ij}[t] = \mathbb{1}\!\left[g_{ij}[t] > 0\right].
+m_{ij}[t] = \mathbb{1}\left[g_{ij}[t] > 0\right].
 $$
 
 Notice how $e_j[t]$ at neuron $j$ maps to each synapse:
@@ -285,9 +285,9 @@ Notice how $e_j[t]$ at neuron $j$ maps to each synapse:
 
 $$
 e_i^{\mathrm{prev}}[t] =
-\mathbb{1}\!\left[x_i[t] > 0\right] \cdot
+\mathbb{1}\left[x_i[t] > 0\right] \cdot
 \frac{\sum_{j \in \mathcal{E}_{\mathrm{out}}(i)} w_{ij}\, \tilde{c}_{ij}[t]}
-{\bar{w} + \sum_{j \in \mathcal{E}_{\mathrm{out}}(i)} w_{ij}\, \mathbb{1}\!\left[|d_j[t]| > 10^{-6} \;\wedge\; m_{ij}[t] = 1\right]}.
+{\bar{w} + \sum_{j \in \mathcal{E}_{\mathrm{out}}(i)} w_{ij}\, \mathbb{1}\left[|d_j[t]| > 10^{-6} \;\wedge\; m_{ij}[t] = 1\right]}.
 $$
 
 This propagated scalar $e_i^{\mathrm{prev}}[t]$ then becomes the target correction $e_j[t]$ for the preceding layer.
@@ -322,8 +322,13 @@ Experiments in this repository compose networks from four reusable structural mo
 
 ### Cerebellar / MPC-style expansion–bottleneck & sensorimotor bridges
 
+- **Local stellate/basket-cell lateral inhibition (soft masked-softmax WTA):** Rather than a discontinuous hard `argmax`, local lateral competition scales each active neuron $j$ smoothly by its masked-softmax share within its local neighborhood $\mathcal{N}(j) \cup \{j\}$ (either a spatial radius mask on $L_{\mathrm{sm}}$ / $L_p$ or a per-location cortical minicolumn on `V1_3`):
+  $$
+  y_j^{\mathrm{WTA}} = y_j \cdot \frac{\exp(\beta\, y_j)}{\sum_{k \in \mathcal{N}(j) \cup \{j\}} \mathbb{1}[y_k > 0]\, \exp(\beta\, y_k)} \quad (\text{and } 0 \text{ when } y_j = 0).
+  $$
+  Isolated active neurons retain $100\%$ of their drive, while competing neighbors are smoothly shunted down.
 - **Proximally connected sensorimotor bridge ($L\_{\mathrm{sm}}$):** Inspired by primate parietal / smooth-pursuit (`FEF_sem`) visuomotor transforms, $L_{\mathrm{sm}}$ bridges cortical visual features (`V1_3`) to motor coordinates using broader proximal locality than V1 (either a 2D retinotopic sheet or a 1D effector-axis strip with full-depth, axis-proximal receptive fields and lateral WTA). Its output sign is inhibitory ($-1$) when driving a tonic motor nucleus directly, or excitatory / paired ($\pm 1$) when feeding a cerebellum.
-- **Granule expansion ($L_g$) & Purkinje bottleneck ($L_p$):** In cerebellar MPC mode, $L_g$ expands sensorimotor features and motor efference copy (`ZOH` $L_{\mathrm{motor}}[t-1]$) into a sparse high-dimensional representation (optionally pixel-interleaving 2D cortical features with vertically tiled 1D $L_{\mathrm{sm}}$) trained densely every frame via next-state prediction (`lg_pred`). Compressed, 100% inhibitory Purkinje cells ($L_p$) apply lateral basket-cell winner-take-all (WTA) competition before driving motor output [[12](#references)].
+- **Granule expansion ($L_g$) & Purkinje bottleneck ($L_p$):** In cerebellar MPC mode, $L_g$ expands sensorimotor features and motor efference copy (`ZOH` $L_{\mathrm{motor}}[t-1]$) into a sparse high-dimensional representation (optionally pixel-interleaving 2D cortical features with vertically tiled 1D $L_{\mathrm{sm}}$) trained densely every frame via next-state prediction (`lg_pred`). Compressed, 100% inhibitory Purkinje cells ($L_p$) apply lateral basket-cell WTA competition before driving motor output [[12](#references)].
 
 ### Tonic pacemaker neurons
 
