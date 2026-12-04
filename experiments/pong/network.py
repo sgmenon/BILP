@@ -769,9 +769,10 @@ class DirectFeedbackV1CerebellarPong:
         self.ais_threshold = [torch.zeros(layer.target_count) for layer in self.layers]
         self.neuron_weight = [torch.ones(layer.target_count) for layer in self.layers]
         self._zero_inhibitory_biases()
-        self.correction_gain_adaptation_rate = 3e-4
+        self.correction_gain_adaptation_rate = 0.0
         self.minimum_gain_ratio = 0.25
         self.maximum_gain_ratio = 4.0
+        self._vis_err_ema: float | None = None
         self.neuron_bias_proportional_gain = [
             torch.full((layer.target_count,), bias_proportional_gain)
             for layer in self.layers
@@ -785,23 +786,6 @@ class DirectFeedbackV1CerebellarPong:
             for layer in self.layers
         ]
         self._integrals_advanced = False
-        self.dopamine_layer_indices = (self.motor_hidden_idx, self.motor_idx)
-        self.anchor_weights: dict[int, Tensor] = {
-            idx: self.layers[idx].weight.detach().clone()
-            for idx in self.dopamine_layer_indices
-        }
-        self.anchor_biases: dict[int, Tensor] = {
-            idx: self.layers[idx].bias.detach().clone()
-            for idx in self.dopamine_layer_indices
-        }
-        self.anchor_integrals: dict[int, Tensor] = {
-            idx: self.bias_controllers[idx].integral.detach().clone()
-            for idx in self.dopamine_layer_indices
-        }
-        self.anchor_kp_w: dict[int, Tensor] = {
-            idx: self.neuron_kp_w[idx].detach().clone()
-            for idx in self.dopamine_layer_indices
-        }
 
         self.elig_decay = 0.92
         self.td_gamma = 0.93
@@ -867,10 +851,6 @@ class DirectFeedbackV1CerebellarPong:
         ]
         self.neuron_kp_w = [k.to(dev) for k in self.neuron_kp_w]
         self.neuron_kp_b = [k.to(dev) for k in self.neuron_kp_b]
-        self.anchor_weights = {i: t.to(dev) for i, t in self.anchor_weights.items()}
-        self.anchor_biases = {i: t.to(dev) for i, t in self.anchor_biases.items()}
-        self.anchor_integrals = {i: t.to(dev) for i, t in self.anchor_integrals.items()}
-        self.anchor_kp_w = {i: t.to(dev) for i, t in self.anchor_kp_w.items()}
         self.prev_frame = self.prev_frame.to(dev)
         self.prev_pred = self.prev_pred.to(dev)
         self.vel_trace = self.vel_trace.to(dev)
@@ -1277,77 +1257,6 @@ class DirectFeedbackV1CerebellarPong:
             inhibitory_reversal=-self.reversal_scale,
         )
 
-    def _dopamine_gates(self, idx: int) -> tuple[Tensor | float, Tensor | float]:
-        """Compute normalized synaptic and neuronal eligibility gates in [0, 1] for layer `idx`."""
-        layer = self.layers[idx]
-        if self.use_cerebellum:
-            if idx == 4:
-                edge_e = (
-                    self.elig_lg[layer.source_index] * self.elig_lp[layer.target_index]
-                )
-                neur_e = self.elig_lp
-            elif idx == 5:
-                edge_e = self.elig_lp[layer.source_index]
-                neur_e = self.elig_motor
-            else:
-                return 1.0, 1.0
-        else:
-            if idx == 4:
-                edge_e = (
-                    self.elig_sm_source[layer.source_index]
-                    * self.elig_sm[layer.target_index]
-                )
-                neur_e = self.elig_sm
-            elif idx == 5:
-                edge_e = self.elig_sm[layer.source_index]
-                neur_e = self.elig_motor
-            else:
-                return 1.0, 1.0
-        e_max = float(edge_e.max().item())
-        n_max = float(neur_e.max().item())
-        edge_gate: Tensor | float = (edge_e / e_max) if e_max > 1e-8 else 0.0
-        neur_gate: Tensor | float = (neur_e / n_max) if n_max > 1e-8 else 0.0
-        return edge_gate, neur_gate
-
-    def apply_dopamine(self, signal: float, *, use_eligibility: bool = True) -> None:
-        """Broadcast scalar dopamine in [-1, +1] to synapse/neuron anchors on motor layers."""
-        if signal == 0.0:
-            return
-        strength = min(1.0, abs(float(signal)))
-        lock_in = signal > 0.0
-        for idx in self.dopamine_layer_indices:
-            if use_eligibility:
-                edge_gate, neur_gate = self._dopamine_gates(idx)
-            else:
-                edge_gate, neur_gate = 1.0, 1.0
-            e_step = strength * edge_gate
-            n_step = strength * neur_gate
-            layer = self.layers[idx]
-            ctrl = self.bias_controllers[idx]
-            if lock_in:
-                self.anchor_weights[idx].add_(
-                    e_step * (layer.weight - self.anchor_weights[idx])
-                )
-                self.anchor_biases[idx].add_(
-                    e_step * (layer.bias - self.anchor_biases[idx])
-                )
-                self.anchor_integrals[idx].add_(
-                    e_step * (ctrl.integral - self.anchor_integrals[idx])
-                )
-                self.anchor_kp_w[idx].add_(
-                    n_step * (self.neuron_kp_w[idx] - self.anchor_kp_w[idx])
-                )
-            else:
-                layer.weight.add_(e_step * (self.anchor_weights[idx] - layer.weight))
-                layer.bias.add_(e_step * (self.anchor_biases[idx] - layer.bias))
-                ctrl.integral.add_(
-                    e_step * (self.anchor_integrals[idx] - ctrl.integral)
-                )
-                self.neuron_kp_w[idx].add_(
-                    n_step * (self.anchor_kp_w[idx] - self.neuron_kp_w[idx])
-                )
-            self._zero_inhibitory_biases(idx)
-
     def _accumulate_motor_eligibility(self, record: PongForwardRecord) -> None:
         """Update replacing motor pathway eligibility traces on every forward step."""
         self._steps_since_impact += 1
@@ -1389,6 +1298,32 @@ class DirectFeedbackV1CerebellarPong:
             self.v1_3_idx, record.v1_3_state, regulate_bias=False
         )
         self._update_ema_homeostasis(2, record.v1_pred_out, regulate_bias=False)
+
+        if record.has_prev_step:
+            true_delta_vis = record.frame - record.prev_frame
+            moving_mask = true_delta_vis.abs() > 0.1
+            if torch.any(moving_mask):
+                cur_err = float(
+                    record.signed_delta_error[moving_mask].square().mean().item()
+                )
+                if self._vis_err_ema is None:
+                    self._vis_err_ema = cur_err
+                else:
+                    delta_vis = max(
+                        -1.0,
+                        min(
+                            1.0,
+                            (self._vis_err_ema - cur_err) / (self._vis_err_ema + 1e-4),
+                        ),
+                    )
+                    self._vis_err_ema = 0.98 * self._vis_err_ema + 0.02 * cur_err
+                    for idx, act in (
+                        (0, record.prev_v1_1_out),
+                        (1, record.prev_v1_2_state),
+                        (self.v1_3_idx, record.prev_v1_3_state),
+                        (2, record.v1_pred_out),
+                    ):
+                        self._modulate_kp_from_dopamine(idx, delta_vis, act, rate=0.02)
 
         if torch.any(record.prev_v1_3_state > 0):
             true_delta = record.frame - record.prev_frame
@@ -1459,6 +1394,30 @@ class DirectFeedbackV1CerebellarPong:
         input_pred_mse = float(record.signed_input_error.square().mean().item())
         return input_pred_mse, 0.0
 
+    def _modulate_kp_from_dopamine(
+        self,
+        layer_index: int,
+        delta_da: float,
+        activity: Tensor,
+        *,
+        rate: float,
+    ) -> None:
+        """Modulate per-neuron Kp from outcome surprise (+ve shrinks Kp to crystallize; -ve grows Kp)."""
+        a_max = float(activity.max().item())
+        if a_max <= 1e-8 or delta_da == 0.0:
+            return
+        gate = activity / a_max
+        kp_w0 = self.weight_learning_rate
+        kp_b0 = self.bias_proportional_gain
+        self.neuron_kp_w[layer_index].add_(-rate * kp_w0 * delta_da * gate).clamp_(
+            min=self.minimum_gain_ratio * kp_w0,
+            max=self.maximum_gain_ratio * kp_w0,
+        )
+        self.neuron_kp_b[layer_index].add_(-rate * kp_b0 * delta_da * gate).clamp_(
+            min=self.minimum_gain_ratio * kp_b0,
+            max=self.maximum_gain_ratio * kp_b0,
+        )
+
     def correct_impact(
         self,
         record: PongForwardRecord,
@@ -1478,6 +1437,22 @@ class DirectFeedbackV1CerebellarPong:
         if not hit and not miss:
             return 0.0
         self._ensure_integrals_advanced()
+
+        # Outcome-driven dopamine modulation of motor Kp (+ve hit crystallizes; -ve miss unfreezes)
+        if hit:
+            delta_mot = 0.6
+        else:
+            severity = min(1.0, abs(float(impact_error)) / 5.0)
+            delta_mot = -(0.15 + 0.45 * severity)
+        if self.use_cerebellum:
+            self._modulate_kp_from_dopamine(
+                self.sm_idx, delta_mot, self.elig_sm, rate=0.05
+            )
+            self._modulate_kp_from_dopamine(4, delta_mot, self.elig_lp, rate=0.05)
+            self._modulate_kp_from_dopamine(5, delta_mot, self.elig_motor, rate=0.05)
+        else:
+            self._modulate_kp_from_dopamine(4, delta_mot, self.elig_sm, rate=0.05)
+            self._modulate_kp_from_dopamine(5, delta_mot, self.elig_motor, rate=0.05)
 
         # Bounded signed motor error [-1, +1]: positive impact_error means ball is Right of paddle
         norm_err = max(-1.0, min(1.0, float(impact_error) / 5.0))
@@ -1580,8 +1555,6 @@ class DirectFeedbackV1CerebellarPong:
                     )
 
         if hit:
-            hit_strength = 0.35 * (1.0 - 0.5 * min(1.0, abs(float(impact_error)) / 2.0))
-            self.apply_dopamine(hit_strength, use_eligibility=True)
             # Softly carry partial trace across rally bounce
             self.elig_sm_source.mul_(0.5)
             self.elig_sm.mul_(0.5)
@@ -1842,7 +1815,6 @@ class DirectFeedbackV1CerebellarPong:
             self._calibrate_bcm_state(5, motor_outs)
 
         self._zero_inhibitory_biases()
-        self.apply_dopamine(1.0, use_eligibility=False)
         self.reset_state()
 
     def save(self, path: Path | str) -> Path:
@@ -1919,16 +1891,6 @@ class DirectFeedbackV1CerebellarPong:
             ],
             "neuron_kp_w": [k.detach().cpu() for k in self.neuron_kp_w],
             "neuron_kp_b": [k.detach().cpu() for k in self.neuron_kp_b],
-            "anchor_weights": {
-                i: t.detach().cpu() for i, t in self.anchor_weights.items()
-            },
-            "anchor_biases": {
-                i: t.detach().cpu() for i, t in self.anchor_biases.items()
-            },
-            "anchor_integrals": {
-                i: t.detach().cpu() for i, t in self.anchor_integrals.items()
-            },
-            "anchor_kp_w": {i: t.detach().cpu() for i, t in self.anchor_kp_w.items()},
         }
         torch.save(data, save_path)
         return save_path
@@ -1979,13 +1941,5 @@ class DirectFeedbackV1CerebellarPong:
         for idx, k in enumerate(data.get("neuron_kp_b", [])):
             if idx < len(model.neuron_kp_b):
                 model.neuron_kp_b[idx] = k.to(device)
-        for idx, t in data.get("anchor_weights", {}).items():
-            model.anchor_weights[int(idx)] = t.to(device)
-        for idx, t in data.get("anchor_biases", {}).items():
-            model.anchor_biases[int(idx)] = t.to(device)
-        for idx, t in data.get("anchor_integrals", {}).items():
-            model.anchor_integrals[int(idx)] = t.to(device)
-        for idx, t in data.get("anchor_kp_w", {}).items():
-            model.anchor_kp_w[int(idx)] = t.to(device)
         model.reset_state()
         return model

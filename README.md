@@ -168,32 +168,21 @@ clamped to $[w_{\min}, w_{\max}]$.
 
 While weights ($w_{ij}$), dendritic thresholds ($b_{ij}$), and integral traces ($I_{ij}$) belong to individual synapses, **proportional plasticity gains and somatic excitability belong to the postsynaptic neuron $j$**.
 
-### Correction-persistence gain adaptation
+### Outcome-driven dopamine & persistence gain adaptation
 
-Firing rate alone cannot tell whether a task correction is moving consistently toward a solution or oscillating across an overshoot. Before adding $c_{ij}[t]$ into $I_{ij}[t]$, neuron $j$ computes the cosine similarity $p_j[t]$ between its current incoming dendritic corrections and their decayed integral histories over eligible synapses:
-
-$$
-p_j[t] =
-\frac{\sum_{i} c_{ij}[t]\, I_{ij}[t-1]}
-{\sqrt{\left(\sum_{i} c_{ij}[t]^2\right)\left(\sum_{i} I_{ij}[t-1]^2\right)} + \epsilon_P}
-\in [-1, +1].
-$$
-
-- $p_j[t] \approx +1$ when corrections stay in the same direction (accelerate learning).
-- $p_j[t] \approx -1$ when corrections reverse sign (damp oscillation).
-- $p_j[t] = 0$ when there is no usable history.
-
-This single neuron-level persistence signal adapts both dendritic proportional gains shared across neuron $j$'s incoming synapses:
+Rather than storing duplicate rollback anchor weights per synapse, per-neuron proportional plasticity gains $(K_{P,b,j}, K_{P,w,j})$ are modulated directly by outcome surprise $\delta_{\mathrm{DA}}$ (gated by each neuron's normalized activity / eligibility $g_j \in [0, 1]$):
 
 $$
-K_{P,b,j}[t] = \mathrm{clip}\left(K_{P,b,j}[t-1] + \gamma\, K_{P,b,0}\, p_j[t],\; \nu_{\min} K_{P,b,0},\; \nu_{\max} K_{P,b,0}\right),
+K_{P,b,j}[t] = \mathrm{clip}\left(K_{P,b,j}[t-1] - \eta_{\mathrm{DA}}\, K_{P,b,0}\, \delta_{\mathrm{DA}}\, g_j,\; \nu_{\min} K_{P,b,0},\; \nu_{\max} K_{P,b,0}\right),
 $$
 
 $$
-K_{P,w,j}[t] = \mathrm{clip}\left(K_{P,w,j}[t-1] + \gamma\, K_{P,w,0}\, p_j[t],\; \nu_{\min} K_{P,w,0},\; \nu_{\max} K_{P,w,0}\right),
+K_{P,w,j}[t] = \mathrm{clip}\left(K_{P,w,j}[t-1] - \eta_{\mathrm{DA}}\, K_{P,w,0}\, \delta_{\mathrm{DA}}\, g_j,\; \nu_{\min} K_{P,w,0},\; \nu_{\max} K_{P,w,0}\right).
 $$
 
-where $K_{P,b,0}$ and $K_{P,w,0}$ are initial gain scales, $\gamma$ is the adaptation rate, and $[\nu_{\min}, \nu_{\max}]$ are relative saturation bounds.
+- **Positive surprise / success ($\delta\_{\mathrm{DA}} > 0$):** shrinks $K_{P,j}$ to **crystallize** well-performing neurons (a sudden drop in moving-pixel prediction error for `V1`, or a paddle hit for `L_sm` / `L_p` / `L_motor`).
+- **Negative surprise / error ($\delta\_{\mathrm{DA}} < 0$):** grows $K_{P,j}$ to **unfreeze** plasticity (a sudden spike in moving-pixel error for `V1`, or a small-to-severe miss on motor layers).
+- **Alternative (correction-persistence $p_j[t]$):** In standalone moving-dot benchmarks without an outcome validator, $K_{P,j}$ can instead be adapted from the cosine similarity $p_j[t] \in [-1, +1]$ between incoming corrections $c_{ij}[t]$ and their integral histories $I_{ij}[t-1]$ (see [JOURNAL.md](JOURNAL.md)).
 
 ### Somatic gain & AIS threshold
 

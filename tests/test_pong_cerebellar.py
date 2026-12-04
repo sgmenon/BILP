@@ -162,7 +162,7 @@ def test_direct_subtractive_feedback_and_motor_learning() -> None:
         early_in_mses
     )
 
-    # 2. Cerebellar mode (use_cerebellum=True): excitatory L_sm -> Lg -> Lp -> tonic DCN + dopamine
+    # 2. Cerebellar mode (use_cerebellum=True): excitatory L_sm -> Lg -> Lp -> tonic DCN
     model = DirectFeedbackV1CerebellarPong(
         grid_size=16,
         v1_orientations=8,
@@ -175,37 +175,6 @@ def test_direct_subtractive_feedback_and_motor_learning() -> None:
     assert model.sm_output_sign.max() == 1.0
     model.calibrate(frames)
     assert model.lg_value.target_count == 2
-
-    v1_w_before = model.v1_2.weight.clone()
-    lg_w_before = model.lg.weight.clone()
-    motor_w_locked = model.l_motor.weight.clone()
-    lp_kp_locked = model.neuron_kp_w[4].clone()
-    model.apply_dopamine(1.0, use_eligibility=False)
-
-    model.elig_lg.fill_(1.0)
-    model.elig_lp.zero_()
-    model.elig_lp[:10].fill_(1.0)
-    model.elig_motor.fill_(1.0)
-
-    model.l_motor.weight.zero_()
-    model.lp.bias.add_(0.25)
-    model.neuron_kp_w[4].mul_(2.0)
-    model.v1_2.weight.add_(0.123)
-    model.lg.weight.add_(0.05)
-
-    model.apply_dopamine(-1.0, use_eligibility=True)
-    active_motor_edges = model.l_motor.source_index < 10
-    assert torch.allclose(
-        model.l_motor.weight[active_motor_edges], motor_w_locked[active_motor_edges]
-    )
-    assert torch.allclose(
-        model.l_motor.weight[~active_motor_edges],
-        torch.zeros_like(model.l_motor.weight[~active_motor_edges]),
-    )
-    assert torch.allclose(model.neuron_kp_w[4][:10], lp_kp_locked[:10])
-    assert torch.allclose(model.neuron_kp_w[4][10:], lp_kp_locked[10:] * 2.0)
-    assert torch.allclose(model.v1_2.weight, v1_w_before + 0.123)
-    assert torch.allclose(model.lg.weight, lg_w_before + 0.05)
 
 
 def test_pong_save_load_and_variable_speed(tmp_path) -> None:
@@ -240,13 +209,6 @@ def test_pong_save_load_and_variable_speed(tmp_path) -> None:
         assert torch.allclose(
             model.forward(frame).motor_out, loaded.forward(frame).motor_out
         )
-        for idx in model.dopamine_layer_indices:
-            assert torch.allclose(loaded.anchor_weights[idx], model.anchor_weights[idx])
-            assert torch.allclose(loaded.anchor_biases[idx], model.anchor_biases[idx])
-            assert torch.allclose(
-                loaded.anchor_integrals[idx], model.anchor_integrals[idx]
-            )
-            assert torch.allclose(loaded.anchor_kp_w[idx], model.anchor_kp_w[idx])
 
 
 def test_pong_global_v1_2_save_load(tmp_path) -> None:
