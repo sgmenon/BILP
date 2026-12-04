@@ -146,11 +146,7 @@ class Pong16x16:
         self.ball_x = int(
             torch.randint(2, self.grid_size - 2, (1,), generator=self.generator).item()
         )
-        self.ball_y = int(
-            torch.randint(
-                2, max(4, self.grid_size // 2), (1,), generator=self.generator
-            ).item()
-        )
+        self.ball_y = int(torch.randint(2, 4, (1,), generator=self.generator).item())
         sx = int(
             torch.randint(1, self.max_speed + 1, (1,), generator=self.generator).item()
         )

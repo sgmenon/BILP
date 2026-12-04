@@ -376,7 +376,7 @@ Sensory Frame x[t] ──▶ (+)◀──(-)── Top-down prediction x̂[t]   
 - **Leaky integral trace $I\_{ij}$ ↔ slow H2S / protein-persulfidation maintenance** [[7](#references), [8](#references), [14](#references)].
 - **Neuron-owned $(F_j, S_j)$ ↔ BCM-like metaplasticity & AIS homeostatic plasticity** [[13](#references), [16](#references), [17](#references)].
 - **Correction-persistence $p_j[t]$:** An engineering control hypothesis for separating steady drift from oscillation; no molecular equivalence is claimed.
-- **Filtered derivative damping ($K_D$) ↔ delayed self-inhibition / adaptation:** Rewritten up to constant scale as $d_j[t] - \alpha\, \bar{d}_j[t-1]$ ($\alpha = \frac{K_D}{1 + K_D}$), the $O(N)$ derivative term models cell-intrinsic adaptation currents ($I_{\mathrm{AHP}}$, M-current) and delayed inhibitory feedback (Golgi / PV interneurons), braking overshoot without requiring external amplification.
+- **Filtered derivative damping ($K_D$):** A **theorized control mechanism**—no direct molecular plasticity equivalence is claimed. While neocortical pyramidal neurons exhibit fractional temporal differentiation (phase-lead adaptation) in their firing dynamics [[25](#references)], applying $d_j[t] + K_D(d_j[t] - \bar{d}_j[t-1])$ directly to synaptic error signals is an architectural hypothesis introduced to brake overshoot while preserving transient error impulses.
 
 ### Important non-equivalences
 
@@ -430,3 +430,4 @@ Sensory Frame x[t] ──▶ (+)◀──(-)── Top-down prediction x̂[t]   
 22. Poirazi, P., Brannon, T. & Mel, B. W. (2003). [Pyramidal Neuron as Two-Layer Neural Network](<https://doi.org/10.1016/s0896-6273(03)00149-1>).
 23. Losonczy, A., Makara, J. K. & Magee, J. C. (2008). [Compartmentalized dendritic plasticity and input feature storage in neurons](https://doi.org/10.1038/nature06725).
 24. Hoffman, D. A. et al. (1997). [K+ channel regulation of signal propagation in dendrites of hippocampal pyramidal neurons](https://doi.org/10.1038/43119).
+25. Lundstrom, B. N., Higgs, M. H., Spain, W. J. & Fairhall, A. L. (2008). [Fractional differentiation by neocortical pyramidal neurons](https://doi.org/10.1038/nn.2212).
