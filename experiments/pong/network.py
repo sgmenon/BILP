@@ -773,7 +773,7 @@ class DirectFeedbackV1CerebellarPong:
         self.minimum_gain_ratio = 0.25
         self.maximum_gain_ratio = 4.0
         self.derivative_gain = 0.25
-        self._vis_err_ema: float | None = None
+        self._vis_err_ema = torch.tensor(-1.0)
         self._prev_drive = [torch.zeros(layer.target_count) for layer in self.layers]
         self.neuron_bias_proportional_gain = [
             torch.full((layer.target_count,), bias_proportional_gain)
@@ -854,6 +854,7 @@ class DirectFeedbackV1CerebellarPong:
         self.neuron_kp_w = [k.to(dev) for k in self.neuron_kp_w]
         self.neuron_kp_b = [k.to(dev) for k in self.neuron_kp_b]
         self._prev_drive = [d.to(dev) for d in self._prev_drive]
+        self._vis_err_ema = self._vis_err_ema.to(dev)
         self.prev_frame = self.prev_frame.to(dev)
         self.prev_pred = self.prev_pred.to(dev)
         self.vel_trace = self.vel_trace.to(dev)
@@ -1310,37 +1311,37 @@ class DirectFeedbackV1CerebellarPong:
 
         if record.has_prev_step:
             true_delta_vis = record.frame - record.prev_frame
-            moving_mask = true_delta_vis.abs() > 0.1
-            if torch.any(moving_mask):
-                cur_err = float(
-                    record.signed_delta_error[moving_mask].square().mean().item()
-                )
-                if self._vis_err_ema is None:
-                    self._vis_err_ema = cur_err
-                else:
-                    delta_vis = max(
-                        -1.0,
-                        min(
-                            1.0,
-                            (self._vis_err_ema - cur_err) / (self._vis_err_ema + 1e-4),
-                        ),
-                    )
-                    self._vis_err_ema = 0.98 * self._vis_err_ema + 0.02 * cur_err
-                    for idx, act in (
-                        (0, record.prev_v1_1_out),
-                        (1, record.prev_v1_2_state),
-                        (self.v1_3_idx, record.prev_v1_3_state),
-                        (2, record.v1_pred_out),
-                    ):
-                        self._modulate_kp_from_dopamine(idx, delta_vis, act, rate=0.02)
+            moving_f = (true_delta_vis.abs() > 0.1).to(record.frame.dtype)
+            moving_count = moving_f.sum()
+            has_moving = moving_count > 0
+            cur_err = (
+                record.signed_delta_error.square() * moving_f
+            ).sum() / moving_count.clamp_min(1.0)
+            ema_uninit = self._vis_err_ema < 0
+            delta_vis = torch.where(
+                has_moving & (~ema_uninit),
+                ((self._vis_err_ema - cur_err) / (self._vis_err_ema + 1e-4)).clamp(
+                    -1.0, 1.0
+                ),
+                torch.zeros_like(cur_err),
+            )
+            new_ema = torch.where(
+                ema_uninit, cur_err, 0.98 * self._vis_err_ema + 0.02 * cur_err
+            )
+            self._vis_err_ema = torch.where(has_moving, new_ema, self._vis_err_ema)
+            for idx, act in (
+                (0, record.prev_v1_1_out),
+                (1, record.prev_v1_2_state),
+                (self.v1_3_idx, record.prev_v1_3_state),
+                (2, record.v1_pred_out),
+            ):
+                self._modulate_kp_from_dopamine(idx, delta_vis, act, rate=0.02)
 
-        if torch.any(record.prev_v1_3_state > 0):
-            true_delta = record.frame - record.prev_frame
             pred_pairs = record.v1_pred_out.view(self.pixel_count, 2)
             v1_pred_err = torch.stack(
                 [
-                    torch.relu(true_delta) - pred_pairs[:, 0],
-                    torch.relu(-true_delta) - pred_pairs[:, 1],
+                    torch.relu(true_delta_vis) - pred_pairs[:, 0],
+                    torch.relu(-true_delta_vis) - pred_pairs[:, 1],
                 ],
                 dim=1,
             ).flatten()
@@ -1380,7 +1381,7 @@ class DirectFeedbackV1CerebellarPong:
             self._update_ema_homeostasis(3, record.granule_lg, regulate_bias=True)
             self._update_ema_homeostasis(4, record.purkinje_lp, regulate_bias=True)
             self._update_ema_homeostasis(5, record.motor_out, regulate_bias=True)
-            if record.has_prev_step and torch.any(record.prev_granule_lg > 0):
+            if record.has_prev_step:
                 v1_3_pred_err = record.v1_3_state - record.predicted_v1_3
                 delta_lg_from_v1_pred = self._backout_layer(
                     6,
@@ -1406,16 +1407,18 @@ class DirectFeedbackV1CerebellarPong:
     def _modulate_kp_from_dopamine(
         self,
         layer_index: int,
-        delta_da: float,
+        delta_da: float | Tensor,
         activity: Tensor,
         *,
         rate: float,
     ) -> None:
-        """Modulate per-neuron Kp from outcome surprise (+ve shrinks Kp to crystallize; -ve grows Kp)."""
-        a_max = float(activity.max().item())
-        if a_max <= 1e-8 or delta_da == 0.0:
-            return
-        gate = activity / a_max
+        """Modulate per-neuron Kp from outcome surprise (branchless, zero host-device sync)."""
+        a_max = activity.max()
+        gate = torch.where(
+            a_max > 1e-8,
+            activity / a_max.clamp_min(1e-8),
+            torch.zeros_like(activity),
+        )
         kp_w0 = self.weight_learning_rate
         kp_b0 = self.bias_proportional_gain
         self.neuron_kp_w[layer_index].add_(-rate * kp_w0 * delta_da * gate).clamp_(

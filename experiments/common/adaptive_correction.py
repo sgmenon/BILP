@@ -18,29 +18,25 @@ def apply_soft_weight_update_(
     minimum_weight: float,
     maximum_weight: float | None = None,
 ) -> None:
-    """Apply symmetric soft-bounded local weight updates (soft floor at 0, soft ceiling at maximum_weight)."""
+    """Apply symmetric soft-bounded local weight updates (branchless, zero host-device sync)."""
     eps = torch.finfo(weight.dtype).eps
+    floor = max(minimum_weight, eps)
     neg = update < 0
     pos = update > 0
-    if torch.any(neg):
-        w_neg = weight[neg]
-        denom = w_neg.clamp_min(max(minimum_weight, eps))
-        depressed = (
-            w_neg * torch.exp((update[neg] / denom).clamp(min=-20.0, max=0.0))
-        ).clamp_min(minimum_weight)
-        weight[neg] = depressed
-    if torch.any(pos):
-        w_pos = weight[pos]
-        if maximum_weight is not None:
-            headroom = (maximum_weight - w_pos).clamp_min(max(minimum_weight, eps))
-            potentiated = (
-                maximum_weight
-                - headroom
-                * torch.exp((-update[pos] / headroom).clamp(min=-20.0, max=0.0))
-            ).clamp(min=minimum_weight, max=maximum_weight)
-            weight[pos] = potentiated
-        else:
-            weight[pos] = (w_pos + update[pos]).clamp_min(minimum_weight)
+    denom = weight.clamp_min(floor)
+    depressed = (
+        weight * torch.exp((update / denom).clamp(min=-20.0, max=0.0))
+    ).clamp_min(minimum_weight)
+    if maximum_weight is not None:
+        headroom = (maximum_weight - weight).clamp_min(floor)
+        potentiated = (
+            maximum_weight
+            - headroom * torch.exp((-update / headroom).clamp(min=-20.0, max=0.0))
+        ).clamp(min=minimum_weight, max=maximum_weight)
+    else:
+        potentiated = (weight + update).clamp_min(minimum_weight)
+    updated = torch.where(neg, depressed, torch.where(pos, potentiated, weight))
+    weight.copy_(updated)
 
 
 class PICorrection:
@@ -198,12 +194,14 @@ def update_bcm_activity(
     squared_output = recorded_target.square()
     recent_squared_activity.lerp_(squared_output, recent_activity_gain)
     sliding_activity_threshold.lerp_(squared_output, sliding_threshold_gain)
-    if baseline_squared_activity is not None and torch.any(
-        baseline_squared_activity > 0
-    ):
-        sliding_activity_threshold.clamp_(
+    if baseline_squared_activity is not None:
+        has_base = baseline_squared_activity > 0
+        clamped = sliding_activity_threshold.clamp(
             min=0.5 * baseline_squared_activity,
             max=2.0 * baseline_squared_activity,
+        )
+        sliding_activity_threshold.copy_(
+            torch.where(has_base, clamped, sliding_activity_threshold)
         )
 
     activity_floor = (0.01 * sliding_activity_threshold.mean()).clamp_min(1e-6)
@@ -327,6 +325,33 @@ def backout_sparse_layer(
     inhibitory_reversal: float = -2.0,
 ) -> Tensor:
     """Update sparse layer biases (excitatory NMDA only) and weights locally and propagate credit."""
+    if source.device.type != "cpu":
+        return _backout_sparse_layer_static(
+            layer,
+            controller,
+            source,
+            target_correction,
+            neuron_weight=neuron_weight,
+            source_sign=source_sign,
+            neuron_dendritic_bias_gain=neuron_dendritic_bias_gain,
+            neuron_dendritic_weight_gain=neuron_dendritic_weight_gain,
+            bias_proportional_gain=bias_proportional_gain,
+            weight_learning_rate=weight_learning_rate,
+            minimum_weight=minimum_weight,
+            maximum_weight=maximum_weight,
+            learning_rate_scale=learning_rate_scale,
+            correction_gain_adaptation_rate=correction_gain_adaptation_rate,
+            minimum_gain_ratio=minimum_gain_ratio,
+            maximum_gain_ratio=maximum_gain_ratio,
+            eligibility_mode=eligibility_mode,
+            normalization_mode=normalization_mode,
+            advance_cycle=advance_cycle,
+            compute_source_correction=compute_source_correction,
+            leak_conductance=leak_conductance,
+            resting_potential=resting_potential,
+            excitatory_reversal=excitatory_reversal,
+            inhibitory_reversal=inhibitory_reversal,
+        )
     g_ij = layer.edge_contribution(source)
     if eligibility_mode == "source":
         src_at_edges = source[layer.source_index]
@@ -485,6 +510,145 @@ def backout_sparse_layer(
     mean_weight = layer.weight.mean().clamp_min(1e-4)
     source_correction = source_correction_sum / (active_error_weight_sum + mean_weight)
     return source_correction * (source > 0).to(source.dtype)
+
+
+def _backout_sparse_layer_static(
+    layer: SparseConnectionLayer,
+    controller: PICorrection,
+    source: Tensor,
+    target_correction: Tensor,
+    *,
+    neuron_weight: Tensor | None = None,
+    source_sign: Tensor | None = None,
+    neuron_dendritic_bias_gain: Tensor,
+    neuron_dendritic_weight_gain: Tensor | None = None,
+    bias_proportional_gain: float,
+    weight_learning_rate: float,
+    minimum_weight: float,
+    maximum_weight: float = 1.0,
+    learning_rate_scale: float = 1.0,
+    correction_gain_adaptation_rate: float = 0.0,
+    minimum_gain_ratio: float = 0.25,
+    maximum_gain_ratio: float = 4.0,
+    eligibility_mode: str = "dendritic",
+    normalization_mode: str = "target_nlms",
+    advance_cycle: bool = False,
+    compute_source_correction: bool = True,
+    leak_conductance: float = 1.0,
+    resting_potential: float | Tensor = 0.0,
+    excitatory_reversal: float = 2.0,
+    inhibitory_reversal: float = -2.0,
+) -> Tensor:
+    """Static-shape, branchless GPU/MPS path with zero host-device syncs."""
+    src_at_edges = source[layer.source_index]
+    g_ij = layer.edge_contribution(source)
+    if eligibility_mode == "source":
+        recorded_active = src_at_edges > 0
+        if layer.valid_mask is not None:
+            recorded_active = recorded_active & layer.valid_mask
+    else:
+        recorded_active = g_ij > 0
+
+    drive_correction = (
+        target_correction / neuron_weight.clamp_min(1e-12)
+        if neuron_weight is not None
+        else target_correction
+    )
+    edge_sign = layer.edge_sign(source_sign)
+    reversal = torch.where(
+        edge_sign > 0,
+        source.new_full((), excitatory_reversal),
+        source.new_full((), inhibitory_reversal),
+    )
+    g_sum = layer.sum_by_target(g_ij)
+    g_e_sum = layer.sum_by_target(g_ij * reversal)
+    denom_tgt = (leak_conductance + g_sum).clamp_min(1e-12)
+    u_j = (leak_conductance * resting_potential + g_e_sum) / denom_tgt
+    effective_edge_sign = (reversal - u_j[layer.target_index]) / denom_tgt[
+        layer.target_index
+    ]
+
+    src_g = layer.as_target_grid(src_at_edges)
+    act_g = layer.as_target_grid(recorded_active)
+    sign_g = layer.as_target_grid(effective_edge_sign)
+    drive_g = layer.broadcast_from_target(drive_correction)
+
+    if normalization_mode == "layer_density":
+        conn_density = layer.edge_count / max(
+            layer.source_count * layer.target_count, 1
+        )
+        norm_g: Tensor | float = (source.square().sum() * conn_density).clamp_min(1.0)
+    else:
+        active_src = src_at_edges * recorded_active.to(source.dtype)
+        tgt_energy = layer.sum_by_target(active_src * active_src).clamp_min(1.0)
+        norm_g = layer.broadcast_from_target(tgt_energy)
+
+    assigned_g = sign_g * drive_g * act_g
+    norm_assigned_g = assigned_g / norm_g
+
+    if neuron_dendritic_weight_gain is not None and correction_gain_adaptation_rate > 0:
+        update_correction_gains(
+            layer,
+            controller,
+            norm_assigned_g,
+            neuron_dendritic_bias_gain=neuron_dendritic_bias_gain,
+            neuron_dendritic_weight_gain=neuron_dendritic_weight_gain,
+            bias_proportional_gain=bias_proportional_gain,
+            weight_learning_rate=weight_learning_rate,
+            adaptation_rate=correction_gain_adaptation_rate,
+            minimum_gain_ratio=minimum_gain_ratio,
+            maximum_gain_ratio=maximum_gain_ratio,
+            active_mask=recorded_active,
+        )
+
+    prop_scale_g: Tensor | float = (
+        layer.broadcast_from_target(
+            neuron_dendritic_bias_gain / max(bias_proportional_gain, 1e-12)
+        )
+        if bias_proportional_gain > 0
+        else 1.0
+    )
+    exc_mask = edge_sign > 0
+    exc_mask_g = layer.as_target_grid(exc_mask)
+    deltas = (
+        controller.update(norm_assigned_g * exc_mask_g, proportional_scale=prop_scale_g)
+        * exc_mask
+    )
+    if advance_cycle:
+        controller.advance_cycle()
+    layer.bias.sub_(deltas).clamp_min_(0.0)
+    layer.bias.masked_fill_(~exc_mask, 0.0)
+
+    final_active = (
+        recorded_active
+        if eligibility_mode == "source"
+        else ((layer.weight * src_at_edges - layer.bias) > 0) & recorded_active
+    )
+    base_lr_g: Tensor | float = (
+        layer.broadcast_from_target(neuron_dendritic_weight_gain * learning_rate_scale)
+        if neuron_dendritic_weight_gain is not None
+        else weight_learning_rate * learning_rate_scale
+    )
+    effective_lr_g = base_lr_g / norm_g
+    requested_weight_update = (
+        effective_lr_g * sign_g * drive_g * src_g * layer.as_target_grid(final_active)
+    ).view(-1)
+    bounded_weight_update = torch.where(
+        (layer.weight >= maximum_weight) & (requested_weight_update > 0),
+        torch.zeros_like(requested_weight_update),
+        requested_weight_update,
+    )
+    apply_soft_weight_update_(
+        layer.weight,
+        bounded_weight_update,
+        minimum_weight=minimum_weight,
+        maximum_weight=maximum_weight,
+    )
+
+    if not compute_source_correction:
+        return torch.zeros_like(source)
+
+    return _scatter_source_credit(layer, source, drive_g, act_g, assigned_g)
 
 
 def _scatter_source_credit(

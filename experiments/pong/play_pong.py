@@ -16,10 +16,13 @@ def play_from_weights(
     *,
     episodes: int = 12,
     steps_per_episode: int = 80,
+    paddle_width: int = 2,
     max_speed: int = 1,
     seed: int = 999,
     render_ascii: bool = False,
     output_gif: str | None = None,
+    gif_steps: int | None = None,
+    duration_ms: int = 110,
 ) -> None:
     """Load saved weights and play evaluation Pong rallies."""
     torch.set_grad_enabled(False)
@@ -28,6 +31,7 @@ def play_from_weights(
         model,
         episodes=episodes,
         steps_per_episode=steps_per_episode,
+        paddle_width=paddle_width,
         max_speed=max_speed,
         seed=seed,
     )
@@ -69,7 +73,13 @@ def play_from_weights(
 
     if output_gif is not None:
         gif_path = render_pong_gif(
-            model, output_gif, max_speed=max_speed, seed=seed + 100
+            model,
+            output_gif,
+            steps=steps_per_episode if gif_steps is None else gif_steps,
+            paddle_width=paddle_width,
+            max_speed=max_speed,
+            seed=seed + 100,
+            duration_ms=duration_ms,
         )
         print(f"Saved gameplay GIF to: {gif_path}")
 
@@ -79,19 +89,30 @@ def main() -> None:
     parser.add_argument("--weights", type=str, default="artifacts/pong_model.pt")
     parser.add_argument("--episodes", type=int, default=12)
     parser.add_argument("--steps", type=int, default=80)
+    parser.add_argument("--paddle-width", type=int, default=2)
     parser.add_argument("--max-speed", type=int, default=1)
     parser.add_argument("--seed", type=int, default=999)
     parser.add_argument("--render-ascii", action="store_true")
     parser.add_argument("--output-gif", type=str, default=None)
+    parser.add_argument(
+        "--gif-steps",
+        type=int,
+        default=None,
+        help="Number of frames to render in --output-gif (defaults to --steps)",
+    )
+    parser.add_argument("--duration-ms", type=int, default=110)
     args = parser.parse_args()
     play_from_weights(
         args.weights,
         episodes=args.episodes,
         steps_per_episode=args.steps,
+        paddle_width=args.paddle_width,
         max_speed=args.max_speed,
         seed=args.seed,
         render_ascii=args.render_ascii,
         output_gif=args.output_gif,
+        gif_steps=args.gif_steps,
+        duration_ms=args.duration_ms,
     )
 
 

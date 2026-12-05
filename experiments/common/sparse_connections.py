@@ -686,8 +686,6 @@ def apply_wta(
     `neighbor_mask` including self). Isolated active neurons keep 100% of their drive;
     inactive neurons remain 0.
     """
-    if not torch.any(activations > 0):
-        return activations
     if column_size is not None and column_size > 1:
         col = activations.view(-1, column_size)
         active = col > 0
