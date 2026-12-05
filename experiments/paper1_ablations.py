@@ -64,7 +64,29 @@ def fmt_ms(values: list[float], fmt: str = ".2f", suffix: str = "") -> str:
     m, s = mean_std(values)
     if math.isnan(m):
         return "NaN"
-    return f"{m:{fmt}}{suffix} ± {s:{fmt}}{suffix}"
+    std_fmt = fmt.lstrip("+")
+    return f"{m:{fmt}}{suffix} ± {s:{std_fmt}}{suffix}"
+
+
+def _fmt_delta_pair(
+    runs: list[dict[str, float]],
+    ref_runs: list[dict[str, float]] | None,
+    keys: tuple[str, ...],
+    fmt: str = "+.1f",
+    suffix: str = "",
+) -> str:
+    """Format `mean(ablation) - mean(reference)` across one or more metrics."""
+    if ref_runs is None:
+        return "Baseline"
+    parts: list[str] = []
+    for k in keys:
+        m_val, _ = mean_std([r.get(k, float("nan")) for r in runs])
+        m_ref, _ = mean_std([r.get(k, float("nan")) for r in ref_runs])
+        if math.isnan(m_val) or math.isnan(m_ref):
+            parts.append("--")
+        else:
+            parts.append(f"{(m_val - m_ref):{fmt}}{suffix}")
+    return " / ".join(parts)
 
 
 def _load_section_json(path: Path) -> dict[str, Any]:
@@ -1484,6 +1506,7 @@ def _train_pong_variant(
     wta_mode: str = "softmax",
     non_tonic_lmotor: bool = False,
     kp_mode: str = "dopamine",
+    bias_integral_gain: float = 1.5e-4,
     save_weights_path: Path | None = None,
     save_gif_path: Path | None = None,
 ) -> dict[str, float]:
@@ -1502,6 +1525,7 @@ def _train_pong_variant(
         sm_sigma=0.16,
         sm_layout="2d",
         use_cerebellum=False,
+        bias_integral_gain=bias_integral_gain,
         seed=seed,
     )
     model.derivative_gain = derivative_gain
@@ -1667,30 +1691,44 @@ def _train_pong_variant(
     }
 
 
-def run_section_pong(out_dir: Path, *, seeds: int, observations: int) -> None:
-    json_path = out_dir / "pong.json"
+def run_section_pong(
+    out_dir: Path,
+    *,
+    seeds: int,
+    observations: int,
+    only: str | None = None,
+    json_name: str = "pong.json",
+) -> None:
+    json_path = out_dir / json_name
     data = _load_section_json(json_path)
 
     # 1. Online-SGD and Online-Adam CNN V1 baselines
-    for opt_kind, vid, desc in [
-        ("sgd", "C2a_online_cnn_sgd", "Online Backprop CNN (SGD, 3-layer k=5/3/1)"),
-        ("adam", "C2b_online_cnn_adam", "Online Backprop CNN (Adam, 3-layer k=5/3/1)"),
-    ]:
-        print(f"\n[Section C] Running {vid}: {desc}", flush=True)
-        runs = []
-        for s_idx in range(seeds):
-            seed = 42 + s_idx
-            res = _run_online_cnn_pong(
-                vid, seed=seed, observations=observations, optimizer_kind=opt_kind
-            )
-            runs.append(res)
-            print(
-                f"  seed={seed} | IntMSE={res['int_mse_gain_pct']:+.1f}% | "
-                f"IntRMS={res['int_rms_gain_pct']:+.1f}% | {res['runtime_s']:.1f}s",
-                flush=True,
-            )
-        data["variants"][vid] = {"desc": desc, "runs": runs}
-        _save_section_json(json_path, data)
+    if only is None or only in ("C2a_online_cnn_sgd", "C2b_online_cnn_adam"):
+        for opt_kind, vid, desc in [
+            ("sgd", "C2a_online_cnn_sgd", "Online Backprop CNN (SGD, 3-layer k=5/3/1)"),
+            (
+                "adam",
+                "C2b_online_cnn_adam",
+                "Online Backprop CNN (Adam, 3-layer k=5/3/1)",
+            ),
+        ]:
+            if only is not None and vid != only:
+                continue
+            print(f"\n[Section C] Running {vid}: {desc}", flush=True)
+            runs = []
+            for s_idx in range(seeds):
+                seed = 42 + s_idx
+                res = _run_online_cnn_pong(
+                    vid, seed=seed, observations=observations, optimizer_kind=opt_kind
+                )
+                runs.append(res)
+                print(
+                    f"  seed={seed} | IntMSE={res['int_mse_gain_pct']:+.1f}% | "
+                    f"IntRMS={res['int_rms_gain_pct']:+.1f}% | {res['runtime_s']:.1f}s",
+                    flush=True,
+                )
+            data["variants"][vid] = {"desc": desc, "runs": runs}
+            _save_section_json(json_path, data)
 
     # 2. Full 3FP + all controlled Pong ablations (8ch V1_2 / 2ch L_sm, 15k)
     specs: list[tuple[str, str, dict[str, Any]]] = [
@@ -1733,8 +1771,11 @@ def run_section_pong(out_dir: Path, *, seeds: int, observations: int) -> None:
             {"kp_mode": "cosine"},
         ),
         ("C10b_fixed_kp", "Fixed Kp (no dopamine, no cosine)", {"kp_mode": "fixed"}),
+        ("C11_no_ki", "No integral bias term (K_I=0)", {"bias_integral_gain": 0.0}),
     ]
     for vid, desc, kwargs in specs:
+        if only is not None and vid != only:
+            continue
         print(f"\n[Section C] Running {vid}: {desc}", flush=True)
         runs = []
         for s_idx in range(seeds):
@@ -1823,7 +1864,9 @@ def compile_markdown(out_dir: Path, report_path: Path) -> None:
     """Compile saved JSON ablation results into PAPER1_ABLATIONS.md."""
     md_data = _load_section_json(out_dir / "moving_dot.json").get("variants", {})
     deep_data = _load_section_json(out_dir / "deep.json").get("variants", {})
-    pong_data = _load_section_json(out_dir / "pong.json").get("variants", {})
+    pong_data = dict(_load_section_json(out_dir / "pong.json").get("variants", {}))
+    pong_extra = _load_section_json(out_dir / "pong_extra.json").get("variants", {})
+    pong_data.update(pong_extra)
     final_data = _load_section_json(out_dir / "final_pong.json").get("variants", {})
 
     lines: list[str] = [
@@ -1852,48 +1895,91 @@ def compile_markdown(out_dir: Path, report_path: Path) -> None:
         "python -m experiments.paper1_ablations --section compile",
         "```",
         "",
+        "## Metric Definitions",
+        "",
+        "- **`Eval MSE`**: Mean squared error between the true next-frame delta and the model prediction over 256 held-out transitions (lower is better; persistence baseline predicting no motion is `0.05556` on a `6×6` grid).",
+        "- **`MSE Impr %`**: Persistence-relative MSE reduction, $100 \\times (1 - \\mathrm{Eval\\ MSE} / \\mathrm{Persist\\ MSE})$ (higher is better; `0%` = no better than predicting static frames).",
+        "- **`Pos Acc %`**: Next-dot exact top-1 pixel accuracy (`argmax(current_frame + predicted_delta) == next_dot_pixel`) across 256 held-out transitions.",
+        "- **`Active Edge %`**: Fraction of synapses with open dendritic ReLU gate ($q_{ij} = \\mathrm{ReLU}(w_{ij} x_i - b_{ij}) > 0$) per held-out step.",
+        "- **`Dead Hidden %`**: Fraction of hidden neurons outputting `0` per held-out step (`100%` = total representation collapse).",
+        "- **`IntMSE %` / `IntRMS %`**: Persistence-relative MSE / RMS improvement measured inside the dynamic `14×14` Pong playfield (excluding static walls and paddle row).",
+        "- **`Train Hit %` / `Eval Hit %`**: Percentage of ball encounters hit by the paddle during online training vs. frozen held-out episodes.",
+        "- **`AbsIntErr`** (`|projected_intercept_x - paddle_center|`): Mean absolute lateral distance between the projected ball intercept and paddle center during held-out Pong evaluation.",
+        "- **`both>0.95`**: Fraction of Pong steps where both `Left` and `Right` motor outputs saturate above `0.95` simultaneously.",
+        "- **`Δ vs Baseline (OFF − ON)`**: Difference in percentage points between the ablated variant (`OFF`) and its matched control (`ON`). Negative means removing/changing the mechanism hurt performance.",
+        "",
     ]
 
     # Section A
+    a_base = md_data.get("A1_full_3fp", {}).get("runs")
+    a_noisy_base = md_data.get("A4a_noisy_with_ki", {}).get("runs")
     lines.extend(
         [
             "---",
             "",
             "## Section A — Moving Dot 1L Ablations (`6×6`, `256` hidden, `25%` sparse, `10k` steps, 3 seeds `42..44`)",
             "",
-            "| ID | Variant | Eval MSE | MSE Impr % | Pos Acc % | Active Edge % | Time (s) |",
-            "| :--- | :--- | :---: | :---: | :---: | :---: | :---: |",
+            "| ID | Variant | Eval MSE | MSE Impr % | Pos Acc % | `Δ vs Base` (MSE / Pos) | Active Edge % | Time (s) |",
+            "| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |",
         ]
     )
     for vid, entry in md_data.items():
         runs = entry["runs"]
+        if vid == "A1_full_3fp":
+            delta_str = "Baseline (ON)"
+        elif vid == "A4a_noisy_with_ki":
+            delta_str = "Noisy Base (Ki ON)"
+        elif vid == "A4b_noisy_no_ki":
+            delta_str = _fmt_delta_pair(
+                runs, a_noisy_base, ("mse_impr_pct", "pos_acc_pct"), "+.1f", " pts"
+            )
+        else:
+            delta_str = _fmt_delta_pair(
+                runs, a_base, ("mse_impr_pct", "pos_acc_pct"), "+.1f", " pts"
+            )
         lines.append(
             f"| `{vid}` | {entry['desc']} | "
             f"{fmt_ms([r['eval_mse'] for r in runs], '.5f')} | "
             f"{fmt_ms([r['mse_impr_pct'] for r in runs], '+.1f', '%')} | "
             f"{fmt_ms([r['pos_acc_pct'] for r in runs], '.1f', '%')} | "
+            f"{delta_str} | "
             f"{fmt_ms([r['active_edge_pct'] for r in runs], '.1f', '%')} | "
             f"{fmt_ms([r['runtime_s'] for r in runs], '.1f')} |"
         )
     lines.append("")
 
     # Section B
+    b2_base = deep_data.get("B1a_2L_conductance", {}).get("runs")
+    b3_base = deep_data.get("B2a_3L_plasticity_replay", {}).get("runs")
     lines.extend(
         [
             "---",
             "",
             "## Section B — Deep Moving Dot (2L & 3L): Conductance, Credit Assignment & ON/OFF (`10k` steps, 3 seeds `42..44`)",
             "",
-            "| ID | Variant | Eval MSE | MSE Impr % | Pos Acc % | Dead Hidden % | Time (s) |",
-            "| :--- | :--- | :---: | :---: | :---: | :---: | :---: |",
+            "| ID | Variant | Eval MSE | MSE Impr % | `Δ MSE vs Base` | Pos Acc % | Dead Hidden % | Time (s) |",
+            "| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |",
         ]
     )
     for vid, entry in deep_data.items():
         runs = entry["runs"]
+        if vid == "B1a_2L_conductance":
+            delta_str = "2L Baseline (ON)"
+        elif vid == "B1b_2L_additive":
+            delta_str = _fmt_delta_pair(
+                runs, b2_base, ("mse_impr_pct",), "+.1f", " pts"
+            )
+        elif vid == "B2a_3L_plasticity_replay":
+            delta_str = "3L Baseline (ON)"
+        else:
+            delta_str = _fmt_delta_pair(
+                runs, b3_base, ("mse_impr_pct",), "+.1f", " pts"
+            )
         lines.append(
             f"| `{vid}` | {entry['desc']} | "
             f"{fmt_ms([r['eval_mse'] for r in runs], '.5f')} | "
             f"{fmt_ms([r['mse_impr_pct'] for r in runs], '+.1f', '%')} | "
+            f"{delta_str} | "
             f"{fmt_ms([r['pos_acc_pct'] for r in runs], '.1f', '%')} | "
             f"{fmt_ms([r['dead_hid_pct'] for r in runs], '.1f', '%')} | "
             f"{fmt_ms([r['runtime_s'] for r in runs], '.1f')} |"
@@ -1901,14 +1987,15 @@ def compile_markdown(out_dir: Path, report_path: Path) -> None:
     lines.append("")
 
     # Section C
+    c_base = pong_data.get("C1_full_3fp", {}).get("runs")
     lines.extend(
         [
             "---",
             "",
             "## Section C — `16×16` Pong Ablations & CNN V1 Comparison (`8ch V1_2 / 2ch L_sm`, `15k` steps, 3 seeds `42..44`, 50-ep eval)",
             "",
-            "| ID | Variant | Playfield `IntMSE %` | Playfield `IntRMS %` | Train Hit % | 50-Ep Eval Hit % | `both>0.95` | Time (s) |",
-            "| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |",
+            "| ID | Variant | Playfield `IntMSE %` | Playfield `IntRMS %` | Train Hit % | 50-Ep Eval Hit % | `Δ vs Base` (`IntMSE` / `Hit`) | `both>0.95` | Time (s) |",
+            "| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
         ]
     )
     for vid, entry in pong_data.items():
@@ -1925,18 +2012,32 @@ def compile_markdown(out_dir: Path, report_path: Path) -> None:
         bo = (
             fmt_ms([r["both_one_pct"] for r in runs], ".1f", "%") if has_motor else "--"
         )
+        if vid == "C1_full_3fp":
+            delta_str = "Baseline (ON)"
+        elif has_motor:
+            delta_str = _fmt_delta_pair(
+                runs, c_base, ("int_mse_gain_pct", "eval_hit_pct"), "+.1f", " pts"
+            )
+        else:
+            delta_str = (
+                _fmt_delta_pair(runs, c_base, ("int_mse_gain_pct",), "+.1f", " pts")
+                + " / --"
+            )
         lines.append(
             f"| `{vid}` | {entry['desc']} | "
             f"{fmt_ms([r['int_mse_gain_pct'] for r in runs], '+.1f', '%')} | "
             f"{fmt_ms([r['int_rms_gain_pct'] for r in runs], '+.1f', '%')} | "
-            f"{tr} | {ev} | {bo} | "
+            f"{tr} | {ev} | {delta_str} | {bo} | "
             f"{fmt_ms([r['runtime_s'] for r in runs], '.1f')} |"
         )
     lines.extend(
         [
             "",
             "> [!NOTE]",
-            "> For derivative damping `+K_D = 0.25` (`C1_full_3fp` vs. `C9_no_kd`), note that long-horizon V54/V55/V56 Pong sweeps also established the effect at 40k scale (recorded in [`EXPERIMENT_PONG_V1_CEREBELLAR.md`](EXPERIMENT_PONG_V1_CEREBELLAR.md)).",
+            "> **Why `C3_additive` and `C4_unlocked_gaba` improve 15k visual `IntMSE` yet hurt or threaten motor control:**",
+            "> - On WTA-bounded shallow visual layers (`V1_3 -> V1_pred`), Eq. 3.1 conductance divides updates by `g_L + sum(g_kj)`, slowing early weight growth; removing that shunting denominator (`C3_additive`) or letting positive `GABA_A` biases silence inhibitory edges (`C4_unlocked_gaba`) speeds up 15k `IntMSE` (`+57.5%` / `+57.4%` vs `+47.9%`), suggesting lateral softmax WTA already bounds visual drive.",
+            "> - Conversely, conductance shunting is **essential for deep un-WTA'd credit assignment** (Section B: additive collapses 2L `+73.2% -> +21.0%` and 3L `+35.3% -> +0.0%`) and **for the inhibitory-to-tonic motor head (`L_sm -> L_motor`)**, where additive integration drops Eval Hit Rate by **-27.0 pts** (`51.6% -> 24.7%`) and doubles `both>0.95` motor saturation (`3.6% -> 7.7%`). Similarly, locking `GABA_A` (`b_ij == 0`) prevents slow inhibitory bias creep (`l_motor.bias = 0.0000` vs `C4` seed 44 creeping to `0.0254` and dropping to `44.2%`).",
+            "> - For `+K_D = 0.25` (`C1_full_3fp` vs `C9_no_kd`), long-horizon 40k V54/V55/V56 Pong comparisons are also logged in [`EXPERIMENT_PONG_V1_CEREBELLAR.md`](EXPERIMENT_PONG_V1_CEREBELLAR.md).",
             "",
         ]
     )
@@ -1950,7 +2051,7 @@ def compile_markdown(out_dir: Path, report_path: Path) -> None:
             "",
             "Per-seed results and 5-seed **mean ± std** error bars (`seeds = 42..46`, top-spawn `y in {2,3}`, `PadW=2`, `WallDamp=1`):",
             "",
-            "| Seed | Train Hit % (`Hits/Misses`) | Peak Eval Hit % | 100-Ep Eval Hit % | `IntMSE %` | `IntRMS %` | `|IntErr|` | `both>0.95` | Time (s) |",
+            "| Seed | Train Hit % (`Hits/Misses`) | Peak Eval Hit % | 100-Ep Eval Hit % | `IntMSE %` | `IntRMS %` | `AbsIntErr` | `both>0.95` | Time (s) |",
             "| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
         ]
     )
@@ -1988,6 +2089,18 @@ def compile_markdown(out_dir: Path, report_path: Path) -> None:
             "  --save-weights artifacts/paper1_ablations/v56_40k_seed42.pt",
             "```",
             "",
+            "---",
+            "",
+            "## Key Paper 1 Takeaways",
+            "",
+            "1. **Sparse, Wide & Eligible Beats Dense & Unfiltered (`A2`, `A6`, `A7`):** Freezing hidden layers cuts Moving Dot `Pos Acc` by **-64.6 pts** (`91.7% -> 27.1%`). Matching total synapses in a dense narrow layer (`64 @ 100%` vs `256 @ 25%`) drops **-34.1 pts** (`57.6%`), and updating inactive edges without `q_ij > 0` gating drops **-15.1 pts** (`76.6%`) while halving active-edge sparsity (`7.4% -> 3.7%`).",
+            "2. **Plasticity-Replay Unlocks Multi-Layer Credit Assignment (`B2a` vs `B2c`, `B2d`):** In 3-layer Moving Dot, using local synaptic plasticity requests (`Δw` proxy) maintains `53.1%` hidden activity and `+35.3%` MSE improvement, whereas naive `1/w` inverse replay kills **100.0%** of hidden neurons (`+0.0%` MSE) and frozen hidden layers stall at `+0.5%`.",
+            "3. **Excitatory Synaptic Bias Is Essential Under Closed-Loop Pong (`A5b` vs `C5`):** On simple `6×6` Moving Dot, removing `b_ij` increases active edges and helps (`+9.1 pts`); on `16×16` Pong, removing `b_ij` collapses Eval Hit Rate by **-38.0 pts** (`51.6% -> 13.6%`), doubles motor saturation (`7.0%`), and slows compute **2.0×** (`156.2s -> 313.4s`).",
+            "4. **Conductance Integration & Locked `GABA_A` Protect Deep Stacks and Tonic Motor Control (`B1`, `B2`, `C3`, `C4`, `C8`):** Additive integration collapses 2L/3L Moving Dot (`-52.2 pts` / `-35.3 pts`) and crashes Pong motor control by **-27.0 pts** (`51.6% -> 24.7%`, doubling `both>0.95` to `7.7%`). Removing tonic pacemaker rest (`u_rest = 1.0`, `GABA_A` disinhibition) on `L_motor` collapses Pong to random (**-37.7 pts**, `13.9%`).",
+            "5. **Smooth Stellate Masked-Softmax Outperforms Hard `argmax` WTA (`C7a`, `C7b`):** Removing lateral inhibition drops Pong `-16.8 pts` `IntMSE` / `-19.6 pts` Eval Hit (`32.1%`), and legacy hard `argmax` WTA loses `-9.8 pts` `IntMSE` / `-8.6 pts` Eval Hit (`43.0%`) relative to continuous stellate masked-softmax competition.",
+            "6. **Rectified ON/OFF & Integral `K_I` Matter (`B3`, `C6`, `C11`):** Replacing per-channel rectified ON/OFF targets with net difference `[e, -e]` drops `-7.3 pts` MSE on 3L Moving Dot and `-13.8 pts` `IntMSE` / `-9.6 pts` Eval Hit on Pong. Zeroing `K_I` on Pong drops `-3.9 pts` `IntMSE` and `-4.0 pts` Eval Hit.",
+            "7. **Unshared 3FP V1 vs. Weight-Shared Backprop CNN (`C2` & Section D):** A 2,369-parameter weight-shared CNN (`~196×` spatial reuse) hits `+92.1%` `IntMSE` in `4.9s`; our unshared, sign-constrained, backprop-free V1 reaches `+63.2% ± 4.4%` (`V56` 40k, up to `+66.5%`) while driving **`65.0% ± 6.8%`** 100-episode Pong hit rate (`72.0% ± 3.3%` peak eval).",
+            "",
         ]
     )
 
@@ -2016,6 +2129,8 @@ def main() -> None:
     )
     parser.add_argument("--report", type=Path, default=Path("PAPER1_ABLATIONS.md"))
     parser.add_argument("--threads", type=int, default=1)
+    parser.add_argument("--only", type=str, default=None)
+    parser.add_argument("--pong-json", type=str, default="pong.json")
     args = parser.parse_args()
 
     torch.set_num_threads(args.threads)
@@ -2025,7 +2140,13 @@ def main() -> None:
     if args.section in ("all", "deep"):
         run_section_deep(args.out_dir, seeds=args.seeds, observations=args.md_obs)
     if args.section in ("all", "pong"):
-        run_section_pong(args.out_dir, seeds=args.seeds, observations=args.pong_obs)
+        run_section_pong(
+            args.out_dir,
+            seeds=args.seeds,
+            observations=args.pong_obs,
+            only=args.only,
+            json_name=args.pong_json,
+        )
     if args.section in ("all", "final_pong"):
         run_section_final_pong(
             args.out_dir, seeds=args.seeds, observations=args.final_obs

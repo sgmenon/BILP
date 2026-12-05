@@ -395,6 +395,7 @@ Sensory Frame x[t] ──▶ (+)◀──(-)── Top-down prediction x̂[t]   
 - [`experiments/video/`](experiments/video/): Physion and generic video prediction experiments.
 - [`tests/`](tests/): Deterministic unit and integration tests (`pytest`).
 - **Experiment tracking, run commands & design history:**
+  - [Paper 1 Ablation Suite & 5-Seed Benchmark](PAPER1_ABLATIONS.md)
   - [Pong V1 & Cerebellar Experiment Log](EXPERIMENT_PONG_V1_CEREBELLAR.md)
   - [Neuron & Plasticity Experiment Log (`moving_dot`)](EXPERIMENT_NEURON_PLASTICITY.md)
   - [Research Journal](JOURNAL.md)
