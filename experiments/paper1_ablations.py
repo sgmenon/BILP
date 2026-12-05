@@ -1044,6 +1044,29 @@ def patch_md_dopamine_kp(
 
 
 @contextlib.contextmanager
+def patch_lmotor_softmax(model: DirectFeedbackV1CerebellarPong) -> Iterator[None]:
+    """Apply smooth stellate masked-softmax WTA to L_motor [Left, Right] output."""
+    orig_fwd = model._forward_sparse_layer
+
+    def wrapped_fwd(layer_index: int, source: Tensor) -> Tensor:
+        target = orig_fwd(layer_index, source)
+        if layer_index == model.motor_idx:
+            target = sc_mod.apply_wta(
+                target,
+                None,
+                column_size=model.motor_size,
+                beta=4.0,
+            )
+        return target
+
+    model._forward_sparse_layer = wrapped_fwd  # type: ignore[assignment]
+    try:
+        yield
+    finally:
+        model._forward_sparse_layer = orig_fwd  # type: ignore[assignment]
+
+
+@contextlib.contextmanager
 def patch_pong_kp_mode(
     model: DirectFeedbackV1CerebellarPong, mode: str
 ) -> Iterator[None]:
@@ -1504,6 +1527,7 @@ def _train_pong_variant(
     no_synaptic_bias: bool = False,
     net_diff_on_off: bool = False,
     wta_mode: str = "softmax",
+    lmotor_softmax: bool = False,
     non_tonic_lmotor: bool = False,
     kp_mode: str = "dopamine",
     bias_integral_gain: float = 1.5e-4,
@@ -1556,6 +1580,8 @@ def _train_pong_variant(
             )
         if additive:
             stack.enter_context(patch_additive_integration())
+        if lmotor_softmax:
+            stack.enter_context(patch_lmotor_softmax(model))
         if wta_mode != "softmax":
             stack.enter_context(patch_wta_mode(wta_mode))
 
@@ -1738,6 +1764,11 @@ def run_section_pong(
             {},
         ),
         ("C3_additive", "Additive (current-based) integration", {"additive": True}),
+        (
+            "C3b_additive_lmotor_softmax",
+            "Additive integration + stellate softmax on L_motor",
+            {"additive": True, "lmotor_softmax": True},
+        ),
         (
             "C4_unlocked_gaba",
             "GABA_A inhibitory bias unlocked",
@@ -2036,7 +2067,7 @@ def compile_markdown(out_dir: Path, report_path: Path) -> None:
             "> [!NOTE]",
             "> **Why `C3_additive` and `C4_unlocked_gaba` improve 15k visual `IntMSE` yet hurt or threaten motor control:**",
             "> - On WTA-bounded shallow visual layers (`V1_3 -> V1_pred`), Eq. 3.1 conductance divides updates by `g_L + sum(g_kj)`, slowing early weight growth; removing that shunting denominator (`C3_additive`) or letting positive `GABA_A` biases silence inhibitory edges (`C4_unlocked_gaba`) speeds up 15k `IntMSE` (`+57.5%` / `+57.4%` vs `+47.9%`), suggesting lateral softmax WTA already bounds visual drive.",
-            "> - Conversely, conductance shunting is **essential for deep un-WTA'd credit assignment** (Section B: additive collapses 2L `+73.2% -> +21.0%` and 3L `+35.3% -> +0.0%`) and **for the inhibitory-to-tonic motor head (`L_sm -> L_motor`)**, where additive integration drops Eval Hit Rate by **-27.0 pts** (`51.6% -> 24.7%`) and doubles `both>0.95` motor saturation (`3.6% -> 7.7%`). Similarly, locking `GABA_A` (`b_ij == 0`) prevents slow inhibitory bias creep (`l_motor.bias = 0.0000` vs `C4` seed 44 creeping to `0.0254` and dropping to `44.2%`).",
+            "> - Conversely, conductance shunting is **essential for deep un-WTA'd credit assignment** (Section B: additive collapses 2L `+73.2% -> +21.0%` and 3L `+35.3% -> +0.0%`) and **for the inhibitory-to-tonic motor head (`L_sm -> L_motor`)**, where additive integration drops Eval Hit Rate by **-27.0 pts** (`51.6% -> 24.7%`) and doubles `both>0.95` motor saturation (`3.6% -> 7.7%`). Adding stellate softmax to `L_motor` under additive integration (`C3b_additive_lmotor_softmax`) eliminates `both>0.95` (`0.0%`) but still leaves Eval Hit collapsed at **`25.1% ± 2.0%`** (**-26.6 pts**), showing that Eq. 3.1 conductance's reversal asymptote and self-limiting sensitivity `(E_I - u_j)/(g_L + sum g)` are specifically needed for tonic disinhibition learning. Similarly, locking `GABA_A` (`b_ij == 0`) prevents slow inhibitory bias creep (`l_motor.bias = 0.0000` vs `C4` seed 44 creeping to `0.0254` and dropping to `44.2%`).",
             "> - For `+K_D = 0.25` (`C1_full_3fp` vs `C9_no_kd`), long-horizon 40k V54/V55/V56 Pong comparisons are also logged in [`EXPERIMENT_PONG_V1_CEREBELLAR.md`](EXPERIMENT_PONG_V1_CEREBELLAR.md).",
             "",
         ]
