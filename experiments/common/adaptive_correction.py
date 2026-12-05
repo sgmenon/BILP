@@ -424,7 +424,7 @@ def backout_sparse_layer(
     norm_assigned_m = assigned_m / norm_m
 
     if neuron_dendritic_weight_gain is not None and correction_gain_adaptation_rate > 0:
-        norm_assigned_full = source.new_zeros(layer.edge_count)
+        norm_assigned_full = source.new_zeros(layer.weight.numel())
         norm_assigned_full[active_idx] = norm_assigned_m
         update_correction_gains(
             layer,
