@@ -17,10 +17,8 @@ import argparse
 import contextlib
 import json
 import math
-import shutil
 import time
 from collections.abc import Iterator
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -31,14 +29,8 @@ import experiments.common.adaptive_correction as ac_mod
 import experiments.common.sparse_connections as sc_mod
 import experiments.moving_dot.deep as md_deep_mod
 import experiments.pong.network as pong_net_mod
-from experiments.moving_dot.deep import (
-    DeepMovingDotPredictor,
-    evaluation_active_edge_fractions,
-    evaluation_metrics,
-)
+from experiments.moving_dot.deep import DeepMovingDotPredictor
 from experiments.moving_dot.shallow import (
-    frame_from_state,
-    random_state,
     sample_trajectory,
     sample_transition,
 )
