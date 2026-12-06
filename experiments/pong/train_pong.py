@@ -439,6 +439,7 @@ def run_pong_experiment(
     paddle_width: int = 2,
     max_speed: int = 1,
     recurrent_granule: bool = False,
+    use_golgi: bool = False,
     somatic_h_scale: float = 0.5,
     reversal_scale: float = 2.0,
     leak_conductance: float = 1.0,
@@ -469,6 +470,7 @@ def run_pong_experiment(
         purkinje_size=purkinje_size,
         use_cerebellum=use_cerebellum,
         recurrent_granule=recurrent_granule,
+        use_golgi=use_golgi,
         somatic_h_scale=somatic_h_scale,
         reversal_scale=reversal_scale,
         leak_conductance=leak_conductance,
@@ -712,6 +714,11 @@ def main() -> None:
         action="store_true",
         help="Enable sparse ZOH recurrent granule connections Lg[t-1] -> Lg[t]",
     )
+    parser.add_argument(
+        "--use-golgi",
+        action="store_true",
+        help="Enable delayed local Golgi shunting inhibition onto granule layer L_g",
+    )
     parser.add_argument("--somatic-h-scale", type=float, default=0.5)
     parser.add_argument("--reversal-scale", type=float, default=2.0)
     parser.add_argument("--leak-conductance", type=float, default=1.0)
@@ -743,6 +750,7 @@ def main() -> None:
         calib_steps=args.calib_steps,
         calib_intmse_threshold=args.calib_intmse_threshold,
         recurrent_granule=args.recurrent_granule,
+        use_golgi=args.use_golgi,
         somatic_h_scale=args.somatic_h_scale,
         reversal_scale=args.reversal_scale,
         leak_conductance=args.leak_conductance,

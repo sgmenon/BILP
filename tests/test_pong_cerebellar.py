@@ -327,3 +327,61 @@ def test_pong_1d_compact_cerebellum(tmp_path) -> None:
     assert loaded.purkinje_size == 16
     assert loaded.lg_source_size == 64 * (8 + 4) + 2
     assert loaded.lg_interleaved_1d is True
+
+
+def test_pong_cerebellar_golgi_feedback(tmp_path) -> None:
+    torch.set_grad_enabled(False)
+    env = Pong16x16(grid_size=16, paddle_width=2, physics=False, seed=42)
+    model = DirectFeedbackV1CerebellarPong(
+        grid_size=16,
+        v1_orientations=8,
+        v1_2_channels=8,
+        sm_side=16,
+        sm_channels=2,
+        granule_side=16,
+        purkinje_side=8,
+        use_cerebellum=True,
+        use_golgi=True,
+        golgi_side=4,
+        golgi_decay=0.5,
+        seed=42,
+    )
+    if model.golgi_size != 16:
+        raise AssertionError(f"Expected 16 Golgi cells, got {model.golgi_size}")
+    if model.golgi_pool.shape != (16, model.granule_size):
+        raise AssertionError(f"Unexpected golgi_pool shape: {model.golgi_pool.shape}")
+    if model.lg_source_size != model.sm_size + model.motor_size + 16:
+        raise AssertionError(f"Unexpected lg_source_size: {model.lg_source_size}")
+    model.calibrate([env.step(0).frame for _ in range(30)])
+
+    golgi_start = model.sm_size + model.motor_size
+    golgi_edges = model.lg.source_index >= golgi_start
+    if not torch.any(golgi_edges):
+        raise AssertionError("Expected Golgi -> Lg inhibitory synapses")
+    if float(model.lg.bias[golgi_edges].abs().max().item()) != 0.0:
+        raise AssertionError("Expected Golgi GABA_A biases locked to 0.0")
+
+    rec = None
+    for s in range(6):
+        rec = model.forward(env.step((s % 3) - 1).frame)
+        model.correct(rec)
+    if rec is None:
+        raise AssertionError("Expected non-None forward record")
+    model.correct_impact(rec, hit=False, miss=True, impact_error=2.0)
+
+    # Golgi population must activate from prior granule firing while keeping GABA_A biases at 0
+    if float(model.golgi_state.max().item()) <= 0.0:
+        raise AssertionError("Expected active Golgi population after granule firing")
+    if float(model.lg.bias[golgi_edges].abs().max().item()) != 0.0:
+        raise AssertionError("Expected Golgi GABA_A biases locked to 0.0 after update")
+    if not (
+        torch.isfinite(rec.granule_lg).all() and torch.isfinite(rec.motor_out).all()
+    ):
+        raise AssertionError("Expected finite granule and motor outputs")
+
+    save_path = model.save(tmp_path / "pong_golgi_test.pt")
+    loaded = DirectFeedbackV1CerebellarPong.load(save_path)
+    if not loaded.use_golgi or loaded.golgi_size != 16:
+        raise AssertionError("Expected loaded model to preserve Golgi configuration")
+    if not torch.allclose(loaded.golgi_pool, model.golgi_pool):
+        raise AssertionError("Expected loaded golgi_pool to match saved weights")

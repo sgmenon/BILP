@@ -201,6 +201,9 @@ class DirectFeedbackV1CerebellarPong:
         vel_trace_decay: float = 0.55,
         action_deadzone: float = 0.02,
         recurrent_granule: bool = False,
+        use_golgi: bool = False,
+        golgi_side: int = 8,
+        golgi_decay: float = 0.5,
         somatic_h_scale: float = 0.5,
         reversal_scale: float = 2.0,
         leak_conductance: float = 1.0,
@@ -287,6 +290,14 @@ class DirectFeedbackV1CerebellarPong:
         self.vel_trace_decay = vel_trace_decay
         self.action_deadzone = action_deadzone
         self.recurrent_granule = recurrent_granule
+        self.use_golgi = bool(use_golgi)
+        self.golgi_side = max(1, int(golgi_side))
+        self.golgi_decay = float(golgi_decay)
+        self.golgi_size = (
+            self.golgi_side * self.golgi_side
+            if (self.use_cerebellum and self.use_golgi)
+            else 0
+        )
         self.somatic_h_scale = float(somatic_h_scale)
         self.seed = seed
         self.device = torch.device("cpu")
@@ -465,6 +476,7 @@ class DirectFeedbackV1CerebellarPong:
             self.lg_spatial_size
             + self.motor_size
             + (self.granule_size if self.recurrent_granule else 0)
+            + self.golgi_size
         )
 
         # 4. Proximally connected Sensorimotor Bridge (L_sm) over V1_3 (both modes)
@@ -536,6 +548,21 @@ class DirectFeedbackV1CerebellarPong:
                 bias_high=0.02,
                 connectivity_ratio=1.0,
             )
+            if self.use_golgi:
+                golgi_coords = count_coordinates(self.golgi_size, 1)
+                dist_sq = torch.cdist(golgi_coords, gran_coords, p=2).square()
+                pool = torch.exp(-dist_sq / (2.0 * 0.20 * 0.20))
+                self.golgi_pool = pool / pool.sum(dim=1, keepdim=True).clamp_min(1e-12)
+                m_lg_golgi = build_spatial_mask(
+                    golgi_coords,
+                    gran_coords,
+                    min(1.0, 4.0 / max(1, self.golgi_size)),
+                    0.25,
+                    generator,
+                ).view(self.granule_size, self.golgi_size)
+            else:
+                self.golgi_pool = torch.zeros(0, self.granule_size)
+                m_lg_golgi = None
             if self.lg_interleaved_1d:
                 lg_pix_channels = self.v1_2_channels + self.sm_channels
                 lg_in_coords = count_coordinates(self.lg_spatial_size, lg_pix_channels)
@@ -555,6 +582,8 @@ class DirectFeedbackV1CerebellarPong:
                         gran_coords, gran_coords, 0.04, 0.35, generator
                     ).view(self.granule_size, self.granule_size)
                     lg_mask_parts.append(m_lg_rec)
+                if m_lg_golgi is not None:
+                    lg_mask_parts.append(m_lg_golgi)
                 self.lg.filter_edges(torch.cat(lg_mask_parts, dim=1).flatten())
             elif self.granule_connectivity < 1.0:
                 m_lg_sm = build_spatial_mask(
@@ -573,6 +602,22 @@ class DirectFeedbackV1CerebellarPong:
                         gran_coords, gran_coords, 0.04, 0.35, generator
                     ).view(self.granule_size, self.granule_size)
                     lg_mask_parts.append(m_lg_rec)
+                if m_lg_golgi is not None:
+                    lg_mask_parts.append(m_lg_golgi)
+                self.lg.filter_edges(torch.cat(lg_mask_parts, dim=1).flatten())
+            elif m_lg_golgi is not None:
+                m_lg_sm = torch.ones(self.granule_size, self.sm_size, dtype=torch.bool)
+                m_lg_mot = torch.ones(
+                    self.granule_size, self.motor_size, dtype=torch.bool
+                )
+                lg_mask_parts = [m_lg_sm, m_lg_mot]
+                if self.recurrent_granule:
+                    lg_mask_parts.append(
+                        torch.ones(
+                            self.granule_size, self.granule_size, dtype=torch.bool
+                        )
+                    )
+                lg_mask_parts.append(m_lg_golgi)
                 self.lg.filter_edges(torch.cat(lg_mask_parts, dim=1).flatten())
 
             self.lg_pred = SparseConnectionLayer(
@@ -675,6 +720,8 @@ class DirectFeedbackV1CerebellarPong:
                 ]
             if self.recurrent_granule:
                 lg_src_sign_parts.append(self.lg_output_sign)
+            if self.use_golgi:
+                lg_src_sign_parts.append(-torch.ones(self.golgi_size))
             lg_src_sign = torch.cat(lg_src_sign_parts)
             self.layer_source_signs: list[Tensor | None] = [
                 None,
@@ -738,6 +785,7 @@ class DirectFeedbackV1CerebellarPong:
             ]
             self.lg_output_sign = torch.ones(0)
             self.lp_output_sign = torch.ones(0)
+            self.golgi_pool = torch.zeros(0, self.granule_size)
             self.layer_source_signs = [
                 None,
                 self.v1_output_sign,
@@ -808,6 +856,7 @@ class DirectFeedbackV1CerebellarPong:
         self.prev_purkinje_lp = torch.zeros(self.purkinje_size)
         self.prev_motor = torch.zeros(self.motor_size)
         self.prev_value_out = torch.zeros(2)
+        self.golgi_state = torch.zeros(self.golgi_size)
         self._has_prev_step = False
         self.elig_sm_source = torch.zeros(self.sm_source_size)
         self.elig_sm = torch.zeros(self.sm_size)
@@ -877,6 +926,8 @@ class DirectFeedbackV1CerebellarPong:
         self.elig_lg_val = self.elig_lg_val.to(dev)
         self.elig_lp = self.elig_lp.to(dev)
         self.elig_motor = self.elig_motor.to(dev)
+        self.golgi_state = self.golgi_state.to(dev)
+        self.golgi_pool = self.golgi_pool.to(dev)
         return self
 
     def reset_state(self) -> None:
@@ -896,6 +947,7 @@ class DirectFeedbackV1CerebellarPong:
         self.prev_purkinje_lp = torch.zeros(self.purkinje_size, device=self.device)
         self.prev_motor = torch.zeros(self.motor_size, device=self.device)
         self.prev_value_out = torch.zeros(2, device=self.device)
+        self.golgi_state = torch.zeros(self.golgi_size, device=self.device)
         self._has_prev_step = False
         self._integrals_advanced = False
         self.elig_sm_source.zero_()
@@ -982,6 +1034,7 @@ class DirectFeedbackV1CerebellarPong:
         v1_3_state: Tensor,
         prev_motor: Tensor,
         prev_lg: Tensor | None = None,
+        golgi_state: Tensor | None = None,
     ) -> Tensor:
         """Assemble Granule input vector/batch with optional interleaved V1_3 + vertically tiled 1D L_sm."""
         is_batched = sm_out.dim() == 2
@@ -1008,6 +1061,8 @@ class DirectFeedbackV1CerebellarPong:
             parts = [sm_out, prev_motor]
         if self.recurrent_granule and prev_lg is not None:
             parts.append(prev_lg)
+        if self.use_golgi and golgi_state is not None:
+            parts.append(golgi_state)
         return torch.cat(parts, dim=1 if is_batched else 0)
 
     def forward(
@@ -1103,8 +1158,15 @@ class DirectFeedbackV1CerebellarPong:
                 if had_prev
                 else torch.zeros(self.lg_pred.target_count, device=self.device)
             )
+            if self.use_golgi:
+                if had_prev:
+                    self.golgi_state = self.golgi_decay * self.golgi_state + (
+                        1.0 - self.golgi_decay
+                    ) * (self.golgi_pool @ prev_lg)
+                else:
+                    self.golgi_state.zero_()
             lg_source = self._build_lg_source(
-                sm_out, v1_3_state, self.prev_motor, prev_lg
+                sm_out, v1_3_state, self.prev_motor, prev_lg, self.golgi_state
             )
             granule_lg = self._forward_sparse_layer(3, lg_source)
             purkinje_lp = self._forward_sparse_layer(4, granule_lg)
@@ -1724,7 +1786,14 @@ class DirectFeedbackV1CerebellarPong:
                 if self.recurrent_granule
                 else None
             )
-            lg_samples = self._build_lg_source(sm_outs, v1_3_outs, tonic_mot, zero_lg)
+            zero_golgi = (
+                torch.zeros(sample_frames.shape[0], self.golgi_size, device=self.device)
+                if self.use_golgi
+                else None
+            )
+            lg_samples = self._build_lg_source(
+                sm_outs, v1_3_outs, tonic_mot, zero_lg, zero_golgi
+            )
             mot_start = self.lg_spatial_size
             is_aux_edge = self.lg.source_index >= mot_start
             self.lg.bias.copy_(self.lg.weight * 0.05)
@@ -1865,6 +1934,9 @@ class DirectFeedbackV1CerebellarPong:
                 "vel_trace_decay": self.vel_trace_decay,
                 "action_deadzone": self.action_deadzone,
                 "recurrent_granule": self.recurrent_granule,
+                "use_golgi": self.use_golgi,
+                "golgi_side": self.golgi_side,
+                "golgi_decay": self.golgi_decay,
                 "somatic_h_scale": self.somatic_h_scale,
                 "reversal_scale": self.reversal_scale,
                 "leak_conductance": self.leak_conductance,
@@ -1903,6 +1975,11 @@ class DirectFeedbackV1CerebellarPong:
             ],
             "neuron_kp_w": [k.detach().cpu() for k in self.neuron_kp_w],
             "neuron_kp_b": [k.detach().cpu() for k in self.neuron_kp_b],
+            "golgi_pool": (
+                self.golgi_pool.detach().cpu()
+                if (self.use_cerebellum and self.use_golgi)
+                else None
+            ),
         }
         torch.save(data, save_path)
         return save_path
@@ -1953,5 +2030,7 @@ class DirectFeedbackV1CerebellarPong:
         for idx, k in enumerate(data.get("neuron_kp_b", [])):
             if idx < len(model.neuron_kp_b):
                 model.neuron_kp_b[idx] = k.to(device)
+        if data.get("golgi_pool") is not None:
+            model.golgi_pool = data["golgi_pool"].to(device)
         model.reset_state()
         return model
