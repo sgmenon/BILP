@@ -40,7 +40,6 @@ from experiments.common.sparse_connections import (
     OpponentFeedbackLayer,
     SparseConnectionLayer,
     TwoInputComparatorLayer,
-    apply_wta,
     build_spatial_mask,
     count_coordinates,
     forward_sparse_layer,
