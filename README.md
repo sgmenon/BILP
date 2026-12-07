@@ -396,7 +396,7 @@ Sensory Frame x[t] ──▶ (+)◀──(-)── Top-down prediction x̂[t]   
 - [`experiments/common/`](experiments/common/): Shared sparse layers (`SparseConnectionLayer`, `OpponentFeedbackLayer`, `TwoInputComparatorLayer`, WTA, spatial masks) and local plasticity / homeostasis primitives (`PICorrection`, `backout_sparse_layer`, `update_bcm_activity`, `update_correction_gains`, `apply_soft_weight_update_`).
 - [`experiments/pong/`](experiments/pong/): `16×16` Pong environment, cortical–sensorimotor–cerebellar controller, online training, and playback.
 - [`experiments/moving_dot/`](experiments/moving_dot/): Single-dot, multi-dot physics, cerebellar predictive hierarchy, and ConvLSTM baseline benchmarks.
-- [`experiments/video/`](experiments/video/): Generic video prediction and readout utilities.
+- [`experiments/video/`](experiments/video/): Physion and generic video prediction experiments.
 - [`tests/`](tests/): Deterministic unit and integration tests (`pytest`).
 - **Experiment tracking, run commands & design history:**
   - [Paper 1 Ablation Suite & 5-Seed Benchmark](PAPER1_ABLATIONS.md)
