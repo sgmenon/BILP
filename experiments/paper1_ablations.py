@@ -2328,13 +2328,13 @@ def compile_markdown(out_dir: Path, report_path: Path) -> None:
     lines.extend(
         [
             "",
-            "### Reproduction CLI for Final 40k Model (`V56`)",
+            "### Reproduction CLI for Final 40k Model (`V58`, Unified Lateral `GABA_A`)",
             "",
             "```bash",
             "python -m experiments.pong.train_pong \\",
             "  --observations 40000 --eval-interval 2000 --eval-episodes 24 \\",
             "  --v1-2-channels 16 --sm-channels 2 --seed 42 \\",
-            "  --save-weights artifacts/paper1_ablations/v56_40k_seed42.pt",
+            "  --save-weights artifacts/paper1_ablations/v58_40k_seed42.pt",
             "```",
             "",
             "---",
@@ -2347,7 +2347,7 @@ def compile_markdown(out_dir: Path, report_path: Path) -> None:
             "4. **Conductance Integration & Locked `GABA_A` Protect Deep Stacks and Tonic Motor Control (`B1`, `B2`, `C3`, `C4`, `C8`):** Additive integration collapses 2L/3L Moving Dot (`-52.2 pts` / `-35.3 pts`) and crashes Pong motor control by **-27.0 pts** (`51.6% -> 24.7%`, doubling `both>0.95` to `7.7%`). Removing tonic pacemaker rest (`u_rest = 1.0`, `GABA_A` disinhibition) on `L_motor` collapses Pong to random (**-37.7 pts**, `13.9%`).",
             "5. **Pure Eq. 3.1 Lateral `GABA_A` Conductance Beats Masked-Softmax and Hard `argmax` WTA (`C7a–d`):** Across the 4 lateral-inhibition regimes on 15k Pong, removing inhibition hits `32.1%` Eval Hit (`+31.1%` `IntMSE`), legacy hard `argmax` reaches `43.0%` (`+38.1%` `IntMSE`), masked-softmax reaches `51.6%` (`+47.9%` `IntMSE`), and pure Eq. 3.1 hyperpolarizing lateral `GABA_A` conductance (`gamma=1.0`, zero `softmax`) surges to **`64.4% ± 6.8%`** Eval Hit (`+12.8 pts` over softmax) and **`+54.2% ± 2.7%`** `IntMSE` (`+6.3 pts`) with lower saturation (`2.9%`) and one unified equation across every layer.",
             "6. **Rectified ON/OFF & Integral `K_I` Matter (`B3`, `C6`, `C11`):** Replacing per-channel rectified ON/OFF targets with net difference `[e, -e]` drops `-7.3 pts` MSE on 3L Moving Dot and `-13.8 pts` `IntMSE` / `-9.6 pts` Eval Hit on Pong. Zeroing `K_I` on Pong drops `-3.9 pts` `IntMSE` and `-4.0 pts` Eval Hit.",
-            "7. **Unshared 3FP V1 vs. Weight-Shared Backprop CNN (`C2` & Section D):** A 2,369-parameter weight-shared CNN (`~196×` spatial reuse) hits `+92.1%` `IntMSE` in `4.9s`; our unshared, sign-constrained, backprop-free V1 reaches `+63.2% ± 4.4%` (`V56` 40k, up to `+66.5%`) while driving **`65.0% ± 6.8%`** 100-episode Pong hit rate (`72.0% ± 3.3%` peak eval).",
+            "7. **Unshared 3FP V1 vs. Weight-Shared Backprop CNN (`C2` & Section D):** A 2,369-parameter weight-shared CNN (`~196×` spatial reuse) hits `+92.1%` `IntMSE` in `4.9s`; our unshared, sign-constrained, backprop-free V1 reaches **`+67.5% ± 4.2%`** `IntMSE` (`+43.1% ± 3.7%` `IntRMS`, up to **`+72.4%`**) under unified Eq. 3.1 lateral `GABA_A` (`V58` 40k) while driving **`61.7% ± 3.5%`** online Train Hit Rate (up to **`66.5%`**), **`61.4% ± 3.3%`** 100-episode held-out Eval Hit Rate (**`77.8%`** peak eval), vs. softmax `V56`'s `65.0% ± 6.8%` eval / `56.9% ± 5.7%` train.",
             "",
         ]
     )

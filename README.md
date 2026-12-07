@@ -324,8 +324,8 @@ Experiments in this repository compose networks from four reusable structural mo
   y_j = a_j\,\mathrm{ReLU}(u_j - \theta_j).
   $$
   Isolated active neurons keep $100\%$ of their drive ($g_j^{\mathrm{lat}} = 0$), weaker co-active neighbors are smoothly hyperpolarized below threshold, and every layer in the model obeys the exact same Eq. 3.1 conductance equation.
-- **Proximally connected sensorimotor bridge ($L\_{\mathrm{sm}}$):** Inspired by primate parietal / smooth-pursuit (`FEF_sem`) visuomotor transforms, $L_{\mathrm{sm}}$ bridges cortical visual features (`V1_3`) to motor coordinates using broader proximal locality than V1 (either a 2D retinotopic sheet or a 1D effector-axis strip with full-depth, axis-proximal receptive fields and lateral WTA). Its output sign is inhibitory ($-1$) when driving a tonic motor nucleus directly, or excitatory / paired ($\pm 1$) when feeding a cerebellum.
-- **Granule expansion ($L_g$) & Purkinje bottleneck ($L_p$):** In cerebellar MPC mode, $L_g$ expands sensorimotor features and motor efference copy (`ZOH` $L_{\mathrm{motor}}[t-1]$) into a sparse high-dimensional representation (optionally pixel-interleaving 2D cortical features with vertically tiled 1D $L_{\mathrm{sm}}$) trained densely every frame via next-state prediction (`lg_pred`). Compressed, 100% inhibitory Purkinje cells ($L_p$) apply lateral basket-cell WTA competition before driving motor output [[12](#references)].
+- **Proximally connected sensorimotor bridge ($L\_{\mathrm{sm}}$):** Inspired by primate parietal / smooth-pursuit (`FEF_sem`) visuomotor transforms, $L_{\mathrm{sm}}$ bridges cortical visual features (`V1_3`) to motor coordinates using broader proximal locality than V1 (either a 2D retinotopic sheet or a 1D effector-axis strip with full-depth, axis-proximal receptive fields and Eq. 3.1 lateral `GABA_A` competition). Its output sign is inhibitory ($-1$) when driving a tonic motor nucleus directly, or excitatory / paired ($\pm 1$) when feeding a cerebellum.
+- **Granule expansion ($L_g$), Golgi feedback & Purkinje bottleneck ($L_p$):** In cerebellar MPC mode, $L_g$, next-state readout (`lg_pred`), and $L_p$ preserve **2D retinotopic Gaussian connectivity** ($\sigma = 0.25$ across 2D sheets; naturally uniform along $y$ when fed by 1D $L_{\mathrm{sm}}$). $L_g$ expands sensorimotor features and motor efference copy (`ZOH` $L_{\mathrm{motor}}[t-1]$) into a sparse high-dimensional representation trained densely every frame (`lg_pred`), with optional **delayed local Golgi-cell `GABA_A` feedback** (`--use-golgi`, $8\times 8$ local neighborhood pool $\to \sim 4$ glomeruli per granule cell) providing spatiotemporal divisive contrast inside Eq. 3.1. Compressed, 100% inhibitory Purkinje cells ($L_p$) apply lateral basket-cell `GABA_A` conductance before driving motor output [[12](#references)].
 
 ### Tonic pacemaker neurons
 
@@ -349,20 +349,20 @@ Sensory Frame x[t] ──▶ (+)◀──(-)── Top-down prediction x̂[t]   
                       V1_2 (fan-in-scaled homeostasis)
                         │
                         ▼  1-to-1 V1_2[j]  ◀── ZOH L_motor[t-1] (efference copy)
-                      V1_3 (motor-modulated cortical representation)
+                      V1_3 (minicolumn lateral GABA_A conductance)
                         │
                         ├──▶ v1_pred ──▶ paired [Δx̂⁺, Δx̂⁻] next-frame residual
                         │
-                        ▼  (proximal connectivity, lateral WTA)
+                        ▼  (proximal connectivity, lateral GABA_A conductance)
                       L_sm (2D sheet or 1D effector strip)
                         │
         ┌───────────────┴───────────────────────┐
         │ Direct mode (100% I)                  │ Cerebellar MPC mode (E / paired ±1)
         │                                       ▼
-        │                                     L_g (Granule expansion, predicts V1_3)
+        │                                     L_g (Retinotopic granule + optional Golgi GABA_A, predicts V1_3)
         │                                       │
         │                                       ▼
-        │                                     L_p (100% I Purkinje, 2D basket WTA)
+        │                                     L_p (100% I Purkinje, retinotopic 2D lateral GABA_A)
         └───────────────┬───────────────────────┘
                         ▼
                  L_motor [Left, Right] (Tonic pacemaker u_rest = 1.0, θ = 0, bounded [0, 1])
