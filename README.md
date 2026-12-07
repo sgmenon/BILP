@@ -315,11 +315,15 @@ Experiments in this repository compose networks from four reusable structural mo
 
 ### Cerebellar / MPC-style expansion–bottleneck & sensorimotor bridges
 
-- **Local stellate/basket-cell lateral inhibition (soft masked-softmax WTA):** Rather than a discontinuous hard `argmax`, local lateral competition scales each active neuron $j$ smoothly by its masked-softmax share within its local neighborhood $\mathcal{N}(j) \cup \{j\}$ (either a spatial radius mask on $L_{\mathrm{sm}}$ / $L_p$ or a per-location cortical minicolumn on `V1_3`):
+- **Local stellate/basket-cell lateral inhibition (Eq. 3.1 `GABA_A` conductance, zero `softmax`):** Rather than a separate `argmax` or `exp()` softmax pass, local lateral competition acts directly as a fixed hyperpolarizing `GABA_A` conductance ($E_I$, $\gamma = 1.0$) driven by the mean pre-lateral firing rate $\bar{y}_{\mathcal{N}(j)}$ of active neighbors within a neuron's spatial radius (`L_sm` / `L_p`) or cortical minicolumn (`V1_3`):
   $$
-  y_j^{\mathrm{WTA}} = y_j \cdot \frac{\exp(\beta\, y_j)}{\sum_{k \in \mathcal{N}(j) \cup \{j\}} \mathbb{1}[y_k > 0]\, \exp(\beta\, y_k)} \quad (\text{and } 0 \text{ when } y_j = 0).
+  g_j^{\mathrm{lat}} = \gamma\,\bar{y}_{\mathcal{N}(j)},
+  \qquad
+  u_j = \frac{g_L u_{\mathrm{rest},j} + \sum_i g_{ij} E_i + g_j^{\mathrm{lat}} E_I}{g_L + \sum_i g_{ij} + g_j^{\mathrm{lat}}},
+  \qquad
+  y_j = a_j\,\mathrm{ReLU}(u_j - \theta_j).
   $$
-  Isolated active neurons retain $100\%$ of their drive, while competing neighbors are smoothly shunted down.
+  Isolated active neurons keep $100\%$ of their drive ($g_j^{\mathrm{lat}} = 0$), weaker co-active neighbors are smoothly hyperpolarized below threshold, and every layer in the model obeys the exact same Eq. 3.1 conductance equation.
 - **Proximally connected sensorimotor bridge ($L\_{\mathrm{sm}}$):** Inspired by primate parietal / smooth-pursuit (`FEF_sem`) visuomotor transforms, $L_{\mathrm{sm}}$ bridges cortical visual features (`V1_3`) to motor coordinates using broader proximal locality than V1 (either a 2D retinotopic sheet or a 1D effector-axis strip with full-depth, axis-proximal receptive fields and lateral WTA). Its output sign is inhibitory ($-1$) when driving a tonic motor nucleus directly, or excitatory / paired ($\pm 1$) when feeding a cerebellum.
 - **Granule expansion ($L_g$) & Purkinje bottleneck ($L_p$):** In cerebellar MPC mode, $L_g$ expands sensorimotor features and motor efference copy (`ZOH` $L_{\mathrm{motor}}[t-1]$) into a sparse high-dimensional representation (optionally pixel-interleaving 2D cortical features with vertically tiled 1D $L_{\mathrm{sm}}$) trained densely every frame via next-state prediction (`lg_pred`). Compressed, 100% inhibitory Purkinje cells ($L_p$) apply lateral basket-cell WTA competition before driving motor output [[12](#references)].
 

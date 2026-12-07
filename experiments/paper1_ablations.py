@@ -935,12 +935,13 @@ def patch_net_diff_on_off(model: Any) -> Iterator[None]:
 
 @contextlib.contextmanager
 def patch_wta_mode(mode: str) -> Iterator[None]:
-    """Switch lateral competition in `experiments.common.sparse_connections.apply_wta`."""
-    if mode == "softmax":
+    """Switch lateral competition between lateral_gaba, softmax, hard_argmax, and none."""
+    if mode in ("lateral_gaba", "gaba_lat_1.0"):
         yield
         return
+    orig_sc_fwd = sc_mod.forward_sparse_layer
+    orig_pong_fwd = pong_net_mod.forward_sparse_layer
     orig_sc_wta = sc_mod.apply_wta
-    orig_pong_wta = pong_net_mod.apply_wta
 
     def hard_argmax_wta(
         activations: Tensor,
@@ -951,7 +952,6 @@ def patch_wta_mode(mode: str) -> Iterator[None]:
     ) -> Tensor:
         if column_size is not None and column_size > 1:
             col = activations.view(-1, column_size)
-            # Small deterministic tie-breaker by channel index
             tie = torch.arange(column_size, dtype=col.dtype, device=col.device) * 1e-9
             winners = (col - tie.unsqueeze(0)).argmax(dim=1)
             mask = torch.zeros_like(col, dtype=torch.bool)
@@ -986,14 +986,138 @@ def patch_wta_mode(mode: str) -> Iterator[None]:
     ) -> Tensor:
         return activations
 
-    fn = hard_argmax_wta if mode == "hard_argmax" else no_wta
-    sc_mod.apply_wta = fn
-    pong_net_mod.apply_wta = fn
+    wta_fn = (
+        orig_sc_wta
+        if mode == "softmax"
+        else (hard_argmax_wta if mode == "hard_argmax" else no_wta)
+    )
+
+    def wta_fwd(
+        layer: sc_mod.SparseConnectionLayer,
+        source: Tensor,
+        *,
+        ais_threshold: Tensor | None = None,
+        neuron_weight: Tensor | None = None,
+        edge_sign: Tensor | None = None,
+        source_sign: Tensor | None = None,
+        wta_neighbor_mask: Tensor | None = None,
+        wta_column_size: int | None = None,
+        wta_beta: float = 4.0,
+        lateral_gamma: float = 1.0,
+        leak_conductance: float = 1.0,
+        resting_potential: float | Tensor = 0.0,
+        excitatory_reversal: float = 2.0,
+        inhibitory_reversal: float = -2.0,
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        integrated, contribution = sc_mod.integrate_sparse_layer(
+            layer,
+            source,
+            edge_sign=edge_sign,
+            source_sign=source_sign,
+            leak_conductance=leak_conductance,
+            resting_potential=resting_potential,
+            excitatory_reversal=excitatory_reversal,
+            inhibitory_reversal=inhibitory_reversal,
+        )
+        activated = (
+            torch.relu(integrated - ais_threshold)
+            if ais_threshold is not None
+            else torch.relu(integrated)
+        )
+        target = activated if neuron_weight is None else neuron_weight * activated
+        if wta_neighbor_mask is not None or (
+            wta_column_size is not None and wta_column_size > 1
+        ):
+            target = wta_fn(
+                target,
+                wta_neighbor_mask,
+                column_size=wta_column_size,
+                beta=wta_beta,
+            )
+        return target, contribution > 0, contribution
+
+    sc_mod.apply_wta = wta_fn
+    sc_mod.forward_sparse_layer = wta_fwd
+    pong_net_mod.forward_sparse_layer = wta_fwd
     try:
         yield
     finally:
         sc_mod.apply_wta = orig_sc_wta
-        pong_net_mod.apply_wta = orig_pong_wta
+        sc_mod.forward_sparse_layer = orig_sc_fwd
+        pong_net_mod.forward_sparse_layer = orig_pong_fwd
+
+
+@contextlib.contextmanager
+def patch_lateral_gaba_wta(gamma: float) -> Iterator[None]:
+    """Replace apply_wta softmax with Eq. 3.1 hyperpolarizing lateral GABA_A conductance."""
+    orig_sc_fwd = sc_mod.forward_sparse_layer
+    orig_pong_fwd = pong_net_mod.forward_sparse_layer
+
+    def gaba_fwd(
+        layer: sc_mod.SparseConnectionLayer,
+        source: Tensor,
+        *,
+        ais_threshold: Tensor | None = None,
+        neuron_weight: Tensor | None = None,
+        edge_sign: Tensor | None = None,
+        source_sign: Tensor | None = None,
+        wta_neighbor_mask: Tensor | None = None,
+        wta_column_size: int | None = None,
+        wta_beta: float = 4.0,
+        leak_conductance: float = 1.0,
+        resting_potential: float | Tensor = 0.0,
+        excitatory_reversal: float = 2.0,
+        inhibitory_reversal: float = -2.0,
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        integrated, contribution = sc_mod.integrate_sparse_layer(
+            layer,
+            source,
+            edge_sign=edge_sign,
+            source_sign=source_sign,
+            leak_conductance=leak_conductance,
+            resting_potential=resting_potential,
+            excitatory_reversal=excitatory_reversal,
+            inhibitory_reversal=inhibitory_reversal,
+        )
+        activated = (
+            torch.relu(integrated - ais_threshold)
+            if ais_threshold is not None
+            else torch.relu(integrated)
+        )
+        y0 = activated if neuron_weight is None else neuron_weight * activated
+        has_col = wta_column_size is not None and wta_column_size > 1
+        if not has_col and wta_neighbor_mask is None:
+            return y0, contribution > 0, contribution
+
+        if has_col:
+            col = y0.view(-1, wta_column_size)
+            nbr_mean = (
+                (col.sum(dim=1, keepdim=True) - col) / max(1, wta_column_size - 1)
+            ).reshape_as(y0)
+        else:
+            mask_f = wta_neighbor_mask.to(dtype=y0.dtype)
+            nbr_mean = (mask_f @ y0) / mask_f.sum(dim=1).clamp_min(1.0)
+
+        g_lat = gamma * nbr_mean
+        g_sum = layer.sum_by_target(contribution)
+        denom0 = (leak_conductance + g_sum).clamp_min(1e-12)
+        num0 = integrated * denom0
+        u_lat = (num0 + inhibitory_reversal * g_lat) / (denom0 + g_lat).clamp_min(1e-12)
+        act_lat = (
+            torch.relu(u_lat - ais_threshold)
+            if ais_threshold is not None
+            else torch.relu(u_lat)
+        )
+        target = act_lat if neuron_weight is None else neuron_weight * act_lat
+        return target, contribution > 0, contribution
+
+    sc_mod.forward_sparse_layer = gaba_fwd
+    pong_net_mod.forward_sparse_layer = gaba_fwd
+    try:
+        yield
+    finally:
+        sc_mod.forward_sparse_layer = orig_sc_fwd
+        pong_net_mod.forward_sparse_layer = orig_pong_fwd
 
 
 @contextlib.contextmanager
@@ -1526,7 +1650,7 @@ def _train_pong_variant(
     unlocked_gaba: bool = False,
     no_synaptic_bias: bool = False,
     net_diff_on_off: bool = False,
-    wta_mode: str = "softmax",
+    wta_mode: str = "lateral_gaba",
     lmotor_softmax: bool = False,
     non_tonic_lmotor: bool = False,
     kp_mode: str = "dopamine",
@@ -1582,7 +1706,10 @@ def _train_pong_variant(
             stack.enter_context(patch_additive_integration())
         if lmotor_softmax:
             stack.enter_context(patch_lmotor_softmax(model))
-        if wta_mode != "softmax":
+        if wta_mode.startswith("gaba_lat_"):
+            gamma = float(wta_mode.split("_")[-1])
+            stack.enter_context(patch_lateral_gaba_wta(gamma))
+        elif wta_mode != "lateral_gaba":
             stack.enter_context(patch_wta_mode(wta_mode))
 
         model.calibrate(calib_frames)
@@ -1761,28 +1888,32 @@ def run_section_pong(
         (
             "C1_full_3fp",
             "Full 3FP Direct (conductance, GABA locked, ON/OFF, softmax, tonic, +Kd, DA Kp)",
-            {},
+            {"wta_mode": "softmax"},
         ),
-        ("C3_additive", "Additive (current-based) integration", {"additive": True}),
+        (
+            "C3_additive",
+            "Additive (current-based) integration",
+            {"additive": True, "wta_mode": "softmax"},
+        ),
         (
             "C3b_additive_lmotor_softmax",
             "Additive integration + stellate softmax on L_motor",
-            {"additive": True, "lmotor_softmax": True},
+            {"additive": True, "lmotor_softmax": True, "wta_mode": "softmax"},
         ),
         (
             "C4_unlocked_gaba",
             "GABA_A inhibitory bias unlocked",
-            {"unlocked_gaba": True},
+            {"unlocked_gaba": True, "wta_mode": "softmax"},
         ),
         (
             "C5_no_synaptic_bias",
             "No synaptic bias (b_ij == 0)",
-            {"no_synaptic_bias": True},
+            {"no_synaptic_bias": True, "wta_mode": "softmax"},
         ),
         (
             "C6_net_diff_on_off",
             "Legacy net-diff [e, -e] V1_pred",
-            {"net_diff_on_off": True},
+            {"net_diff_on_off": True, "wta_mode": "softmax"},
         ),
         (
             "C7a_hard_argmax_wta",
@@ -1791,18 +1922,40 @@ def run_section_pong(
         ),
         ("C7b_no_wta", "No lateral WTA", {"wta_mode": "none"}),
         (
+            "C7c_lateral_gaba_05",
+            "Lateral GABA_A conductance WTA (gamma=0.5, no softmax)",
+            {"wta_mode": "gaba_lat_0.5"},
+        ),
+        (
+            "C7d_lateral_gaba_10",
+            "Lateral GABA_A conductance WTA (gamma=1.0, no softmax)",
+            {"wta_mode": "gaba_lat_1.0"},
+        ),
+        (
             "C8_non_tonic_lmotor",
             "Non-tonic excitatory L_motor (u_rest=0, s=+1)",
-            {"non_tonic_lmotor": True},
+            {"non_tonic_lmotor": True, "wta_mode": "softmax"},
         ),
-        ("C9_no_kd", "No derivative damping (K_D=0)", {"derivative_gain": 0.0}),
+        (
+            "C9_no_kd",
+            "No derivative damping (K_D=0)",
+            {"derivative_gain": 0.0, "wta_mode": "softmax"},
+        ),
         (
             "C10a_cosine_kp",
             "Cosine persistence Kp (no dopamine)",
-            {"kp_mode": "cosine"},
+            {"kp_mode": "cosine", "wta_mode": "softmax"},
         ),
-        ("C10b_fixed_kp", "Fixed Kp (no dopamine, no cosine)", {"kp_mode": "fixed"}),
-        ("C11_no_ki", "No integral bias term (K_I=0)", {"bias_integral_gain": 0.0}),
+        (
+            "C10b_fixed_kp",
+            "Fixed Kp (no dopamine, no cosine)",
+            {"kp_mode": "fixed", "wta_mode": "softmax"},
+        ),
+        (
+            "C11_no_ki",
+            "No integral bias term (K_I=0)",
+            {"bias_integral_gain": 0.0, "wta_mode": "softmax"},
+        ),
     ]
     for vid, desc, kwargs in specs:
         if only is not None and vid != only:
@@ -1849,28 +2002,36 @@ def run_section_pong(
         _save_section_json(json_path, data)
 
 
-def run_section_final_pong(out_dir: Path, *, seeds: int, observations: int) -> None:
-    json_path = out_dir / "final_pong.json"
+def run_section_final_pong(
+    out_dir: Path,
+    *,
+    seeds: int,
+    observations: int,
+    seed_start: int = 42,
+    json_name: str = "final_v58.json",
+    variant_id: str = "D2_v58_40k",
+) -> None:
+    json_path = out_dir / json_name
     data = _load_section_json(json_path)
-    vid = "D1_v56_40k"
-    desc = "V56 Final (16ch V1_2, 2ch L_sm, top-spawn, 100-ep held-out eval)"
+    desc = "V58 Final (Unified Eq. 3.1 Lateral GABA_A gamma=1.0, 16ch V1_2, 2ch L_sm, 100-ep eval)"
     print(
-        f"\n[Section D] Running {vid} ({seeds} seeds x {observations} steps): {desc}",
+        f"\n[Section D] Running {variant_id} ({seeds} seeds starting at {seed_start} x {observations} steps): {desc}",
         flush=True,
     )
-    runs = []
+    runs = list(data.get("variants", {}).get(variant_id, {}).get("runs", []))
     for s_idx in range(seeds):
-        seed = 42 + s_idx
-        w_path = out_dir / f"v56_40k_seed{seed}.pt"
-        g_path = (out_dir / f"v56_40k_seed{seed}_180f.gif") if s_idx == 0 else None
+        seed = seed_start + s_idx
+        w_path = out_dir / f"v58_40k_seed{seed}.pt"
+        g_path = (out_dir / f"v58_40k_seed{seed}_180f.gif") if seed == 42 else None
         res = _train_pong_variant(
-            vid,
+            variant_id,
             seed=seed,
             observations=observations,
             v1_2_channels=16,
             sm_channels=2,
             eval_episodes=100,
             eval_seed_offset=10_000,
+            wta_mode="lateral_gaba",
             save_weights_path=w_path,
             save_gif_path=g_path,
         )
@@ -1882,7 +2043,7 @@ def run_section_final_pong(out_dir: Path, *, seeds: int, observations: int) -> N
             f"|IntErr|={res['abs_lat_err']:.2f} | both>0.95={res['both_one_pct']:.1f}% | {res['runtime_s']:.1f}s",
             flush=True,
         )
-        data["variants"][vid] = {"desc": desc, "runs": runs}
+        data["variants"][variant_id] = {"desc": desc, "runs": runs}
         _save_section_json(json_path, data)
 
 
@@ -1896,9 +2057,34 @@ def compile_markdown(out_dir: Path, report_path: Path) -> None:
     md_data = _load_section_json(out_dir / "moving_dot.json").get("variants", {})
     deep_data = _load_section_json(out_dir / "deep.json").get("variants", {})
     pong_data = dict(_load_section_json(out_dir / "pong.json").get("variants", {}))
-    pong_extra = _load_section_json(out_dir / "pong_extra.json").get("variants", {})
-    pong_data.update(pong_extra)
+    for extra_name in ("pong_extra.json", "pong_gaba05.json", "pong_gaba10.json"):
+        pong_data.update(_load_section_json(out_dir / extra_name).get("variants", {}))
+    c_order = [
+        "C2a_online_cnn_sgd",
+        "C2b_online_cnn_adam",
+        "C1_full_3fp",
+        "C3_additive",
+        "C3b_additive_lmotor_softmax",
+        "C4_unlocked_gaba",
+        "C5_no_synaptic_bias",
+        "C6_net_diff_on_off",
+        "C7a_hard_argmax_wta",
+        "C7b_no_wta",
+        "C7c_lateral_gaba_05",
+        "C7d_lateral_gaba_10",
+        "C8_non_tonic_lmotor",
+        "C9_no_kd",
+        "C10a_cosine_kp",
+        "C10b_fixed_kp",
+        "C11_no_ki",
+    ]
+    ordered_pong = {k: pong_data[k] for k in c_order if k in pong_data}
+    for k, v in pong_data.items():
+        if k not in ordered_pong:
+            ordered_pong[k] = v
+    pong_data = ordered_pong
     final_data = _load_section_json(out_dir / "final_pong.json").get("variants", {})
+    v58_data = _load_section_json(out_dir / "final_v58.json").get("variants", {})
 
     lines: list[str] = [
         "# Paper 1 Controlled Ablation Suite & Multi-Seed Benchmark",
@@ -2078,9 +2264,9 @@ def compile_markdown(out_dir: Path, report_path: Path) -> None:
         [
             "---",
             "",
-            "## Section D — Final Long-Running Pong (`V56`, `16ch V1_2 / 2ch L_sm`, `40,000` steps × 5 seeds, 100-ep top-spawn eval)",
+            "## Section D — Final Long-Running Pong (`40,000` steps × 5 seeds, `16ch V1_2 / 2ch L_sm`, 100-ep top-spawn eval)",
             "",
-            "Per-seed results and 5-seed **mean ± std** error bars (`seeds = 42..46`, top-spawn `y in {2,3}`, `PadW=2`, `WallDamp=1`):",
+            "### `D1`: `V56` Masked-Softmax Baseline (`seeds = 42..46`, top-spawn `y in {2,3}`, `PadW=2`, `WallDamp=1`)",
             "",
             "| Seed | Train Hit % (`Hits/Misses`) | Peak Eval Hit % | 100-Ep Eval Hit % | `IntMSE %` | `IntRMS %` | `AbsIntErr` | `both>0.95` | Time (s) |",
             "| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
@@ -2108,6 +2294,37 @@ def compile_markdown(out_dir: Path, report_path: Path) -> None:
             f"{fmt_ms([r['runtime_s'] for r in v56_runs], '.1f')} |"
         )
 
+    v58_runs = v58_data.get("D2_v58_40k", {}).get("runs", [])
+    if v58_runs:
+        lines.extend(
+            [
+                "",
+                "### `D2`: `V58` Unified Eq. 3.1 Lateral `GABA_A` Conductance (`gamma=1.0`, zero `softmax`, `seeds = 42..46`)",
+                "",
+                "| Seed | Train Hit % (`Hits/Misses`) | Peak Eval Hit % | 100-Ep Eval Hit % | `IntMSE %` | `IntRMS %` | `AbsIntErr` | `both>0.95` | Time (s) |",
+                "| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+            ]
+        )
+        for r in v58_runs:
+            seed_i = int(r["seed"])
+            hm = f"{int(r.get('play_hits', 0))}/{int(r.get('play_misses', 0))}"
+            lines.append(
+                f"| `{seed_i}` | {r['train_hit_pct']:.1f}% ({hm}) | "
+                f"{r['peak_eval_hit_pct']:.1f}% | **{r['eval_hit_pct']:.1f}%** | "
+                f"{r['int_mse_gain_pct']:+.1f}% | {r['int_rms_gain_pct']:+.1f}% | "
+                f"{r['abs_lat_err']:.2f} | {r['both_one_pct']:.1f}% | {r['runtime_s']:.1f} |"
+            )
+        lines.append(
+            f"| **Mean ± Std** | **{fmt_ms([r['train_hit_pct'] for r in v58_runs], '.1f', '%')}** | "
+            f"**{fmt_ms([r['peak_eval_hit_pct'] for r in v58_runs], '.1f', '%')}** | "
+            f"**{fmt_ms([r['eval_hit_pct'] for r in v58_runs], '.1f', '%')}** | "
+            f"**{fmt_ms([r['int_mse_gain_pct'] for r in v58_runs], '+.1f', '%')}** | "
+            f"**{fmt_ms([r['int_rms_gain_pct'] for r in v58_runs], '+.1f', '%')}** | "
+            f"{fmt_ms([r['abs_lat_err'] for r in v58_runs], '.2f')} | "
+            f"{fmt_ms([r['both_one_pct'] for r in v58_runs], '.1f', '%')} | "
+            f"{fmt_ms([r['runtime_s'] for r in v58_runs], '.1f')} |"
+        )
+
     lines.extend(
         [
             "",
@@ -2128,7 +2345,7 @@ def compile_markdown(out_dir: Path, report_path: Path) -> None:
             "2. **Plasticity-Replay Unlocks Multi-Layer Credit Assignment (`B2a` vs `B2c`, `B2d`):** In 3-layer Moving Dot, using local synaptic plasticity requests (`Δw` proxy) maintains `53.1%` hidden activity and `+35.3%` MSE improvement, whereas naive `1/w` inverse replay kills **100.0%** of hidden neurons (`+0.0%` MSE) and frozen hidden layers stall at `+0.5%`.",
             "3. **Excitatory Synaptic Bias Is Essential Under Closed-Loop Pong (`A5b` vs `C5`):** On simple `6×6` Moving Dot, removing `b_ij` increases active edges and helps (`+9.1 pts`); on `16×16` Pong, removing `b_ij` collapses Eval Hit Rate by **-38.0 pts** (`51.6% -> 13.6%`), doubles motor saturation (`7.0%`), and slows compute **2.0×** (`156.2s -> 313.4s`).",
             "4. **Conductance Integration & Locked `GABA_A` Protect Deep Stacks and Tonic Motor Control (`B1`, `B2`, `C3`, `C4`, `C8`):** Additive integration collapses 2L/3L Moving Dot (`-52.2 pts` / `-35.3 pts`) and crashes Pong motor control by **-27.0 pts** (`51.6% -> 24.7%`, doubling `both>0.95` to `7.7%`). Removing tonic pacemaker rest (`u_rest = 1.0`, `GABA_A` disinhibition) on `L_motor` collapses Pong to random (**-37.7 pts**, `13.9%`).",
-            "5. **Smooth Stellate Masked-Softmax Outperforms Hard `argmax` WTA (`C7a`, `C7b`):** Removing lateral inhibition drops Pong `-16.8 pts` `IntMSE` / `-19.6 pts` Eval Hit (`32.1%`), and legacy hard `argmax` WTA loses `-9.8 pts` `IntMSE` / `-8.6 pts` Eval Hit (`43.0%`) relative to continuous stellate masked-softmax competition.",
+            "5. **Pure Eq. 3.1 Lateral `GABA_A` Conductance Beats Masked-Softmax and Hard `argmax` WTA (`C7a–d`):** Across the 4 lateral-inhibition regimes on 15k Pong, removing inhibition hits `32.1%` Eval Hit (`+31.1%` `IntMSE`), legacy hard `argmax` reaches `43.0%` (`+38.1%` `IntMSE`), masked-softmax reaches `51.6%` (`+47.9%` `IntMSE`), and pure Eq. 3.1 hyperpolarizing lateral `GABA_A` conductance (`gamma=1.0`, zero `softmax`) surges to **`64.4% ± 6.8%`** Eval Hit (`+12.8 pts` over softmax) and **`+54.2% ± 2.7%`** `IntMSE` (`+6.3 pts`) with lower saturation (`2.9%`) and one unified equation across every layer.",
             "6. **Rectified ON/OFF & Integral `K_I` Matter (`B3`, `C6`, `C11`):** Replacing per-channel rectified ON/OFF targets with net difference `[e, -e]` drops `-7.3 pts` MSE on 3L Moving Dot and `-13.8 pts` `IntMSE` / `-9.6 pts` Eval Hit on Pong. Zeroing `K_I` on Pong drops `-3.9 pts` `IntMSE` and `-4.0 pts` Eval Hit.",
             "7. **Unshared 3FP V1 vs. Weight-Shared Backprop CNN (`C2` & Section D):** A 2,369-parameter weight-shared CNN (`~196×` spatial reuse) hits `+92.1%` `IntMSE` in `4.9s`; our unshared, sign-constrained, backprop-free V1 reaches `+63.2% ± 4.4%` (`V56` 40k, up to `+66.5%`) while driving **`65.0% ± 6.8%`** 100-episode Pong hit rate (`72.0% ± 3.3%` peak eval).",
             "",
@@ -2162,6 +2379,8 @@ def main() -> None:
     parser.add_argument("--threads", type=int, default=1)
     parser.add_argument("--only", type=str, default=None)
     parser.add_argument("--pong-json", type=str, default="pong.json")
+    parser.add_argument("--final-json", type=str, default="final_v58.json")
+    parser.add_argument("--seed-start", type=int, default=42)
     args = parser.parse_args()
 
     torch.set_num_threads(args.threads)
@@ -2180,7 +2399,11 @@ def main() -> None:
         )
     if args.section in ("all", "final_pong"):
         run_section_final_pong(
-            args.out_dir, seeds=args.seeds, observations=args.final_obs
+            args.out_dir,
+            seeds=args.seeds,
+            observations=args.final_obs,
+            seed_start=args.seed_start,
+            json_name=args.final_json,
         )
 
     compile_markdown(args.out_dir, args.report)

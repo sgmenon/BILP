@@ -794,6 +794,14 @@ class DirectFeedbackV1CerebellarPong:
                 self.sm_output_sign,
             ]
 
+        self.layer_wta_masks: list[Tensor | None] = [None] * len(self.layers)
+        self.layer_wta_col_sizes: list[int | None] = [None] * len(self.layers)
+        if self.v1_2_mode == "local":
+            self.layer_wta_col_sizes[self.v1_3_idx] = self.v1_2_channels
+        self.layer_wta_masks[self.sm_idx] = self.sm_basket_neighbor_mask
+        if self.use_cerebellum:
+            self.layer_wta_masks[4] = self.purkinje_basket_neighbor_mask
+
         self.bias_controllers = [
             PICorrection(
                 layer.weight.numel(),
@@ -889,6 +897,9 @@ class DirectFeedbackV1CerebellarPong:
             )
         if self.sm_basket_neighbor_mask is not None:
             self.sm_basket_neighbor_mask = self.sm_basket_neighbor_mask.to(dev)
+        self.layer_wta_masks = [
+            m.to(dev) if m is not None else None for m in self.layer_wta_masks
+        ]
         self.recent_squared_activity = [t.to(dev) for t in self.recent_squared_activity]
         self.target_squared_activity = [t.to(dev) for t in self.target_squared_activity]
         self.baseline_squared_activity = [
@@ -972,22 +983,14 @@ class DirectFeedbackV1CerebellarPong:
                 layer.bias.masked_fill_(inh_mask, 0.0)
 
     def _forward_sparse_layer(self, layer_index: int, source: Tensor) -> Tensor:
-        wta_mask = None
-        wta_col_size = None
-        if layer_index == self.v1_3_idx and self.v1_2_mode == "local":
-            wta_col_size = self.v1_2_channels
-        elif layer_index == self.sm_idx:
-            wta_mask = self.sm_basket_neighbor_mask
-        elif self.use_cerebellum and layer_index == 4:
-            wta_mask = self.purkinje_basket_neighbor_mask
         target, _, _ = forward_sparse_layer(
             self.layers[layer_index],
             source,
             ais_threshold=self.ais_threshold[layer_index],
             neuron_weight=self.neuron_weight[layer_index],
             source_sign=self.layer_source_signs[layer_index],
-            wta_neighbor_mask=wta_mask,
-            wta_column_size=wta_col_size,
+            wta_neighbor_mask=self.layer_wta_masks[layer_index],
+            wta_column_size=self.layer_wta_col_sizes[layer_index],
             leak_conductance=self.leak_conductance,
             resting_potential=self._layer_resting_potential(layer_index),
             excitatory_reversal=self.reversal_scale,

@@ -672,6 +672,24 @@ def build_spatial_mask(
     return keep
 
 
+def lateral_neighbor_mean(
+    activations: Tensor,
+    neighbor_mask: Tensor | None,
+    *,
+    column_size: int | None = None,
+) -> Tensor:
+    """Return mean neighbor activity excluding self over minicolumns or spatial masks."""
+    if column_size is not None and column_size > 1:
+        col = activations.view(-1, column_size)
+        return (
+            (col.sum(dim=1, keepdim=True) - col) / max(1, column_size - 1)
+        ).reshape_as(activations)
+    if neighbor_mask is None:
+        return torch.zeros_like(activations)
+    mask_f = neighbor_mask.to(dtype=activations.dtype)
+    return (mask_f @ activations) / mask_f.sum(dim=1).clamp_min(1.0)
+
+
 def apply_wta(
     activations: Tensor,
     neighbor_mask: Tensor | None,
@@ -748,12 +766,13 @@ def forward_sparse_layer(
     wta_neighbor_mask: Tensor | None = None,
     wta_column_size: int | None = None,
     wta_beta: float = 4.0,
+    lateral_gamma: float = 1.0,
     leak_conductance: float = 1.0,
     resting_potential: float | Tensor = 0.0,
     excitatory_reversal: float = 2.0,
     inhibitory_reversal: float = -2.0,
 ) -> tuple[Tensor, Tensor, Tensor]:
-    """Forward pass y_j = a_j * ReLU(u_j - theta_j), returning (target, active, contribution)."""
+    """Forward pass y_j = a_j * ReLU(u_j - theta_j) with optional lateral GABA_A conductance."""
     integrated, contribution = integrate_sparse_layer(
         layer,
         source,
@@ -769,13 +788,25 @@ def forward_sparse_layer(
     else:
         activated = torch.relu(integrated)
     target = activated if neuron_weight is None else neuron_weight * activated
-    if wta_neighbor_mask is not None or (
-        wta_column_size is not None and wta_column_size > 1
-    ):
-        target = apply_wta(
+    if (
+        wta_neighbor_mask is not None
+        or (wta_column_size is not None and wta_column_size > 1)
+    ) and lateral_gamma > 0.0:
+        nbr_mean = lateral_neighbor_mean(
             target,
             wta_neighbor_mask,
             column_size=wta_column_size,
-            beta=wta_beta,
         )
+        g_lat = lateral_gamma * nbr_mean
+        g_sum = layer.sum_by_target(contribution)
+        denom0 = (leak_conductance + g_sum).clamp_min(1e-12)
+        u_lat = (integrated * denom0 + inhibitory_reversal * g_lat) / (
+            denom0 + g_lat
+        ).clamp_min(1e-12)
+        act_lat = (
+            torch.relu(u_lat - ais_threshold)
+            if ais_threshold is not None
+            else torch.relu(u_lat)
+        )
+        target = act_lat if neuron_weight is None else neuron_weight * act_lat
     return target, contribution > 0, contribution
