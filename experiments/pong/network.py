@@ -590,7 +590,7 @@ class DirectFeedbackV1CerebellarPong:
                     sm_coords,
                     gran_coords,
                     max(self.granule_connectivity, 0.08),
-                    0.75,
+                    0.25,
                     generator,
                 ).view(self.granule_size, self.sm_size)
                 m_lg_mot = torch.ones(
@@ -635,7 +635,7 @@ class DirectFeedbackV1CerebellarPong:
                     gran_coords,
                     v1_2_coords,
                     max(self.granule_connectivity, 0.04),
-                    0.75,
+                    0.25,
                     generator,
                 )
                 self.lg_pred.filter_edges(m_lg_pred)
@@ -656,7 +656,7 @@ class DirectFeedbackV1CerebellarPong:
                     gran_coords,
                     lp_coords,
                     lp_conn,
-                    0.75 if self.lg_interleaved_1d else 1.5,
+                    0.35 if self.lg_interleaved_1d else 0.25,
                     generator,
                 )
                 self.lp.filter_edges(m_lp)
@@ -995,9 +995,6 @@ class DirectFeedbackV1CerebellarPong:
             inhibitory_reversal=-self.reversal_scale,
         )
         return target
-
-    def _apply_purkinje_basket_wta(self, activations: Tensor) -> Tensor:
-        return apply_wta(activations, self.purkinje_basket_neighbor_mask)
 
     def apply_motor_efference(self, action: int) -> None:
         """Sync ZOH efference copy with an externally driven calibration action."""
