@@ -89,6 +89,7 @@ def evaluate_pong(
     paddle_width: int = 2,
     max_speed: int = 1,
     physics: bool = False,
+    paddle_slip: float = 0.0,
     seed: int = 999,
 ) -> PongEvalMetrics:
     """Evaluate trained Pong controller on unseen trajectories without learning updates."""
@@ -96,6 +97,7 @@ def evaluate_pong(
         paddle_width=paddle_width,
         max_speed=max_speed,
         physics=physics,
+        paddle_slip=paddle_slip,
         seed=seed,
     )
     hits = 0

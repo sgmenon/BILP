@@ -88,6 +88,7 @@ class Pong16x16:
         wall_damp_ticks: int = 1,
         paddle_damping: float = 0.75,
         paddle_accel: float = 0.45,
+        paddle_slip: float = 0.0,
         seed: int = 42,
     ) -> None:
         if grid_size < 8:
@@ -98,6 +99,8 @@ class Pong16x16:
             raise ValueError("max_speed must be in [1, grid_size // 2 - 1]")
         if wall_damp_ticks < 0:
             raise ValueError("wall_damp_ticks must be non-negative")
+        if not (0.0 <= paddle_slip < 1.0):
+            raise ValueError("paddle_slip must be in [0.0, 1.0)")
         self.grid_size = grid_size
         self.paddle_width = paddle_width
         self.max_speed = max_speed
@@ -112,6 +115,7 @@ class Pong16x16:
         self.wall_damp_ticks = int(wall_damp_ticks)
         self.paddle_damping = paddle_damping
         self.paddle_accel = paddle_accel
+        self.paddle_slip = float(paddle_slip)
         self.generator = torch.Generator().manual_seed(seed)
 
         self.ball_x = grid_size // 2
@@ -246,11 +250,18 @@ class Pong16x16:
         """Advance Pong by one frame for action in {-1 (left), 0 (stay), +1 (right)}."""
         if action not in (-1, 0, 1):
             raise ValueError(f"action must be -1, 0, or 1; got {action}")
+        effective_action = action
+        if action != 0 and self.paddle_slip > 0.0:
+            if (
+                float(torch.rand((), generator=self.generator).item())
+                < self.paddle_slip
+            ):
+                effective_action = 0
         if self.physics:
-            return self._step_physics(action)
+            return self._step_physics(effective_action)
 
         max_px = self.max_x - self.paddle_width + 1
-        self.paddle_x = max(self.min_x, min(max_px, self.paddle_x + action))
+        self.paddle_x = max(self.min_x, min(max_px, self.paddle_x + effective_action))
 
         next_x, next_y, self.ball_vx, self.ball_vy, self.wall_hold = (
             advance_discrete_ball_step(

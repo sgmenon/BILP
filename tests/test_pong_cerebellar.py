@@ -385,3 +385,40 @@ def test_pong_cerebellar_golgi_feedback(tmp_path) -> None:
         raise AssertionError("Expected loaded model to preserve Golgi configuration")
     if not torch.allclose(loaded.golgi_pool, model.golgi_pool):
         raise AssertionError("Expected loaded golgi_pool to match saved weights")
+
+
+def test_pong_env_paddle_slip_reproducible_and_bounded() -> None:
+    import pytest
+
+    with pytest.raises(ValueError):
+        Pong16x16(paddle_slip=-0.05)
+    with pytest.raises(ValueError):
+        Pong16x16(paddle_slip=1.0)
+
+    # Default paddle_slip=0.0 matches explicit paddle_slip=0.0 bit-for-bit
+    env_default = Pong16x16(grid_size=16, paddle_width=2, seed=13)
+    env_zero = Pong16x16(grid_size=16, paddle_width=2, paddle_slip=0.0, seed=13)
+    for t in range(40):
+        act = 1 if t % 2 == 0 else -1
+        i0 = env_default.step(act)
+        i1 = env_zero.step(act)
+        assert i0.paddle_x == i1.paddle_x
+        assert i0.ball_x == i1.ball_x and i0.ball_y == i1.ball_y
+        assert torch.equal(i0.frame, i1.frame)
+
+    # paddle_slip=0.5 drops a non-zero fraction of moves reproducibly for the same seed
+    def _run_slip_moves(seed: int) -> list[int]:
+        env = Pong16x16(grid_size=16, paddle_width=2, paddle_slip=0.5, seed=seed)
+        env.reset(randomize=False)
+        positions: list[int] = []
+        for s in range(60):
+            # Alternate away from walls by sweeping left/right inside interior
+            act = 1 if (s // 10) % 2 == 0 else -1
+            positions.append(env.step(act).paddle_x)
+        return positions
+
+    pos_a = _run_slip_moves(21)
+    pos_b = _run_slip_moves(21)
+    assert pos_a == pos_b
+    moved = sum(1 for a, b in zip(pos_a, pos_a[1:]) if a != b)
+    assert 0 < moved < len(pos_a) - 1
