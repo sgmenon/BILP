@@ -40,30 +40,6 @@ The edge nonlinearity itself is therefore not novel. The experimental
 combination is sparse Gaussian topology, fixed-sign inhibition, online local PI
 correction, active-path plasticity replay, and self-supervised video prediction.
 
-## Sparse edges do not imply sparse neurons
-
-The width-2,000 Physion model activates only about 9.8%–11.3% of stored
-connections on an average frame. Nevertheless, 1,816–1,892 hidden neurons
-activate per frame, and every neuron activates at least once during a clip.
-Each neuron has enough incoming edges that a small active edge fraction still
-makes somatic activation likely.
-
-This distinction matters:
-
-- **Structural connections** measure stored topology and current vectorized
-  runtime cost.
-- **Active connections** measure nonzero dendritic contributions and are a
-  useful proxy for conditional inference capacity.
-- **Active neurons** are dense in the present architecture and cannot be used
-  as a sparsity proxy.
-
-An aggressive clip-sweep experiment collapsed same-sign neurons with identical
-binary firing masks. It found 126–246 candidates per clip, but source-clip MSE
-increased by 119×–712×. Equal firing masks conceal activation-magnitude and
-outgoing-path differences. Co-firing is a Hebbian association signal, not
-evidence that ReLU neurons are interchangeable. Detailed negative results are
-in [Unsuccessful and inconclusive experiments](UNSUCCESSFUL_EXPERIMENTS.md).
-
 ## Calibration and scene-local bootstrap
 
 Before correction, 256 unlabeled frame pairs calibrate connection thresholds
@@ -83,46 +59,8 @@ windows using persistent exponential averages. Each neuron's setpoint is its
 healthy firing rate measured during stochastic initialization rather than a
 shared population target. Outside a deadband, excitatory thresholds rise and
 inhibitory thresholds fall above the setpoint; the directions reverse below
-it. A small recent-frame probe updates this slow controller only at the pruning
+a small recent-frame probe updates this slow controller only at the pruning
 cadence; fast plasticity-replay correction remains per observation.
-
-## Scene diversity and predictive depth
-
-The controlled scaling sweep trains on 1/2/4/8/16 `all_bowls` clips and
-evaluates both unseen `all_bowls` clips and separately distributed validation
-scenarios.
-
-With one hidden layer and a fixed total 10,000-observation budget,
-same-scenario holdout gain improves from `-27.9%` at one clip to `+0.7%` at
-sixteen clips. Diversity helps even as exposure per clip falls.
-
-With 10,000 observations per clip, the sixteen-clip one-layer model reaches:
-
-- `+42.9%` training MSE gain;
-- `+10.8%` same-scenario holdout gain; and
-- `+3.4%` cross-scenario validation gain.
-
-This is the first cross-scenario result better than persistence.
-
-Two layers fit one repeated clip better than one layer (`64.4%` versus `49.7%`
-training gain), but transfer remains worse. At sixteen clips, two layers reach
-`+4.5%` same-scenario holdout and `-37.9%` cross-scenario validation. Their
-validation path uses about 23,141 active connections per frame versus 5,161
-for one layer, consistent with excess activity or correction crosstalk.
-
-The transfer gap shrinks with data and exposure, but current endpoints do not
-distinguish slower convergence from faulty deep credit assignment. Required
-diagnostics are per-layer correction RMS, source-request disagreement,
-active-path coverage, and alignment with a backprop gradient used only as a
-reference.
-
-Reproduce with:
-
-```bash
-python -m experiments.video.depth_scale_sweep
-```
-
-Detailed rows are written to `artifacts/physion_depth_scale_sweep.csv`.
 
 ## Width, active parameters, and fan-in scaling
 

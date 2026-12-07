@@ -179,10 +179,6 @@ Wider models generally expose more candidate features and improve early granule 
 
 The supervised ConvLSTM baseline learns the embedding much faster with backpropagation and convolutional weight sharing. It solves a different optimization problem, has a different inductive bias, and receives direct labels on every transition. It is useful context but is not the central test of the hypothesis. Notably, it also failed to learn velocity in the current benchmark, so velocity is not yet evidence against the local rule specifically. The decisive comparisons for Backout Backprop are controlled ablations of its own mechanisms.
 
-### Physion remains part of the research program
-
-Physion is not a discarded task. It tests whether mechanisms found on moving dots survive richer object appearance, occlusion, contact, and camera structure. Current Physion results are preliminary, so moving dots remain the mechanism-discovery environment. The intended progression is to lock down a stable local rule on controlled motion, then test frozen and task-adapted predictive trunks on Physion without feeding simulator metadata into the predictive path.
-
 ### Outcome-driven dopamine `Kp` replaces cosine-similarity persistence (`V53a`)
 
 Earlier experiments adapted per-neuron proportional gains $(K_{P,w,j}, K_{P,b,j})$ via correction-persistence cosine similarity $p_j[t]$ between incoming corrections $c_{ij}[t]$ and their leaky integral histories $I_{ij}[t-1]$ (an engineering control heuristic). On 15k Pong (`V53a`), turning off cosine similarity (`correction_gain_adaptation_rate = 0.0`), removing dead per-synapse rollback `anchor_*` dicts, and modulating $K_{P,j}$ purely from outcome surprise—shrinking $K_{P,j}$ to crystallize on sudden moving-pixel accuracy gains (vision) or hits (motor), and growing $K_{P,j}$ to unfreeze on accuracy drops or miss severity—improved `IntMSE` (`+46.1%` vs `+42.3%` `V51a`), sharpened `|IntErr|` (`2.42` vs `2.79`), preserved balanced `36/21/43%` actions, and ran **38% faster** (`179s` vs `288s`) by eliminating per-step cosine-similarity scatter overhead.
