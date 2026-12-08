@@ -422,3 +422,40 @@ def test_pong_env_paddle_slip_reproducible_and_bounded() -> None:
     assert pos_a == pos_b
     moved = sum(1 for a, b in zip(pos_a, pos_a[1:]) if a != b)
     assert 0 < moved < len(pos_a) - 1
+
+
+def test_pong_paddle_width_3_integer_centroid_and_eval() -> None:
+    from experiments.pong.train_pong import evaluate_pong
+
+    env = Pong16x16(grid_size=16, paddle_width=3, max_speed=1, seed=7)
+    info = env.reset(randomize=False)
+    assert info.paddle_center == env.paddle_x + 1.0
+    assert abs(info.paddle_center - round(info.paddle_center)) < 1e-6
+
+    # Check exact dead-center (0.0), left-edge (-1.0), and right-edge (+1.0) hits
+    for offset, expected_err in [(1, 0.0), (0, -1.0), (2, 1.0)]:
+        probe_env = Pong16x16(grid_size=16, paddle_width=3, max_speed=1, seed=7)
+        probe_env.reset(randomize=False)
+        probe_env.paddle_x = 6
+        probe_env.ball_x = 6 + offset - 1
+        probe_env.ball_y = probe_env.paddle_y - 1
+        probe_env.ball_vx = 1
+        probe_env.ball_vy = 1
+        probe_env.wall_hold = 0
+        step_info = probe_env.step(0)
+        assert step_info.hit is True
+        assert step_info.impact_error == expected_err
+
+    model = DirectFeedbackV1CerebellarPong(
+        grid_size=16,
+        v1_2_channels=4,
+        sm_channels=1,
+        use_cerebellum=False,
+        seed=7,
+    )
+    model.calibrate([env.step(0).frame for _ in range(15)])
+    metrics = evaluate_pong(
+        model, episodes=3, steps_per_episode=20, paddle_width=3, seed=9
+    )
+    assert 0.0 <= metrics.hit_rate <= 100.0
+    assert metrics.mean_abs_lateral_err >= 0.0

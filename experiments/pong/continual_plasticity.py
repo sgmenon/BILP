@@ -169,6 +169,7 @@ def run_continual_plasticity(
     *,
     checkpoint: str | None,
     phases: list[PhaseSpec],
+    paddle_width: int = 3,
     eval_episodes: int = 40,
     early_eval_interval: int = 500,
     eval_interval: int = 1000,
@@ -194,6 +195,7 @@ def run_continual_plasticity(
             seed=seed,
         )
         calib_env = Pong16x16(
+            paddle_width=paddle_width,
             max_speed=phases[0].max_speed,
             paddle_slip=phases[0].paddle_slip,
             seed=seed + 10,
@@ -214,6 +216,7 @@ def run_continual_plasticity(
         evaluate_pong(
             model,
             episodes=eval_episodes,
+            paddle_width=paddle_width,
             max_speed=1,
             paddle_slip=0.0,
             seed=seed + 999,
@@ -221,7 +224,7 @@ def run_continual_plasticity(
     )
     baseline_diag0 = _collect_plasticity_diagnostics(model)
     print(
-        f"[Baseline Step 0 | max_speed=1, paddle_slip=0.0] "
+        f"[Baseline Step 0 | PadW={paddle_width}, max_speed=1, paddle_slip=0.0] "
         f"EvalHit={baseline_step0['eval_hit_pct']:.1f}% | "
         f"IntMSE={baseline_step0['int_mse_pct']:+.1f}% | "
         f"IntRMS={baseline_step0['int_rms_pct']:+.1f}% | "
@@ -235,6 +238,7 @@ def run_continual_plasticity(
     all_records: list[dict] = []
 
     train_env = Pong16x16(
+        paddle_width=paddle_width,
         max_speed=phases[0].max_speed,
         paddle_slip=phases[0].paddle_slip,
         seed=seed + 1,
@@ -258,7 +262,7 @@ def run_continual_plasticity(
         print("=" * 124)
         print(
             f"PHASE {phase_idx + 1}: {phase.name} | steps={phase.steps} | "
-            f"max_speed={phase.max_speed} | paddle_slip={phase.paddle_slip:.2f}"
+            f"PadW={paddle_width} | max_speed={phase.max_speed} | paddle_slip={phase.paddle_slip:.2f}"
         )
         print(
             "  PhStep | GlobStep | TrainWin% | EvalHit% | ActMtch% | IntMSE% | IntRMS% | "
@@ -279,6 +283,7 @@ def run_continual_plasticity(
             m_phase = evaluate_pong(
                 model,
                 episodes=eval_episodes,
+                paddle_width=paddle_width,
                 max_speed=phase.max_speed,
                 paddle_slip=phase.paddle_slip,
                 seed=seed + 999,
@@ -292,6 +297,7 @@ def run_continual_plasticity(
                 m_base = evaluate_pong(
                     model,
                     episodes=eval_episodes,
+                    paddle_width=paddle_width,
                     max_speed=1,
                     paddle_slip=0.0,
                     seed=seed + 999,
@@ -364,6 +370,7 @@ def run_continual_plasticity(
                     cal_m = evaluate_pong(
                         model,
                         episodes=eval_episodes,
+                        paddle_width=paddle_width,
                         max_speed=phase.max_speed,
                         paddle_slip=phase.paddle_slip,
                         seed=seed + 999,
@@ -480,6 +487,7 @@ def run_continual_plasticity(
         "config": {
             "checkpoint": checkpoint or "",
             "from_scratch": from_scratch,
+            "paddle_width": paddle_width,
             "phases": [asdict(p) for p in phases],
             "eval_episodes": eval_episodes,
             "early_eval_interval": early_eval_interval,
@@ -520,6 +528,7 @@ def main() -> None:
         default="slip35:12000:1:0.35",
         help="Comma-separated 'name:steps:max_speed:paddle_slip' phase specs",
     )
+    parser.add_argument("--paddle-width", type=int, default=3)
     parser.add_argument("--eval-episodes", type=int, default=40)
     parser.add_argument("--early-eval-interval", type=int, default=500)
     parser.add_argument("--eval-interval", type=int, default=1000)
@@ -536,6 +545,7 @@ def main() -> None:
     run_continual_plasticity(
         checkpoint=args.checkpoint or None,
         phases=parse_phases(args.phases),
+        paddle_width=args.paddle_width,
         eval_episodes=args.eval_episodes,
         early_eval_interval=args.early_eval_interval,
         eval_interval=args.eval_interval,

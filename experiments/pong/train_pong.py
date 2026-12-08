@@ -86,7 +86,7 @@ def evaluate_pong(
     *,
     episodes: int = 12,
     steps_per_episode: int = 80,
-    paddle_width: int = 2,
+    paddle_width: int = 3,
     max_speed: int = 1,
     physics: bool = False,
     paddle_slip: float = 0.0,
@@ -319,7 +319,7 @@ def render_pong_gif(
     output_path: str | Path,
     *,
     steps: int = 60,
-    paddle_width: int = 2,
+    paddle_width: int = 3,
     max_speed: int = 1,
     physics: bool = False,
     seed: int = 2026,
@@ -438,7 +438,7 @@ def run_pong_experiment(
     purkinje_size: int | None = None,
     use_cerebellum: bool = False,
     physics: bool = False,
-    paddle_width: int = 2,
+    paddle_width: int = 3,
     max_speed: int = 1,
     recurrent_granule: bool = False,
     use_golgi: bool = False,
@@ -706,7 +706,7 @@ def main() -> None:
         action="store_true",
         help="Enable paddle inertia/drag (with damped wall bounces)",
     )
-    parser.add_argument("--paddle-width", type=int, default=2)
+    parser.add_argument("--paddle-width", type=int, default=3)
     parser.add_argument("--max-speed", type=int, default=1)
     parser.add_argument("--calib-steps", type=int, default=2000)
     parser.add_argument("--calib-intmse-threshold", type=float, default=15.0)

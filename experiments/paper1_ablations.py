@@ -111,7 +111,9 @@ def _save_section_json(path: Path, data: dict[str, Any]) -> None:
 def patch_additive_integration(model: Any | None = None) -> Iterator[None]:
     """Replace Eq. 3.1 conductance integration + sensitivity with naive additive sums."""
     orig_sc_int = sc_mod.integrate_sparse_layer
+    orig_sc_fwd = sc_mod.forward_sparse_layer
     orig_md_int = md_deep_mod.integrate_sparse_layer
+    orig_pong_fwd = pong_net_mod.forward_sparse_layer
     orig_pong_backout = pong_net_mod.backout_sparse_layer
     orig_ac_backout = ac_mod.backout_sparse_layer
     orig_eff_sign = (
@@ -133,6 +135,57 @@ def patch_additive_integration(model: Any | None = None) -> Iterator[None]:
         sign = layer.edge_sign(source_sign) if edge_sign is None else edge_sign
         u = resting_potential + layer.sum_by_target(sign * contribution)
         return u, contribution
+
+    def additive_forward(
+        layer: sc_mod.SparseConnectionLayer,
+        source: Tensor,
+        *,
+        ais_threshold: Tensor | None = None,
+        neuron_weight: Tensor | None = None,
+        edge_sign: Tensor | None = None,
+        source_sign: Tensor | None = None,
+        wta_neighbor_mask: Tensor | None = None,
+        wta_column_size: int | None = None,
+        wta_beta: float = 4.0,
+        lateral_gamma: float = 1.0,
+        leak_conductance: float = 1.0,
+        resting_potential: float | Tensor = 0.0,
+        excitatory_reversal: float = 2.0,
+        inhibitory_reversal: float = -2.0,
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        integrated, contribution = additive_integrate(
+            layer,
+            source,
+            edge_sign=edge_sign,
+            source_sign=source_sign,
+            leak_conductance=leak_conductance,
+            resting_potential=resting_potential,
+            excitatory_reversal=excitatory_reversal,
+            inhibitory_reversal=inhibitory_reversal,
+        )
+        activated = (
+            torch.relu(integrated - ais_threshold)
+            if ais_threshold is not None
+            else torch.relu(integrated)
+        )
+        target = activated if neuron_weight is None else neuron_weight * activated
+        if (
+            wta_neighbor_mask is not None
+            or (wta_column_size is not None and wta_column_size > 1)
+        ) and lateral_gamma > 0.0:
+            nbr_mean = sc_mod.lateral_neighbor_mean(
+                target,
+                wta_neighbor_mask,
+                column_size=wta_column_size,
+            )
+            u_lat = integrated - lateral_gamma * nbr_mean
+            act_lat = (
+                torch.relu(u_lat - ais_threshold)
+                if ais_threshold is not None
+                else torch.relu(u_lat)
+            )
+            target = act_lat if neuron_weight is None else neuron_weight * act_lat
+        return target, contribution > 0, contribution
 
     def additive_backout_sparse_layer(
         layer: sc_mod.SparseConnectionLayer,
@@ -298,7 +351,9 @@ def patch_additive_integration(model: Any | None = None) -> Iterator[None]:
         return source_correction * (source > 0).to(source.dtype)
 
     sc_mod.integrate_sparse_layer = additive_integrate
+    sc_mod.forward_sparse_layer = additive_forward
     md_deep_mod.integrate_sparse_layer = additive_integrate
+    pong_net_mod.forward_sparse_layer = additive_forward
     pong_net_mod.backout_sparse_layer = additive_backout_sparse_layer
     ac_mod.backout_sparse_layer = additive_backout_sparse_layer
     if model is not None and hasattr(model, "_effective_edge_sign"):
@@ -309,7 +364,9 @@ def patch_additive_integration(model: Any | None = None) -> Iterator[None]:
         yield
     finally:
         sc_mod.integrate_sparse_layer = orig_sc_int
+        sc_mod.forward_sparse_layer = orig_sc_fwd
         md_deep_mod.integrate_sparse_layer = orig_md_int
+        pong_net_mod.forward_sparse_layer = orig_pong_fwd
         pong_net_mod.backout_sparse_layer = orig_pong_backout
         ac_mod.backout_sparse_layer = orig_ac_backout
         if model is not None and orig_eff_sign is not None:
@@ -1534,6 +1591,7 @@ def _run_online_cnn_pong(
     seed: int,
     observations: int,
     optimizer_kind: str = "sgd",
+    paddle_width: int = 3,
 ) -> dict[str, float]:
     """Train a 3-layer spatial CNN online (batch=1, 1 step/frame) on 16x16 Pong V1 prediction."""
     torch.manual_seed(seed)
@@ -1549,7 +1607,9 @@ def _run_online_cnn_pong(
         else:
             opt = torch.optim.SGD(net.parameters(), lr=2e-2, momentum=0.9)
 
-        train_env = Pong16x16(paddle_width=2, max_speed=1, physics=False, seed=seed + 1)
+        train_env = Pong16x16(
+            paddle_width=paddle_width, max_speed=1, physics=False, seed=seed + 1
+        )
         info = train_env.reset(randomize=True)
         prev_f = info.frame.clone()
         prev_prev_f = info.frame.clone()
@@ -1584,7 +1644,9 @@ def _run_online_cnn_pong(
                 prev_prev_f = info.frame.clone()
 
     # Evaluate on 50 held-out episodes matching evaluate_pong
-    eval_env = Pong16x16(paddle_width=2, max_speed=1, physics=False, seed=seed + 999)
+    eval_env = Pong16x16(
+        paddle_width=paddle_width, max_speed=1, physics=False, seed=seed + 999
+    )
     int_mses: list[float] = []
     int_pers: list[float] = []
     with torch.no_grad():
@@ -1624,6 +1686,7 @@ def _run_online_cnn_pong(
     return {
         "variant": variant_id,
         "seed": float(seed),
+        "paddle_width": float(paddle_width),
         "int_mse_gain_pct": int_mse_gain,
         "int_rms_gain_pct": int_rms_gain,
         "train_hit_pct": float("nan"),
@@ -1641,6 +1704,7 @@ def _train_pong_variant(
     *,
     seed: int,
     observations: int,
+    paddle_width: int = 3,
     v1_2_channels: int = 8,
     sm_channels: int = 2,
     eval_episodes: int = 50,
@@ -1684,7 +1748,9 @@ def _train_pong_variant(
         model.sm_output_sign = torch.ones(model.sm_size, device=model.device)
         model.layer_source_signs[model.motor_idx] = model.sm_output_sign
 
-    calib_env = Pong16x16(paddle_width=2, max_speed=1, physics=False, seed=seed + 10)
+    calib_env = Pong16x16(
+        paddle_width=paddle_width, max_speed=1, physics=False, seed=seed + 10
+    )
     calib_frames: list[Tensor] = []
     for i in range(120):
         step_act = (
@@ -1725,7 +1791,9 @@ def _train_pong_variant(
         if kp_mode != "dopamine":
             stack.enter_context(patch_pong_kp_mode(model, kp_mode))
 
-        train_env = Pong16x16(paddle_width=2, max_speed=1, physics=False, seed=seed + 1)
+        train_env = Pong16x16(
+            paddle_width=paddle_width, max_speed=1, physics=False, seed=seed + 1
+        )
         info = train_env.reset(randomize=True)
         model.reset_state()
 
@@ -1752,7 +1820,7 @@ def _train_pong_variant(
                     cal_m = evaluate_pong(
                         model,
                         episodes=24,
-                        paddle_width=2,
+                        paddle_width=paddle_width,
                         max_speed=1,
                         physics=False,
                         seed=seed + eval_seed_offset,
@@ -1792,7 +1860,7 @@ def _train_pong_variant(
                 mid_m = evaluate_pong(
                     model,
                     episodes=24,
-                    paddle_width=2,
+                    paddle_width=paddle_width,
                     max_speed=1,
                     physics=False,
                     seed=seed + eval_seed_offset,
@@ -1802,7 +1870,7 @@ def _train_pong_variant(
         final_m = evaluate_pong(
             model,
             episodes=eval_episodes,
-            paddle_width=2,
+            paddle_width=paddle_width,
             max_speed=1,
             physics=False,
             seed=seed + eval_seed_offset,
@@ -1818,7 +1886,7 @@ def _train_pong_variant(
             model,
             save_gif_path,
             steps=180,
-            paddle_width=2,
+            paddle_width=paddle_width,
             max_speed=1,
             physics=False,
             seed=seed + 2026,
@@ -1830,6 +1898,7 @@ def _train_pong_variant(
     return {
         "variant": variant_id,
         "seed": float(seed),
+        "paddle_width": float(paddle_width),
         "int_mse_gain_pct": int_mse_gain,
         "int_rms_gain_pct": int_rms_gain,
         "train_hit_pct": train_hit_pct,
@@ -1849,6 +1918,7 @@ def run_section_pong(
     *,
     seeds: int,
     observations: int,
+    paddle_width: int = 3,
     only: str | None = None,
     json_name: str = "pong.json",
 ) -> None:
@@ -1867,12 +1937,18 @@ def run_section_pong(
         ]:
             if only is not None and vid != only:
                 continue
-            print(f"\n[Section C] Running {vid}: {desc}", flush=True)
+            print(
+                f"\n[Section C | PadW={paddle_width}] Running {vid}: {desc}", flush=True
+            )
             runs = []
             for s_idx in range(seeds):
                 seed = 42 + s_idx
                 res = _run_online_cnn_pong(
-                    vid, seed=seed, observations=observations, optimizer_kind=opt_kind
+                    vid,
+                    seed=seed,
+                    observations=observations,
+                    optimizer_kind=opt_kind,
+                    paddle_width=paddle_width,
                 )
                 runs.append(res)
                 print(
@@ -1883,84 +1959,84 @@ def run_section_pong(
             data["variants"][vid] = {"desc": desc, "runs": runs}
             _save_section_json(json_path, data)
 
-    # 2. Full 3FP + all controlled Pong ablations (8ch V1_2 / 2ch L_sm, 15k)
+    # 2. Final V58 Full 3FP + all controlled Pong ablations (8ch V1_2 / 2ch L_sm, 15k)
     specs: list[tuple[str, str, dict[str, Any]]] = [
         (
             "C1_full_3fp",
-            "Full 3FP Direct (conductance, GABA locked, ON/OFF, softmax, tonic, +Kd, DA Kp)",
-            {"wta_mode": "softmax"},
+            "Full 3FP V58 (Eq. 3.1 conductance + lateral GABA_A gamma=1.0, GABA locked, ON/OFF, tonic, +Kd, DA Kp)",
+            {"wta_mode": "lateral_gaba"},
         ),
         (
             "C3_additive",
             "Additive (current-based) integration",
-            {"additive": True, "wta_mode": "softmax"},
+            {"additive": True},
         ),
         (
             "C3b_additive_lmotor_softmax",
             "Additive integration + stellate softmax on L_motor",
-            {"additive": True, "lmotor_softmax": True, "wta_mode": "softmax"},
+            {"additive": True, "lmotor_softmax": True},
         ),
         (
             "C4_unlocked_gaba",
             "GABA_A inhibitory bias unlocked",
-            {"unlocked_gaba": True, "wta_mode": "softmax"},
+            {"unlocked_gaba": True},
         ),
         (
             "C5_no_synaptic_bias",
             "No synaptic bias (b_ij == 0)",
-            {"no_synaptic_bias": True, "wta_mode": "softmax"},
+            {"no_synaptic_bias": True},
         ),
         (
             "C6_net_diff_on_off",
             "Legacy net-diff [e, -e] V1_pred",
-            {"net_diff_on_off": True, "wta_mode": "softmax"},
+            {"net_diff_on_off": True},
         ),
         (
-            "C7a_hard_argmax_wta",
-            "Legacy hard argmax WTA (vs stellate softmax)",
+            "C7a_stellate_softmax",
+            "Legacy stellate masked-softmax WTA (vs lateral GABA_A)",
+            {"wta_mode": "softmax"},
+        ),
+        (
+            "C7b_hard_argmax_wta",
+            "Legacy hard argmax WTA (vs lateral GABA_A)",
             {"wta_mode": "hard_argmax"},
         ),
-        ("C7b_no_wta", "No lateral WTA", {"wta_mode": "none"}),
+        ("C7c_no_wta", "No lateral WTA", {"wta_mode": "none"}),
         (
-            "C7c_lateral_gaba_05",
-            "Lateral GABA_A conductance WTA (gamma=0.5, no softmax)",
+            "C7d_lateral_gaba_05",
+            "Weak lateral GABA_A conductance WTA (gamma=0.5)",
             {"wta_mode": "gaba_lat_0.5"},
-        ),
-        (
-            "C7d_lateral_gaba_10",
-            "Lateral GABA_A conductance WTA (gamma=1.0, no softmax)",
-            {"wta_mode": "gaba_lat_1.0"},
         ),
         (
             "C8_non_tonic_lmotor",
             "Non-tonic excitatory L_motor (u_rest=0, s=+1)",
-            {"non_tonic_lmotor": True, "wta_mode": "softmax"},
+            {"non_tonic_lmotor": True},
         ),
         (
             "C9_no_kd",
             "No derivative damping (K_D=0)",
-            {"derivative_gain": 0.0, "wta_mode": "softmax"},
+            {"derivative_gain": 0.0},
         ),
         (
             "C10a_cosine_kp",
             "Cosine persistence Kp (no dopamine)",
-            {"kp_mode": "cosine", "wta_mode": "softmax"},
+            {"kp_mode": "cosine"},
         ),
         (
             "C10b_fixed_kp",
             "Fixed Kp (no dopamine, no cosine)",
-            {"kp_mode": "fixed", "wta_mode": "softmax"},
+            {"kp_mode": "fixed"},
         ),
         (
             "C11_no_ki",
             "No integral bias term (K_I=0)",
-            {"bias_integral_gain": 0.0, "wta_mode": "softmax"},
+            {"bias_integral_gain": 0.0},
         ),
     ]
     for vid, desc, kwargs in specs:
         if only is not None and vid != only:
             continue
-        print(f"\n[Section C] Running {vid}: {desc}", flush=True)
+        print(f"\n[Section C | PadW={paddle_width}] Running {vid}: {desc}", flush=True)
         runs = []
         for s_idx in range(seeds):
             seed = 42 + s_idx
@@ -1969,6 +2045,7 @@ def run_section_pong(
                     vid,
                     seed=seed,
                     observations=observations,
+                    paddle_width=paddle_width,
                     v1_2_channels=8,
                     sm_channels=2,
                     eval_episodes=50,
@@ -2007,15 +2084,16 @@ def run_section_final_pong(
     *,
     seeds: int,
     observations: int,
+    paddle_width: int = 3,
     seed_start: int = 42,
     json_name: str = "final_v58.json",
     variant_id: str = "D2_v58_40k",
 ) -> None:
     json_path = out_dir / json_name
     data = _load_section_json(json_path)
-    desc = "V58 Final (Unified Eq. 3.1 Lateral GABA_A gamma=1.0, 16ch V1_2, 2ch L_sm, 100-ep eval)"
+    desc = f"V58 Final (Unified Eq. 3.1 Lateral GABA_A gamma=1.0, 16ch V1_2, 2ch L_sm, PadW={paddle_width}, 100-ep eval)"
     print(
-        f"\n[Section D] Running {variant_id} ({seeds} seeds starting at {seed_start} x {observations} steps): {desc}",
+        f"\n[Section D | PadW={paddle_width}] Running {variant_id} ({seeds} seeds starting at {seed_start} x {observations} steps): {desc}",
         flush=True,
     )
     runs = list(data.get("variants", {}).get(variant_id, {}).get("runs", []))
@@ -2027,6 +2105,7 @@ def run_section_final_pong(
             variant_id,
             seed=seed,
             observations=observations,
+            paddle_width=paddle_width,
             v1_2_channels=16,
             sm_channels=2,
             eval_episodes=100,
@@ -2052,13 +2131,13 @@ def run_section_final_pong(
 # -----------------------------------------------------------------------------
 
 
-def compile_markdown(out_dir: Path, report_path: Path) -> None:
-    """Compile saved JSON ablation results into PAPER1_ABLATIONS.md."""
+def compile_markdown(
+    out_dir: Path, report_path: Path, *, paddle_width: int = 3
+) -> None:
+    """Compile saved JSON ablation results into Markdown."""
     md_data = _load_section_json(out_dir / "moving_dot.json").get("variants", {})
     deep_data = _load_section_json(out_dir / "deep.json").get("variants", {})
     pong_data = dict(_load_section_json(out_dir / "pong.json").get("variants", {}))
-    for extra_name in ("pong_extra.json", "pong_gaba05.json", "pong_gaba10.json"):
-        pong_data.update(_load_section_json(out_dir / extra_name).get("variants", {}))
     c_order = [
         "C2a_online_cnn_sgd",
         "C2b_online_cnn_adam",
@@ -2068,10 +2147,10 @@ def compile_markdown(out_dir: Path, report_path: Path) -> None:
         "C4_unlocked_gaba",
         "C5_no_synaptic_bias",
         "C6_net_diff_on_off",
-        "C7a_hard_argmax_wta",
-        "C7b_no_wta",
-        "C7c_lateral_gaba_05",
-        "C7d_lateral_gaba_10",
+        "C7a_stellate_softmax",
+        "C7b_hard_argmax_wta",
+        "C7c_no_wta",
+        "C7d_lateral_gaba_05",
         "C8_non_tonic_lmotor",
         "C9_no_kd",
         "C10a_cosine_kp",
@@ -2102,11 +2181,11 @@ def compile_markdown(out_dir: Path, report_path: Path) -> None:
         "# Section B: Deep Moving Dot 2L & 3L ablations (3 seeds x 10k steps)",
         "python -m experiments.paper1_ablations --section deep --seeds 3 --md-obs 10000",
         "",
-        "# Section C: 16x16 Pong ablations + Online CNN V1 baseline (3 seeds x 15k steps)",
-        "python -m experiments.paper1_ablations --section pong --seeds 3 --pong-obs 15000",
+        f"# Section C: 16x16 Pong ablations + Online CNN V1 baseline (3 seeds x 15k steps, PadW={paddle_width})",
+        f"python -m experiments.paper1_ablations --section pong --paddle-width {paddle_width} --seeds 3 --pong-obs 15000",
         "",
-        "# Section D: Final V56 40k multi-seed benchmark (5 seeds x 40k steps, 100-ep eval)",
-        "python -m experiments.paper1_ablations --section final_pong --seeds 5 --final-obs 40000",
+        f"# Section D: Final V58 40k multi-seed benchmark (5 seeds x 40k steps, 100-ep eval, PadW={paddle_width})",
+        f"python -m experiments.paper1_ablations --section final_pong --paddle-width {paddle_width} --seeds 5 --final-obs 40000",
         "",
         "# Recompile Markdown tables from saved JSONs",
         "python -m experiments.paper1_ablations --section compile",
@@ -2209,7 +2288,7 @@ def compile_markdown(out_dir: Path, report_path: Path) -> None:
         [
             "---",
             "",
-            "## Section C — `16×16` Pong Ablations & CNN V1 Comparison (`8ch V1_2 / 2ch L_sm`, `15k` steps, 3 seeds `42..44`, 50-ep eval)",
+            f"## Section C — `16×16` Pong Ablations & CNN V1 Comparison (`8ch V1_2 / 2ch L_sm`, `15k` steps, 3 seeds `42..44`, 50-ep eval, `PadW={paddle_width}`)",
             "",
             "| ID | Variant | Playfield `IntMSE %` | Playfield `IntRMS %` | Train Hit % | 50-Ep Eval Hit % | `Δ vs Base` (`IntMSE` / `Hit`) | `both>0.95` | Time (s) |",
             "| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
@@ -2264,25 +2343,29 @@ def compile_markdown(out_dir: Path, report_path: Path) -> None:
         [
             "---",
             "",
-            "## Section D — Final Long-Running Pong (`40,000` steps × 5 seeds, `16ch V1_2 / 2ch L_sm`, 100-ep top-spawn eval)",
-            "",
-            "### `D1`: `V56` Masked-Softmax Baseline (`seeds = 42..46`, top-spawn `y in {2,3}`, `PadW=2`, `WallDamp=1`)",
-            "",
-            "| Seed | Train Hit % (`Hits/Misses`) | Peak Eval Hit % | 100-Ep Eval Hit % | `IntMSE %` | `IntRMS %` | `AbsIntErr` | `both>0.95` | Time (s) |",
-            "| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+            f"## Section D — Final Long-Running Pong (`40,000` steps × 5 seeds, `16ch V1_2 / 2ch L_sm`, 100-ep top-spawn eval, `PadW={paddle_width}`)",
         ]
     )
     v56_runs = final_data.get("D1_v56_40k", {}).get("runs", [])
-    for r in v56_runs:
-        seed_i = int(r["seed"])
-        hm = f"{int(r.get('play_hits', 0))}/{int(r.get('play_misses', 0))}"
-        lines.append(
-            f"| `{seed_i}` | {r['train_hit_pct']:.1f}% ({hm}) | "
-            f"{r['peak_eval_hit_pct']:.1f}% | **{r['eval_hit_pct']:.1f}%** | "
-            f"{r['int_mse_gain_pct']:+.1f}% | {r['int_rms_gain_pct']:+.1f}% | "
-            f"{r['abs_lat_err']:.2f} | {r['both_one_pct']:.1f}% | {r['runtime_s']:.1f} |"
-        )
     if v56_runs:
+        lines.extend(
+            [
+                "",
+                "### `D1`: `V56` Masked-Softmax Baseline (`seeds = 42..46`, top-spawn `y in {2,3}`, `WallDamp=1`)",
+                "",
+                "| Seed | Train Hit % (`Hits/Misses`) | Peak Eval Hit % | 100-Ep Eval Hit % | `IntMSE %` | `IntRMS %` | `AbsIntErr` | `both>0.95` | Time (s) |",
+                "| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+            ]
+        )
+        for r in v56_runs:
+            seed_i = int(r["seed"])
+            hm = f"{int(r.get('play_hits', 0))}/{int(r.get('play_misses', 0))}"
+            lines.append(
+                f"| `{seed_i}` | {r['train_hit_pct']:.1f}% ({hm}) | "
+                f"{r['peak_eval_hit_pct']:.1f}% | **{r['eval_hit_pct']:.1f}%** | "
+                f"{r['int_mse_gain_pct']:+.1f}% | {r['int_rms_gain_pct']:+.1f}% | "
+                f"{r['abs_lat_err']:.2f} | {r['both_one_pct']:.1f}% | {r['runtime_s']:.1f} |"
+            )
         lines.append(
             f"| **Mean ± Std** | **{fmt_ms([r['train_hit_pct'] for r in v56_runs], '.1f', '%')}** | "
             f"**{fmt_ms([r['peak_eval_hit_pct'] for r in v56_runs], '.1f', '%')}** | "
@@ -2294,12 +2377,14 @@ def compile_markdown(out_dir: Path, report_path: Path) -> None:
             f"{fmt_ms([r['runtime_s'] for r in v56_runs], '.1f')} |"
         )
 
-    v58_runs = v58_data.get("D2_v58_40k", {}).get("runs", [])
+    raw_v58_runs = v58_data.get("D2_v58_40k", {}).get("runs", [])
+    v58_by_seed = {int(r["seed"]): r for r in raw_v58_runs}
+    v58_runs = [v58_by_seed[s] for s in sorted(v58_by_seed)]
     if v58_runs:
         lines.extend(
             [
                 "",
-                "### `D2`: `V58` Unified Eq. 3.1 Lateral `GABA_A` Conductance (`gamma=1.0`, zero `softmax`, `seeds = 42..46`)",
+                f"### `D2`: `V58` Unified Eq. 3.1 Lateral `GABA_A` Conductance (`gamma=1.0`, zero `softmax`, `PadW={paddle_width}`, `seeds = 42..46`)",
                 "",
                 "| Seed | Train Hit % (`Hits/Misses`) | Peak Eval Hit % | 100-Ep Eval Hit % | `IntMSE %` | `IntRMS %` | `AbsIntErr` | `both>0.95` | Time (s) |",
                 "| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
@@ -2333,8 +2418,8 @@ def compile_markdown(out_dir: Path, report_path: Path) -> None:
             "```bash",
             "python -m experiments.pong.train_pong \\",
             "  --observations 40000 --eval-interval 2000 --eval-episodes 24 \\",
-            "  --v1-2-channels 16 --sm-channels 2 --seed 42 \\",
-            "  --save-weights artifacts/paper1_ablations/v58_40k_seed42.pt",
+            f"  --v1-2-channels 16 --sm-channels 2 --paddle-width {paddle_width} --seed 42 \\",
+            f"  --save-weights {out_dir}/v58_40k_seed42.pt",
             "```",
             "",
             "---",
@@ -2381,6 +2466,8 @@ def main() -> None:
     parser.add_argument("--pong-json", type=str, default="pong.json")
     parser.add_argument("--final-json", type=str, default="final_v58.json")
     parser.add_argument("--seed-start", type=int, default=42)
+    parser.add_argument("--paddle-width", type=int, default=3)
+    parser.add_argument("--skip-compile", action="store_true")
     args = parser.parse_args()
 
     torch.set_num_threads(args.threads)
@@ -2394,6 +2481,7 @@ def main() -> None:
             args.out_dir,
             seeds=args.seeds,
             observations=args.pong_obs,
+            paddle_width=args.paddle_width,
             only=args.only,
             json_name=args.pong_json,
         )
@@ -2402,11 +2490,13 @@ def main() -> None:
             args.out_dir,
             seeds=args.seeds,
             observations=args.final_obs,
+            paddle_width=args.paddle_width,
             seed_start=args.seed_start,
             json_name=args.final_json,
         )
 
-    compile_markdown(args.out_dir, args.report)
+    if not args.skip_compile:
+        compile_markdown(args.out_dir, args.report, paddle_width=args.paddle_width)
 
 
 if __name__ == "__main__":
