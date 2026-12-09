@@ -1,0 +1,26 @@
+# LaTeX / BibTeX / latexmk build artifacts
+*.aux
+*.bbl
+*.bcf
+*.blg
+*.dvi
+*.fdb_latexmk
+*.fls
+*.idx
+*.ilg
+*.ind
+*.lof
+*.log
+*.lot
+*.nav
+*.out
+*.pdfsync
+*.ps
+*.run.xml
+*.snm
+*.synctex.gz
+*.toc
+*.xdv
+
+# Generated PDF (main.tex + sn-bibliography.bib + sn-jnl.cls are tracked)
+main.pdf

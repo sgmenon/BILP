@@ -1,4 +1,4 @@
-"""Training, friction-shift schedule, and evaluation runner for MuJoCo Ant 3FP."""
+"""Training, friction-shift schedule, and evaluation runner for MuJoCo Ant BILP."""
 
 from __future__ import annotations
 
@@ -466,7 +466,7 @@ def run_ant_experiment(
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="MuJoCo Ant-v5 Parietal-Cerebellar 3FP"
+        description="MuJoCo Ant-v5 Parietal-Cerebellar BILP"
     )
     parser.add_argument(
         "--prediction-mode", choices=("option_a", "option_b"), default="option_b"

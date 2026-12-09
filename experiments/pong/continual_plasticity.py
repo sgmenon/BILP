@@ -1,4 +1,4 @@
-"""Continual-plasticity regime-shift benchmark for 16x16 Pong (V58 / 3FP)."""
+"""Continual-plasticity regime-shift benchmark for 16x16 Pong (V59 / BILP)."""
 
 from __future__ import annotations
 
@@ -519,7 +519,7 @@ def main() -> None:
     parser.add_argument(
         "--checkpoint",
         type=str,
-        default="artifacts/paper1_ablations/v58_40k_seed42.pt",
+        default="artifacts/paper1_ablations/v59_40k_seed42.pt",
         help="Path to pre-trained Pong checkpoint, or empty string for scratch training",
     )
     parser.add_argument(

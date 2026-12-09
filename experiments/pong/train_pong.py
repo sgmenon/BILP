@@ -131,8 +131,6 @@ def evaluate_pong(
     saved_state = (
         model.l0.previous_feedback.clone(),
         model.prev_frame.clone(),
-        model.prev_pred.clone(),
-        model.vel_trace.clone(),
         model.v1_1_source.clone(),
         model.v1_1_out.clone(),
         model.v1_2_state.clone(),
@@ -255,8 +253,6 @@ def evaluate_pong(
         (
             model.l0.previous_feedback,
             model.prev_frame,
-            model.prev_pred,
-            model.vel_trace,
             model.v1_1_source,
             model.v1_1_out,
             model.v1_2_state,
@@ -522,7 +518,7 @@ def run_pong_experiment(
     print("=" * 138)
     print(
         f"16x16 PONG CONTROL | Physics={physics} WallDamp={calib_env.wall_damp_ticks} PadW={paddle_width} | "
-        f"MaxSpeed={max_speed} | V1_1=16x16x{v1_orientations} ({model.v1_size}) | "
+        f"MaxSpeed={max_speed} | L0=2ch | V1_1=16x16x{v1_orientations} ({model.v1_size}) | "
         f"V1_2={v1_2_mode}({model.v1_2_size})->V1_3 | {motor_desc} | EvalEp={eval_episodes}"
     )
     print("=" * 138)

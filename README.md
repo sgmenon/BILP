@@ -1,6 +1,6 @@
-# Continuous Learning ANNs using Three Factor Plasticity
+# BILP: Biologically Inspired Local Plasticity for continuous learning ANNs
 
-3FP is a computational hypothesis that emulates how a biologically inspired neural network can learn continuously from local mechanisms—without automatic differentiation, backpropagation through time, or a separate feedback network.
+BILP is a computational hypothesis that emulates how a biologically inspired neural network can learn continuously from local mechanisms—without automatic differentiation, backpropagation through time, or a separate feedback network.
 
 Learning operates directly over the sparse forward graph using recorded presynaptic/postsynaptic activity, connection-local eligibility and memory traces, neuron-owned homeostatic regulation, and a signed error signal that propagates backward through the same physical connections.
 
@@ -10,7 +10,7 @@ Learning operates directly over the sparse forward graph using recorded presynap
 
 ## 1. Connectivity & State Ownership
 
-A 3FP network is a directed sparse graph of neurons:
+A BILP network is a directed sparse graph of neurons:
 
 - **Many-to-many sparse wiring:** Each postsynaptic neuron $j$ receives signals from a set of incoming presynaptic connections $i \in \mathcal{E}_{\mathrm{in}}(j)$ (multiple incoming dendrites), and each presynaptic neuron $i$ fans out to multiple postsynaptic targets $j \in \mathcal{E}_{\mathrm{out}}(i)$.
 - **Fixed sign classes ($s_i, E_i$):** Every source neuron $i$ has a fixed outgoing sign $s_i \in \{+1, -1\}$ and corresponding signed pull bound $E_i \in \{E_E, E_I\}$ ($E_E > 0$ excitatory ceiling, $E_I < 0$ inhibitory floor; neuroscience: _Dale's-law reversal potential_). Weights $w_{ij}$ and edge activations $g_{ij}$ remain strictly non-negative, so a connection can never flip sign during learning.
@@ -90,29 +90,45 @@ This adds **zero learned parameters per synapse**: $g_L$ and $E$ are fixed globa
 
 ---
 
-## 3. Post-Synaptic Plasticity: Dendritic PI Bias (STP) & Soft-Bounded Weights
+## 3. Synaptic Fast Plasticity: Terminal Error, NLMS, PI Bias & Soft-Bounded Weights
 
-When postsynaptic neuron $j$ receives a signed correction signal $e_j[t]$ (either external error at a terminal layer or propagated credit from downstream layers), it converts the output-space correction into somatic drive space by dividing by its positive output gain $a_j > 0$ and applies a neuron-owned filtered derivative term ($K_D \ge 0$, equivalent up to scale to subtracting a decayed history trace $\alpha\, \bar{d}_j[t-1]$) to damp overshoot while sharpening transient error impulses:
+We begin with the synaptic updates at a postsynaptic neuron $j$, starting from the clearest case: a **terminal (output) neuron** where a physical target directly defines a signed error $e_j[t]$.
+
+### Terminal (output-layer) error $e_j[t]$
+
+In predictive networks inspired by Rao & Ballard [[19](#references)], a module learns by predicting its own arriving sensory transitions—for example, predicting the frame-to-frame sensory change $\Delta x[t] = x[t] - x[t-1]$. Because all neurons are non-negative, the temporal opponent front-end $L_0$ splits arriving sensory changes into paired `ON` and `OFF` temporal-residual channels,
 
 $$
-d_j^{\mathrm{raw}}[t] = \frac{e_j[t]}{a_j},
+\Delta x_p^+[t] = \mathrm{ReLU}\bigl(\Delta x_p[t]\bigr),
 \qquad
-d_j[t] = d_j^{\mathrm{raw}}[t] + K_D\bigl(d_j^{\mathrm{raw}}[t] - \bar{d}_j[t-1]\bigr),
-\qquad
-\bar{d}_j[t] = 0.5\, \bar{d}_j[t-1] + 0.5\, d_j^{\mathrm{raw}}[t].
+\Delta x_p^-[t] = \mathrm{ReLU}\bigl(-\Delta x_p[t]\bigr),
 $$
 
-Because $a_j > 0$ by construction (and is presently locked at $a_j = 1$), $a_j$ cannot reach $0$; the $10^{-12}$ floor is strictly a defensive numerical guard.
+which naturally suppress static background pixels and enter the first cortical layer (`V1_1`) directly as a pixel-interleaved 2-channel stream. At the terminal predictor (`v1_pred`), subtracting the network's top-down estimate $[\widehat{\Delta x}_p^+[t],\; \widehat{\Delta x}_p^-[t]]$ from those arriving peripheral `L_0` channels yields the signed per-channel teaching error,
 
-### Per-edge local sensitivity & target-NLMS normalization
+$$
+e_j[t] = y_j^\star[t] - y_j[t],
+\qquad
+\text{i.e., } \bigl[\Delta x_p^+[t] - \widehat{\Delta x}_p^+[t],\; \Delta x_p^-[t] - \widehat{\Delta x}_p^-[t]\bigr].
+$$
 
-Differentiating the normalized weighted average $u_j[t]$ with respect to edge activation $g_{ij}[t]$ gives the exact local sensitivity (neuroscience: _driving-force sensitivity_):
+Computing the discrepancy **per channel** (rather than collapsing $\widehat{\Delta x}_p^+ - \widehat{\Delta x}_p^-$ into a single net difference) eliminates the co-saturation nullspace where both channels saturate high ($\widehat{\Delta x}_p^+ = \widehat{\Delta x}_p^- \approx E_E$) with zero net error, and propagates local plasticity replay backward through `V1_3 -> V1_2 -> V1_1` without feeding noisy predicted frames back into early sensory channels.
+
+Let $d_j[t]$ denote the resulting somatic drive correction at neuron $j$. For a terminal neuron with unit output gain ($a_j = 1$) and no derivative damping ($K_D = 0$), $d_j[t] = e_j[t]$ directly; Section 6 derives how hidden (presynaptic) neurons obtain their error $e_j[t]$ and how neuron $j$ maps $e_j[t] \to d_j[t]$ with output scaling and filtered derivative damping.
+
+### Per-synapse responsibility: driving-force sensitivity & NLMS normalization
+
+Given a desired drive change $d_j[t]$ at postsynaptic neuron $j$, the network must apportion responsibility across all active incoming synapses $i \in \mathcal{E}_{\mathrm{in}}(j)$ in proportion to each edge's actual contribution.
+
+First, differentiating the normalized weighted average $u_j[t]$ (Section 2) with respect to edge activation $g_{ij}[t]$ gives the exact local sensitivity (neuroscience: _driving-force sensitivity_):
 
 $$
 \sigma_{ij}[t] = \frac{\partial u_j[t]}{\partial g_{ij}[t]} = \frac{E_i - u_j[t]}{g_L + \sum_{k \in \mathcal{E}_{\mathrm{in}}(j)} g_{kj}[t]}.
 $$
 
-Notice that $\sigma_{ij}[t] > 0$ for excitatory edges ($E_E > u_j$) and $\sigma_{ij}[t] < 0$ for inhibitory edges ($E_I < u_j$), while smoothly attenuating as $u_j[t]$ approaches its ceiling/floor $E_i$. Each incoming connection $(i \to j)$ receives a signed correction gated by its forward participation $m_{ij}[t]$ and normalized by the active input energy entering neuron $j$:
+Notice that $\sigma_{ij}[t] > 0$ for excitatory edges ($E_E > u_j$) and $\sigma_{ij}[t] < 0$ for inhibitory edges ($E_I < u_j$), while smoothly attenuating as $u_j[t]$ approaches its ceiling/floor $E_i$. Gating by forward participation $m_{ij}[t] = \mathbb{1}[g_{ij}[t] > 0]$ gives each edge's unnormalized drive request $\tilde{c}_{ij}[t] = \sigma_{ij}[t]\, d_j[t]\, m_{ij}[t]$.
+
+Second, because many active presynaptic inputs update simultaneously, applying unnormalized steps would cause their combined effect at neuron $j$ to scale with the total active input energy $\sum_k m_{kj}[t]\, x_k[t]^2$ and overshoot whenever many inputs fire strongly. Following **Normalized Least Mean Squares (NLMS)** adaptive filtering, each edge's correction is divided by the total active presynaptic energy entering neuron $j$ (floored at $1.0$ to prevent amplification on tiny inputs):
 
 $$
 \tilde{c}_{ij}[t] = \sigma_{ij}[t]\, d_j[t]\, m_{ij}[t],
@@ -136,15 +152,13 @@ I_{ij}[t] =
 \end{cases}
 $$
 
-The dendritic bias updates via a proportional–integral (PI) rule combining fast short-term proportional correction ($K_{P,b,j}[t]$) with the fixed integral gain ($K_{I,b}$):
+The dendritic bias updates via a proportional–integral (PI) rule combining the neuron's fast proportional gain ($K_{P,b,j}[t]$) with a fixed integral gain ($K_{I,b}$):
 
 $$
 \Delta b_{ij}[t] = \left(K_{P,b,j}[t]\, c_{ij}[t] + K_{I,b}\, I_{ij}[t]\right)\mathbb{1}[s_i > 0],
 \qquad
 b_{ij} \leftarrow \max\left(0,\; b_{ij} - \Delta b_{ij}[t]\right).
 $$
-
-Crucially, **$K\_{P,b,j}[t]$ and $K\_{P,w,j}[t]$ are not fixed constants**—they adapt online per neuron from correction persistence (Section 4). $K_{I,b}$ remains fixed.
 
 ### Soft-bounded dendritic weight update
 
@@ -164,38 +178,13 @@ w_{ij}\exp\left(\dfrac{u_{ij}[t]}{w_{ij}}\right), & u_{ij}[t] < 0,
 \end{cases}
 $$
 
-clamped to $[w_{\min}, w_{\max}]$.
+clamped to $[w_{\min}, w_{\max}]$. Crucially, while $w_{ij}$, $b_{ij}$, and $I_{ij}$ belong to individual synapses, the homeostatic threshold drift and the adaptive proportional gains $(K_{P,b,j}[t], K_{P,w,j}[t])$ entering these equations are owned and regulated by the postsynaptic neuron $j$ (Sections 4–5).
 
 ---
 
-## 4. Neuron-Level Gain & Threshold Adaptation
+## 4. Neuron-Level Homeostasis: BCM-Like Plasticity ($F_j, S_j$)
 
-While weights ($w_{ij}$), dendritic thresholds ($b_{ij}$), and integral traces ($I_{ij}$) belong to individual synapses, **proportional plasticity gains and somatic excitability belong to the postsynaptic neuron $j$**.
-
-### Outcome-driven dopamine & persistence gain adaptation
-
-Rather than storing duplicate rollback anchor weights per synapse, per-neuron proportional plasticity gains $(K_{P,b,j}, K_{P,w,j})$ are modulated directly by outcome surprise $\delta_{\mathrm{DA}}$ (gated by each neuron's normalized activity / eligibility $g_j \in [0, 1]$):
-
-$$
-K_{P,b,j}[t] = \mathrm{clip}\left(K_{P,b,j}[t-1] - \eta_{\mathrm{DA}}\, K_{P,b,0}\, \delta_{\mathrm{DA}}\, g_j,\; \nu_{\min} K_{P,b,0},\; \nu_{\max} K_{P,b,0}\right),
-$$
-
-$$
-K_{P,w,j}[t] = \mathrm{clip}\left(K_{P,w,j}[t-1] - \eta_{\mathrm{DA}}\, K_{P,w,0}\, \delta_{\mathrm{DA}}\, g_j,\; \nu_{\min} K_{P,w,0},\; \nu_{\max} K_{P,w,0}\right).
-$$
-
-- **Positive surprise / success ($\delta\_{\mathrm{DA}} > 0$):** shrinks $K_{P,j}$ to **crystallize** well-performing neurons (a sudden drop in moving-pixel prediction error for `V1`, or a paddle hit for `L_sm` / `L_p` / `L_motor`).
-- **Negative surprise / error ($\delta\_{\mathrm{DA}} < 0$):** grows $K_{P,j}$ to **unfreeze** plasticity (a sudden spike in moving-pixel error for `V1`, or a small-to-severe miss on motor layers).
-- **Alternative (correction-persistence $p_j[t]$):** In standalone moving-dot benchmarks without an outcome validator, $K_{P,j}$ can instead be adapted from the cosine similarity $p_j[t] \in [-1, +1]$ between incoming corrections $c_{ij}[t]$ and their integral histories $I_{ij}[t-1]$ (see [JOURNAL.md](JOURNAL.md)).
-
-### Somatic gain & AIS threshold
-
-- The somatic output gain $a_j$ scales the neuron's output ($y_j = a_j \mathrm{ReLU}(u_j - \theta_j)$) and inversely scales drive correction ($d_j = e_j / a_j$); it is presently held fixed at $a_j = 1$.
-- The somatic AIS threshold $\theta_j$ is initialized during open-loop calibration (e.g., parameter-free 1-sigma init $\theta_j = \max(0, \mu_j + \sigma_j)$ on expansion layers) and regulated continuously by BCM-like homeostasis (Section 5).
-
----
-
-## 5. BCM-Like Homeostatic Plasticity ($F_j, S_j$)
+Moving from individual synapses to the host postsynaptic neuron $j$, we first cover the homeostatic activity signals that regulate both the neuron's somatic firing threshold $\theta_j$ and the shared baseline drift on its excitatory dendritic biases $b_{ij}$.
 
 Each postsynaptic neuron $j$ regulates its long-run excitability by comparing two parallel exponential moving averages of its own squared output $y_j[t]^2$:
 
@@ -246,35 +235,40 @@ A neuron's somatic voltage and calcium environment are shared across its dendrit
 
 ---
 
-## 6. Credit Assignment & Backward Error Propagation
+## 5. Neuron-Level Metaplasticity: Outcome & Persistence Gain Adaptation
 
-### Terminal (output-layer) error
+While BCM homeostasis keeps each neuron's firing rate within its operating window, the adaptive proportional gains $(K_{P,b,j}[t], K_{P,w,j}[t])$ used in Section 3 control **how plastic vs.\ consolidated** neuron $j$'s incoming synapses are over time.
 
-At any terminal layer where a physical target exists, paired non-negative opponent channels receive per-channel errors:
+### Outcome-driven dopamine & persistence gain adaptation
 
-- **Sensory residual prediction (rectified ON/OFF channels):** Rather than subtracting $\widehat{\Delta x}_p^+ - \widehat{\Delta x}_p^-$ before computing error (which introduces a co-saturation nullspace where $\widehat{\Delta x}_p^+ = \widehat{\Delta x}_p^- \approx E_E$ has zero net error), the observed frame change $\Delta x_p = x_p[t] - x_p[t-1]$ is split into non-negative ON and OFF targets $\Delta x_p^+ = \\mathrm{ReLU}(\Delta x_p)$ and $\Delta x_p^- = \\mathrm{ReLU}(-\Delta x_p)$, giving each channel its own direct residual $[\Delta x_p^+ - \widehat{\Delta x}_p^+,\; \Delta x_p^- - \widehat{\Delta x}_p^-]$.
-- **Opponent motor control:** A signed directional error $e_{\mathrm{lat}}$ yields $[-e_{\mathrm{lat}}, +e_{\mathrm{lat}}]$ on tonic antagonist `[Left, Right]` motor outputs.
-
-### Hidden-layer credit propagation
-
-At any layer, each incoming synapse $(i \to j)$ has already received its unnormalized, eligibility-gated signed drive request:
+Rather than storing duplicate rollback anchor weights per synapse, per-neuron proportional plasticity gains $(K_{P,b,j}, K_{P,w,j})$ are modulated directly by outcome surprise $\delta_{\mathrm{DA}}$ (gated by each neuron's normalized activity / eligibility $g_j \in [0, 1]$):
 
 $$
-\tilde{c}_{ij}[t] = \sigma_{ij}[t]\, d_j[t]\, m_{ij}[t],
-\qquad
-\sigma_{ij}[t] = \frac{E_i - u_j[t]}{g_L + \sum_{k} g_{kj}[t]},
-\qquad
-d_j[t] = \frac{e_j[t]}{a_j},
-\qquad
-m_{ij}[t] = \mathbb{1}\left[g_{ij}[t] > 0\right].
+K_{P,b,j}[t] = \mathrm{clip}\left(K_{P,b,j}[t-1] - \eta_{\mathrm{DA}}\, K_{P,b,0}\, \delta_{\mathrm{DA}}\, g_j,\; \nu_{\min} K_{P,b,0},\; \nu_{\max} K_{P,b,0}\right),
 $$
 
-Notice how $e_j[t]$ at neuron $j$ maps to each synapse:
+$$
+K_{P,w,j}[t] = \mathrm{clip}\left(K_{P,w,j}[t-1] - \eta_{\mathrm{DA}}\, K_{P,w,0}\, \delta_{\mathrm{DA}}\, g_j,\; \nu_{\min} K_{P,w,0},\; \nu_{\max} K_{P,w,0}\right).
+$$
 
-1. $e_j[t]$ is divided by neuron gain $a_j$ to form $d_j[t]$ (the somatic drive adjustment needed at neuron $j$).
-2. $d_j[t]$ is weighted by the conductance driving-force sensitivity $\sigma_{ij}[t] = (E_i - u_j[t]) / (g_L + \sum_k g_{kj}[t])$ (which flips sign cleanly between $E_E > u_j$ and $E_I < u_j$ while shunting near reversal) and gated discontinuously by $m_{ij}[t] = \mathbb{1}[g_{ij}[t] > 0]$.
-3. For local weight/bias plasticity (Section 3), $\tilde{c}_{ij}[t]$ is normalized by target energy $Z_j[t]$ to give $c_{ij}[t] = \tilde{c}_{ij}[t] / Z_j[t]$.
-4. To propagate credit backward to presynaptic neuron $i$, each active outgoing synapse $(i \to j)$ weights $\tilde{c}_{ij}[t]$ by its \**updated forward weight $w_{ij}$** and averages across all active, error-carrying outgoing edges, damped by the layer's mean valid weight $\bar{w}$ and gated by presynaptic activity $\mathbb{1}[x_i[t] > 0]$:
+- **Positive surprise / success ($\delta\_{\mathrm{DA}} > 0$):** shrinks $K_{P,j}$ to **crystallize** well-performing neurons (a sudden drop in moving-pixel prediction error for `V1`, or a paddle hit for `L_sm` / `L_p` / `L_motor`).
+- **Negative surprise / error ($\delta\_{\mathrm{DA}} < 0$):** grows $K_{P,j}$ to **unfreeze** plasticity (a sudden spike in moving-pixel error for `V1`, or a small-to-severe miss on motor layers).
+- **Alternative (correction-persistence $p_j[t]$):** In standalone moving-dot benchmarks without an outcome validator, $K_{P,j}$ can instead be adapted from the cosine similarity $p_j[t] \in [-1, +1]$ between incoming corrections $c_{ij}[t]$ and their integral histories $I_{ij}[t-1]$ (see [JOURNAL.md](JOURNAL.md)). $K_{I,b}$ remains fixed.
+
+### Somatic gain & calibrated AIS threshold
+
+- The somatic output gain $a_j$ scales the neuron's output ($y_j = a_j \mathrm{ReLU}(u_j - \theta_j)$) and inversely scales somatic drive conversion ($d_j^{\mathrm{raw}} = e_j / a_j$, Section 6); it is presently held fixed at $a_j = 1$.
+- The somatic AIS threshold $\theta_j$ is initialized during open-loop calibration (e.g., parameter-free 1-sigma init $\theta_j = \max(0, \mu_j + \sigma_j)$ on expansion layers) and regulated continuously by BCM-like homeostasis (Section 4).
+
+---
+
+## 6. Hidden-Layer Credit Assignment ($e_j$) & Somatic Drive Damping ($d_j$)
+
+Section 3 started from a terminal neuron whose signed error $e_j[t]$ is observed directly. We now derive how hidden (presynaptic) neurons obtain their error signal $e_j[t]$, and how every neuron converts $e_j[t]$ into the derivative-damped somatic drive correction $d_j[t]$ used by its incoming synapses.
+
+### Hidden-layer backward credit propagation (deriving $e_i^{\mathrm{prev}}[t]$)
+
+At any postsynaptic layer, each incoming synapse $(i \to j)$ has already formed its unnormalized, eligibility-gated signed drive request $\tilde{c}_{ij}[t] = \sigma_{ij}[t]\, d_j[t]\, m_{ij}[t]$ and updated its forward weight $w_{ij}$ (Section 3). To assign credit backward to presynaptic neuron $i$, each active outgoing synapse $(i \to j)$ weights $\tilde{c}_{ij}[t]$ by its \**updated forward weight $w_{ij}$** and averages across all active, error-carrying outgoing edges, damped by the layer's mean valid weight $\bar{w}$ and gated by presynaptic activity $\mathbb{1}[x_i[t] > 0]$:
 
 $$
 e_i^{\mathrm{prev}}[t] =
@@ -283,7 +277,21 @@ e_i^{\mathrm{prev}}[t] =
 {\bar{w} + \sum_{j \in \mathcal{E}_{\mathrm{out}}(i)} w_{ij}\, \mathbb{1}\left[|d_j[t]| > 10^{-6} \;\wedge\; m_{ij}[t] = 1\right]}.
 $$
 
-This propagated scalar $e_i^{\mathrm{prev}}[t]$ then becomes the target correction $e_j[t]$ for the preceding layer.
+This propagated scalar $e_i^{\mathrm{prev}}[t]$ becomes the correction signal $e_j[t]$ for the preceding layer.
+
+### Somatic drive conversion & filtered derivative damping (deriving $d_j[t]$)
+
+Once postsynaptic neuron $j$ (terminal or hidden) has its signed error signal $e_j[t]$, it converts $e_j[t]$ from output space into somatic drive space by dividing by its positive output gain $a_j > 0$ and applies a neuron-owned filtered derivative term ($K_D \ge 0$, equivalent up to scale to subtracting a decayed history trace $\alpha\, \bar{d}_j[t-1]$) to damp overshoot while sharpening transient error impulses:
+
+$$
+d_j^{\mathrm{raw}}[t] = \frac{e_j[t]}{a_j},
+\qquad
+d_j[t] = d_j^{\mathrm{raw}}[t] + K_D\bigl(d_j^{\mathrm{raw}}[t] - \bar{d}_j[t-1]\bigr),
+\qquad
+\bar{d}_j[t] = 0.5\, \bar{d}_j[t-1] + 0.5\, d_j^{\mathrm{raw}}[t].
+$$
+
+Because $a_j > 0$ by construction (and is presently locked at $a_j = 1$), $a_j$ cannot reach $0$; the $10^{-12}$ floor in code is strictly a defensive numerical guard. Together with the proportional and integral terms at the synapses (Section 3), this completes the full Proportional–Integral–Derivative (PID) control loop.
 
 ### Properties & open limitations
 
@@ -303,15 +311,14 @@ Experiments in this repository compose networks from four reusable structural mo
 
 ### V1-style unshared microcolumns (CNN-like local wiring)
 
-- **2D Cartesian locality without weight sharing:** Each spatial patch hosts a bank of unshared oriented-line microcolumns (inspired by Hubel & Wiesel simple cells and local convolutional receptive fields [[18](#references)], generalized without sliding weight sharing). Multi-channel spatial inputs are **pixel-interleaved** rather than block-concatenated so every local microcolumn samples all channels at each pixel.
-- **Direct per-neuron predictive subtraction ($L\_{\mathrm{fb}}$):** Following Rao & Ballard predictive coding [[19](#references)], top-down predictions $\hat{x}[t]$ directly inhibit every input neuron ($e[t] = x[t] - \hat{x}[t]$) via a fixed 1-to-1 comparator, exposing non-negative onset ($\mathrm{ReLU}(e[t])$) and over-prediction ($\mathrm{ReLU}(-e[t])$) residuals.
-- **Discrete-time opponent temporal-difference feedback ($L_0$):** Paired ON/OFF column neurons combine current sensory input $x[t]$ with a one-step delayed column feedback state $f[t-1]$ of opposite sign, producing motion onset and offset transients without hardcoded frame subtraction:
+- **2D Cartesian locality without weight sharing:** Each spatial patch hosts a bank of unshared oriented-line microcolumns (inspired by Hubel & Wiesel simple cells and local convolutional receptive fields [[18](#references)], generalized without sliding weight sharing). Multi-channel spatial inputs are **pixel-interleaved** (`[L0_on, L0_off]` per pixel) rather than block-concatenated so every local microcolumn samples both ON and OFF polarities at each pixel.
+- **Discrete-time opponent temporal-difference feedback ($L_0$):** Paired `ON`/`OFF` column neurons combine current sensory input $x[t]$ with a one-step delayed column feedback state $f[t-1]$ of opposite sign, producing motion onset (`Δx⁺`) and offset (`Δx⁻`) transients without hardcoded frame subtraction and suppressing static walls cleanly before entering `V1_1`:
   $$
   u_{2k}[t] = \sum_{i \in \mathcal{E}_{\mathrm{sens}}} q_{i,2k}[t] - q_{\mathrm{fb},2k}[t],
   \qquad
   u_{2k+1}[t] = q_{\mathrm{fb},2k+1}[t] - \sum_{i \in \mathcal{E}_{\mathrm{sens}}} q_{i,2k+1}[t],
   $$
-  with $f_k[t]$ driven by uninhibited sensory activation normalized by calibrated feedback weight to prevent period-2 oscillation.
+  with $f_k[t]$ driven by uninhibited sensory activation normalized by calibrated feedback weight to prevent period-2 oscillation. (For standalone differential hierarchies such as predictive moving-dot experiments, [`experiments/common/`](experiments/common/) also provides a pairwise `TwoInputComparatorLayer`.)
 
 ### Cerebellar / MPC-style expansion–bottleneck & sensorimotor bridges
 
@@ -325,7 +332,7 @@ Experiments in this repository compose networks from four reusable structural mo
   $$
   Isolated active neurons keep $100\%$ of their drive ($g_j^{\mathrm{lat}} = 0$), weaker co-active neighbors are smoothly hyperpolarized below threshold, and every layer in the model obeys the exact same Eq. 3.1 conductance equation. Because $\gamma$ is currently fixed (non-plastic) and evaluated in a single depth-1 pass over pre-lateral neighbor outputs $\bar{y}_{\mathcal{N}(j)}$ without sideways credit propagation, lateral inhibition does not introduce an algebraic loop or cyclic backward updates. A future direction is homeostatic inhibitory plasticity—using each neuron's BCM sliding-threshold state ($F_j$ vs. $S_j$) to drive a per-neuron $\gamma_j$ up on hot patches and down on quiet ones—though this is not currently needed because fan-in calibration and BCM homeostasis keep feedforward conductance stable near $\sim 1$ ($\approx g_L$) at these layers.
 - **Proximally connected sensorimotor bridge ($L\_{\mathrm{sm}}$):** Inspired by primate parietal / smooth-pursuit (`FEF_sem`) visuomotor transforms, $L_{\mathrm{sm}}$ bridges cortical visual features (`V1_3`) to motor coordinates using broader proximal locality than V1 (either a 2D retinotopic sheet or a 1D effector-axis strip with full-depth, axis-proximal receptive fields and Eq. 3.1 lateral `GABA_A` competition). Its output sign is inhibitory ($-1$) when driving a tonic motor nucleus directly, or excitatory / paired ($\pm 1$) when feeding a cerebellum.
-- **Granule expansion ($L_g$), Golgi feedback & Purkinje bottleneck ($L_p$):** In cerebellar MPC mode, $L_g$, next-state readout (`lg_pred`), and $L_p$ preserve **2D retinotopic Gaussian connectivity** ($\sigma = 0.25$ across 2D sheets; naturally uniform along $y$ when fed by 1D $L_{\mathrm{sm}}$). $L_g$ expands sensorimotor features and motor efference copy (`ZOH` $L_{\mathrm{motor}}[t-1]$) into a sparse high-dimensional representation trained densely every frame (`lg_pred`), with optional **delayed local Golgi-cell `GABA_A` feedback** (`--use-golgi`, $8\times 8$ local neighborhood pool $\to \sim 4$ glomeruli per granule cell) providing spatiotemporal divisive contrast inside Eq. 3.1. Compressed, 100% inhibitory Purkinje cells ($L_p$) apply lateral basket-cell `GABA_A` conductance before driving motor output [[12](#references)].
+- **Granule expansion ($L_g$), Golgi feedback & Purkinje bottleneck ($L_p$):** In cerebellar MPC mode, $L_g$, next-state readout (`lg_pred`), and $L_p$ preserve **2D topographic Gaussian connectivity** ($\sigma = 0.25$ across 2D sheets; naturally uniform along $y$ when fed by 1D $L_{\mathrm{sm}}$). $L_g$ expands sensorimotor features and motor efference copy (`ZOH` $L_{\mathrm{motor}}[t-1]$) into a sparse high-dimensional representation trained densely every frame (`lg_pred`), with optional **delayed local Golgi-cell `GABA_A` feedback** (`--use-golgi`, $8\times 8$ local neighborhood pool $\to \sim 4$ glomeruli per granule cell) providing spatiotemporal divisive contrast inside Eq. 3.1. Compressed, 100% inhibitory Purkinje cells ($L_p$) apply lateral basket-cell `GABA_A` conductance before driving motor output [[12](#references)].
 
 ### Tonic pacemaker neurons
 
@@ -340,29 +347,29 @@ Experiments in this repository compose networks from four reusable structural mo
 ### Conceptual system flow
 
 ```
-Sensory Frame x[t] ──▶ (+)◀──(-)── Top-down prediction x̂[t]   [L_fb direct subtraction]
-                        │
-                        ▼  L_0 opponent motion transients + residual e[t]
-                 V1_1 Microcolumns (unshared oriented local patches, pixel-interleaved)
-                        │
-                        ▼  local 2D or global visual integration
-                      V1_2 (fan-in-scaled homeostasis)
-                        │
-                        ▼  1-to-1 V1_2[j]  ◀── ZOH L_motor[t-1] (efference copy)
-                      V1_3 (minicolumn lateral GABA_A conductance)
-                        │
-                        ├──▶ v1_pred ──▶ paired [Δx̂⁺, Δx̂⁻] next-frame residual
-                        │
-                        ▼  (proximal connectivity, lateral GABA_A conductance)
-                      L_sm (2D sheet or 1D effector strip)
-                        │
+Sensory Frame x[t] ──▶ L_0 opponent temporal-difference ──▶ paired [Δx⁺, Δx⁻] (2ch pixel-interleaved)
+                                                              │
+                                                              ▼
+                  V1_1 Microcolumns (unshared oriented local patches over [L0_on, L0_off])
+                                                              │
+                                                              ▼  local 2D or global visual integration
+                        V1_2 (fan-in-scaled homeostasis)
+                                                              │
+                                                              ▼  1-to-1 V1_2[j]  ◀── ZOH L_motor[t-1] (efference copy)
+                        V1_3 (minicolumn lateral GABA_A conductance)
+                                                              │
+                                                              ├──▶ v1_pred ──▶ paired [Δx̂⁺, Δx̂⁻] (error vs. L_0 [Δx⁺, Δx⁻])
+                                                              │
+                                                              ▼  (proximal connectivity, lateral GABA_A conductance)
+                        L_sm (2D sheet or 1D effector strip)
+                                                              │
         ┌───────────────┴───────────────────────┐
         │ Direct mode (100% I)                  │ Cerebellar MPC mode (E / paired ±1)
         │                                       ▼
-        │                                     L_g (Retinotopic granule + optional Golgi GABA_A, predicts V1_3)
+        │                                     L_g (2D topographic granule + optional Golgi GABA_A, predicts V1_3)
         │                                       │
         │                                       ▼
-        │                                     L_p (100% I Purkinje, retinotopic 2D lateral GABA_A)
+        │                                     L_p (100% I Purkinje, 2D topographic lateral GABA_A)
         └───────────────┬───────────────────────┘
                         ▼
                  L_motor [Left, Right] (Tonic pacemaker u_rest = 1.0, θ = 0, bounded [0, 1])
@@ -386,7 +393,7 @@ Sensory Frame x[t] ──▶ (+)◀──(-)── Top-down prediction x̂[t]   
 
 - The model does not claim that cortex or cerebellum executes these tensor operations or literal signed integrals.
 - Fixed Dale's-law signs and synchronous discrete-time delayed feedback on $L_0$ are modeling abstractions, not biophysical membrane models.
-- **Single per-edge $b\_{ij}$ as an intentional architectural simplification:** Biologically, A-type $\mathrm{K}^+$ (Kv4.2) forward thresholding and NMDA $\mathrm{Mg}^{2+}$-unblock plasticity gating are distinct channels that are **monotonically co-regulated** (not strictly proportional) and operate at the level of a **dendritic branch / subunit** rather than per individual synapse [[22](#references), [23](#references)]. Because 3FP is an autoregressive neural network architecture rather than true biophysical membrane simulator, collapsing both gates into one per-edge scalar $b_{ij}$ is a deliberate simplicity trade-off.
+- **Single per-edge $b\_{ij}$ as an intentional architectural simplification:** Biologically, A-type $\mathrm{K}^+$ (Kv4.2) forward thresholding and NMDA $\mathrm{Mg}^{2+}$-unblock plasticity gating are distinct channels that are **monotonically co-regulated** (not strictly proportional) and operate at the level of a **dendritic branch / subunit** rather than per individual synapse [[22](#references), [23](#references)]. Because BILP is an autoregressive neural network architecture rather than true biophysical membrane simulator, collapsing both gates into one per-edge scalar $b_{ij}$ is a deliberate simplicity trade-off.
 - Next-frame pixel prediction is a controlled dense teaching signal for studying local credit assignment [[1](#references), [2](#references), [11](#references)], not a claim about the biological objective of the cerebellum.
 
 ---

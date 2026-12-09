@@ -1,15 +1,17 @@
 """2-layer plastic V1 + V1_3 efference copy + proximal sensorimotor bridge L_sm + optional cerebellar MPC Pong controller.
 
 Architectural mechanisms (no autograd):
-1. Direct per-neuron subtractive predictive feedback on every input neuron
-   (no artificial interleaved 2N residual neurons), plus pixel-local velocity
-   streak and off-transient temporal differences.
+1. Temporal-difference opponent front-end (L_0):
+   - OpponentFeedbackLayer L_0 produces paired pixel-interleaved [ON, OFF]
+     temporal-difference channels over sensory pixels, naturally suppressing
+     static walls without hardcoded frame subtraction.
 2. Cortical V1 pipeline:
    - V1_1: Unshared 5x5 oriented-line microcolumns across 8-16 orientations
-     reading pixel-interleaved [pos_res, neg_res, vel_trace, vel_off].
+     reading pixel-interleaved 2-channel [L0_on, L0_off].
    - V1_2: Pure local 2D cortical layer integrating V1_1 orientations (or global V22c).
    - V1_3: 1-to-1 sensorimotor correction layer ([V1_2[j], ZOH L_motor[t-1]])
-     predicting paired ON/OFF next-frame residuals via v1_pred.
+     predicting paired ON/OFF next-frame residuals via v1_pred, trained by
+     backward local plasticity replay against [ReLU(dx), ReLU(-dx)].
 3. Proximally connected Sensorimotor Bridge (L_sm) & Motor Control:
    - `L_sm` is a 2D retinotopic sheet (or 1D horizontal ground strip) with proximal
      (broader than V1, non-dense) receptive fields over V1_3 and lateral WTA.
@@ -39,7 +41,6 @@ from experiments.common.adaptive_correction import (
 from experiments.common.sparse_connections import (
     OpponentFeedbackLayer,
     SparseConnectionLayer,
-    TwoInputComparatorLayer,
     build_spatial_mask,
     count_coordinates,
     forward_sparse_layer,
@@ -197,7 +198,6 @@ class DirectFeedbackV1CerebellarPong:
         bias_integral_limit: float = 20.0,
         minimum_weight: float = 1e-4,
         maximum_weight: float = 1.0,
-        vel_trace_decay: float = 0.55,
         action_deadzone: float = 0.02,
         recurrent_granule: bool = False,
         use_golgi: bool = False,
@@ -220,9 +220,8 @@ class DirectFeedbackV1CerebellarPong:
         self.pixel_count = grid_size * grid_size
         self.v1_orientations = v1_orientations
         self.v1_size = self.pixel_count * v1_orientations
-        self.v1_1_source_size = (
-            4 * self.pixel_count
-        )  # [inhibited_pos, inhibited_neg, vel_trace, vel_off]
+        self.v1_1_channels = 2
+        self.v1_1_source_size = 2 * self.pixel_count
         self.v1_2_channels = v1_2_channels
         if v1_mask_mode not in ("lines", "random"):
             raise ValueError(f"Unsupported v1_mask_mode: {v1_mask_mode}")
@@ -286,7 +285,6 @@ class DirectFeedbackV1CerebellarPong:
         self.bias_proportional_gain = bias_proportional_gain
         self.minimum_weight = minimum_weight
         self.maximum_weight = maximum_weight
-        self.vel_trace_decay = vel_trace_decay
         self.action_deadzone = action_deadzone
         self.recurrent_granule = recurrent_granule
         self.use_golgi = bool(use_golgi)
@@ -303,14 +301,7 @@ class DirectFeedbackV1CerebellarPong:
 
         generator = torch.Generator().manual_seed(seed)
 
-        # 0. Sensory front-end comparator (Lfb) and temporal velocity (L0) layers
-        self.lfb = TwoInputComparatorLayer(
-            stream_size=self.pixel_count,
-            generator=generator,
-        )
-        self.lfb.weight.fill_(1.0)
-        self.lfb.bias.zero_()
-
+        # 0. Temporal opponent-difference front-end L_0 -> paired pixel-interleaved [L0_on, L0_off]
         self.l0 = OpponentFeedbackLayer(
             sensory_source_count=self.pixel_count,
             column_count=self.pixel_count,
@@ -321,7 +312,7 @@ class DirectFeedbackV1CerebellarPong:
         self.l0.bias.zero_()
         self.l0.balance_feedback()
 
-        # 1. V1_1: Unshared 5x5 oriented-line microcolumns over [pos, neg, vel_trace, vel_off]
+        # 1. V1_1: Unshared 5x5 oriented-line microcolumns over pixel-interleaved [L0_on, L0_off]
         self.v1 = SparseConnectionLayer(
             source_count=self.v1_1_source_size,
             target_count=self.v1_size,
@@ -342,10 +333,10 @@ class DirectFeedbackV1CerebellarPong:
         else:
             v1_base_mask = base_line_mask
         self.single_stream_line_edge_count = int(v1_base_mask.sum().item())
-        # Interleave the 4 microcolumn channels [pos, neg, vel_on, vel_off] per pixel
+        # Interleave the 2 L0 channels [L0_on, L0_off] per pixel
         v1_interleaved_mask = (
             v1_base_mask.unsqueeze(-1)
-            .expand(-1, -1, 4)
+            .expand(-1, -1, self.v1_1_channels)
             .reshape(self.v1_size, self.v1_1_source_size)
             .flatten()
         )
@@ -377,7 +368,7 @@ class DirectFeedbackV1CerebellarPong:
         gran_coords = count_coordinates(self.granule_size, 1)
         lp_coords = count_coordinates(self.purkinje_size, 1)
 
-        # 2. V1_2: Local 2D cortical or global V22c integration over V1_1 ONLY (pure visual)
+        # 2. V1_2: Local 2D cortical or global V22c integration over V1_1
         if self.v1_2_mode == "global":
             self.v1_2 = SparseConnectionLayer(
                 source_count=self.v1_size,
@@ -467,6 +458,7 @@ class DirectFeedbackV1CerebellarPong:
 
         self.v1_output_sign = _signs(self.v1_size)
         self.v1_2_output_sign = _signs(self.v1_2_size)
+        v1_2_src_sign = self.v1_output_sign
         v1_3_src_sign = torch.cat(
             [torch.ones(self.v1_2_size), torch.ones(self.motor_size)]
         )
@@ -724,7 +716,7 @@ class DirectFeedbackV1CerebellarPong:
             lg_src_sign = torch.cat(lg_src_sign_parts)
             self.layer_source_signs: list[Tensor | None] = [
                 None,
-                self.v1_output_sign,
+                v1_2_src_sign,
                 self.v1_2_output_sign,
                 lg_src_sign,
                 self.lg_output_sign,
@@ -787,7 +779,7 @@ class DirectFeedbackV1CerebellarPong:
             self.golgi_pool = torch.zeros(0, self.granule_size)
             self.layer_source_signs = [
                 None,
-                self.v1_output_sign,
+                v1_2_src_sign,
                 self.v1_2_output_sign,
                 v1_3_src_sign,
                 sm_src_sign,
@@ -849,8 +841,6 @@ class DirectFeedbackV1CerebellarPong:
         self.v1_pred_lr_scale = 4.0
         self.v1_2_lr_scale = 2.0
         self.prev_frame = torch.zeros(self.pixel_count)
-        self.prev_pred = torch.zeros(self.pixel_count)
-        self.vel_trace = torch.zeros(self.pixel_count)
         self.v1_1_source = torch.zeros(self.v1_1_source_size)
         self.v1_1_out = torch.zeros(self.v1_size)
         self.v1_2_state = torch.zeros(self.v1_2_size)
@@ -877,7 +867,6 @@ class DirectFeedbackV1CerebellarPong:
     def to(self, device: torch.device | str) -> DirectFeedbackV1CerebellarPong:
         dev = torch.device(device)
         self.device = dev
-        self.lfb.to(dev)
         self.l0.to(dev)
         for layer in self.layers:
             layer.to(dev)
@@ -915,8 +904,6 @@ class DirectFeedbackV1CerebellarPong:
         self._prev_drive = [d.to(dev) for d in self._prev_drive]
         self._vis_err_ema = self._vis_err_ema.to(dev)
         self.prev_frame = self.prev_frame.to(dev)
-        self.prev_pred = self.prev_pred.to(dev)
-        self.vel_trace = self.vel_trace.to(dev)
         self.v1_1_source = self.v1_1_source.to(dev)
         self.v1_1_out = self.v1_1_out.to(dev)
         self.v1_2_state = self.v1_2_state.to(dev)
@@ -943,8 +930,6 @@ class DirectFeedbackV1CerebellarPong:
     def reset_state(self) -> None:
         self.l0.reset_state()
         self.prev_frame = torch.zeros(self.pixel_count, device=self.device)
-        self.prev_pred = torch.zeros(self.pixel_count, device=self.device)
-        self.vel_trace = torch.zeros(self.pixel_count, device=self.device)
         self.v1_1_source = torch.zeros(self.v1_1_source_size, device=self.device)
         self.v1_1_out = torch.zeros(self.v1_size, device=self.device)
         self.v1_2_state = torch.zeros(self.v1_2_size, device=self.device)
@@ -1088,7 +1073,7 @@ class DirectFeedbackV1CerebellarPong:
         prev_lp = self.prev_purkinje_lp.clone()
         prev_val = self.prev_value_out.clone()
 
-        # 1. V1_3 predicts paired ON/OFF residual [Δx^+, Δx^-] -> Δx_hat = Δx^+ - Δx^-
+        # 1. V1_3 predicts paired ON/OFF residual [Δx^+, Δx^-] -> Δx_hat = Δx^+ - Δx^- (for MSE eval & replay error)
         v1_pred_out = self._forward_sparse_layer(2, prev_v1_3_s)
         pred_pairs = v1_pred_out.view(self.pixel_count, 2)
         predicted_delta = pred_pairs[:, 0] - pred_pairs[:, 1]
@@ -1103,18 +1088,7 @@ class DirectFeedbackV1CerebellarPong:
             if had_prev
             else torch.zeros_like(frame_flat)
         )
-        damped_fb = (
-            0.5 * self.prev_pred + 0.5 * predicted_input
-            if had_prev
-            else frame_flat.clone()
-        )
-        lfb_out, _ = self.lfb.forward(frame_flat, damped_fb)
-        lfb_pairs = lfb_out.view(self.pixel_count, 2)
-        inhibited_input_pos = lfb_pairs[:, 0]
-        inhibited_input_neg = lfb_pairs[:, 1]
-        self.prev_pred = damped_fb.detach()
-
-        # 2. OpponentFeedbackLayer L0 temporal velocity on sensory pixels
+        # 2. OpponentFeedbackLayer L0 temporal velocity on sensory pixels -> pixel-interleaved [L0_on, L0_off]
         if not self._has_prev_step:
             source_0_init = torch.cat([frame_flat, self.l0.previous_feedback])
             self.l0.previous_feedback = self.l0.uninhibited_sensory_drive(
@@ -1122,7 +1096,6 @@ class DirectFeedbackV1CerebellarPong:
             ).clone()
             vel_pos = torch.zeros_like(frame_flat)
             vel_off = torch.zeros_like(frame_flat)
-            vel_trace = torch.zeros_like(frame_flat)
         else:
             source_0 = torch.cat([frame_flat, self.l0.previous_feedback])
             l0_out, _ = self.l0.forward(source_0)
@@ -1132,16 +1105,11 @@ class DirectFeedbackV1CerebellarPong:
             l0_pairs = l0_out.view(self.pixel_count, 2)
             vel_pos = l0_pairs[:, 0]
             vel_off = l0_pairs[:, 1]
-            vel_trace = self.vel_trace_decay * self.vel_trace + vel_pos
 
-        # 3. Cortical V1: pixel-interleaved [pos_res, neg_res, vel_trace, vel_off] -> V1_1 -> V1_2 -> V1_3
-        v1_pos_err = torch.relu(inhibited_input_pos - 0.12)
-        v1_neg_err = torch.relu(inhibited_input_neg - 0.12)
-        v1_pos_clean = torch.maximum(vel_pos, v1_pos_err)
-        v1_neg_clean = torch.maximum(vel_off, v1_neg_err)
-        v1_1_source = torch.stack(
-            [v1_pos_clean, v1_neg_clean, vel_trace, vel_off], dim=1
-        ).flatten()
+        inhibited_input_pos = vel_pos
+        v1_1_source = torch.stack([vel_pos, vel_off], dim=1).flatten()
+
+        # 3. Cortical V1: V1_1 -> V1_2 -> V1_3
         v1_1_out = self._forward_sparse_layer(0, v1_1_source)
         v1_2_state = self._forward_sparse_layer(1, v1_1_out)
         v1_3_source = torch.cat([v1_2_state, self.prev_motor])
@@ -1192,7 +1160,6 @@ class DirectFeedbackV1CerebellarPong:
 
         prev_m = self.prev_motor.clone()
         self.prev_frame = frame_flat
-        self.vel_trace = vel_trace
         self.v1_1_source = v1_1_source
         self.v1_1_out = v1_1_out
         self.v1_2_state = v1_2_state
@@ -1421,13 +1388,14 @@ class DirectFeedbackV1CerebellarPong:
                 learning_rate_scale=2.0,
             )
             delta_v1_2 = delta_v1_3_source[: self.v1_2_size]
-            delta_v1_1 = self._backout_layer(
+            delta_v1_2_src = self._backout_layer(
                 1,
                 record.prev_v1_1_out,
                 record.prev_v1_2_state,
                 delta_v1_2,
                 learning_rate_scale=self.v1_2_lr_scale,
             )
+            delta_v1_1 = delta_v1_2_src[: self.v1_size]
             self._backout_layer(
                 0,
                 record.prev_v1_1_source,
@@ -1694,17 +1662,13 @@ class DirectFeedbackV1CerebellarPong:
         self.l0.reset_state()
         s0_init = torch.cat([sample_frames[0], self.l0.previous_feedback])
         self.l0.previous_feedback = self.l0.uninhibited_sensory_drive(s0_init).clone()
-        v_tr = torch.zeros_like(sample_frames[0])
         for f in sample_frames:
             s0 = torch.cat([f, self.l0.previous_feedback])
             l0_out, _ = self.l0.forward(s0)
             self.l0.previous_feedback = self.l0.uninhibited_sensory_drive(s0).clone()
             l0_pairs = l0_out.view(self.pixel_count, 2)
-            v_pos = l0_pairs[:, 0]
-            v_off = l0_pairs[:, 1]
-            v_tr = self.vel_trace_decay * v_tr + v_pos
             v1_src_list.append(
-                torch.stack([v_pos, v_off, v_tr, v_off], dim=1).flatten()
+                torch.stack([l0_pairs[:, 0], l0_pairs[:, 1]], dim=1).flatten()
             )
         v1_sources = torch.stack(v1_src_list)
 
@@ -1714,6 +1678,16 @@ class DirectFeedbackV1CerebellarPong:
         self.ais_threshold[0].zero_()
         v1_1_outs = torch.stack([self._forward_sparse_layer(0, s) for s in v1_sources])
         self._calibrate_bcm_state(0, v1_1_outs)
+
+        tonic_mot = torch.full(
+            (v1_1_outs.shape[0], self.motor_size), 0.5, device=self.device
+        )
+        is_v1_3_v2 = self.v1_3.source_index < self.v1_2_size
+        self.v1_3.weight[is_v1_3_v2] = 1.0
+        self.v1_3.bias[is_v1_3_v2] = 0.0
+        self.v1_3.weight[~is_v1_3_v2] = 0.02
+        self.v1_3.bias[~is_v1_3_v2] = 0.025
+        self.ais_threshold[self.v1_3_idx].zero_()
 
         # Calibrate pure-visual local or global V1_2
         self.v1_2.bias.copy_(self.v1_2.weight * 0.05)
@@ -1737,15 +1711,6 @@ class DirectFeedbackV1CerebellarPong:
         self._calibrate_bcm_state(1, v1_2_outs)
 
         # Calibrate V1_3 1-to-1 sensorimotor correction layer
-        tonic_mot = torch.full(
-            (sample_frames.shape[0], self.motor_size), 0.5, device=self.device
-        )
-        is_v1_3_v2 = self.v1_3.source_index < self.v1_2_size
-        self.v1_3.weight[is_v1_3_v2] = 1.0
-        self.v1_3.bias[is_v1_3_v2] = 0.0
-        self.v1_3.weight[~is_v1_3_v2] = 0.02
-        self.v1_3.bias[~is_v1_3_v2] = 0.025
-        self.ais_threshold[self.v1_3_idx].zero_()
         v1_3_samples = torch.cat([v1_2_outs, tonic_mot], dim=1)
         v1_3_outs = torch.stack(
             [self._forward_sparse_layer(self.v1_3_idx, s) for s in v1_3_samples]
@@ -1779,14 +1744,12 @@ class DirectFeedbackV1CerebellarPong:
 
         if self.use_cerebellum:
             zero_lg = (
-                torch.zeros(
-                    sample_frames.shape[0], self.granule_size, device=self.device
-                )
+                torch.zeros(v1_1_outs.shape[0], self.granule_size, device=self.device)
                 if self.recurrent_granule
                 else None
             )
             zero_golgi = (
-                torch.zeros(sample_frames.shape[0], self.golgi_size, device=self.device)
+                torch.zeros(v1_1_outs.shape[0], self.golgi_size, device=self.device)
                 if self.use_golgi
                 else None
             )
@@ -1930,7 +1893,6 @@ class DirectFeedbackV1CerebellarPong:
                 "bias_integral_limit": self.bias_controllers[0].integral_limit,
                 "minimum_weight": self.minimum_weight,
                 "maximum_weight": self.maximum_weight,
-                "vel_trace_decay": self.vel_trace_decay,
                 "action_deadzone": self.action_deadzone,
                 "recurrent_granule": self.recurrent_granule,
                 "use_golgi": self.use_golgi,
@@ -1992,7 +1954,13 @@ class DirectFeedbackV1CerebellarPong:
         cfg = {
             k: v
             for k, v in data["config"].items()
-            if k not in ("lock_inhibitory_bias", "conductance_mode")
+            if k
+            not in (
+                "lock_inhibitory_bias",
+                "conductance_mode",
+                "vel_trace_decay",
+                "feedback_mode",
+            )
         }
         model = cls(**cfg).to(device)
         for layer, saved in zip(model.layers, data["layers"]):

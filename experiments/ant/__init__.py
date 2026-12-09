@@ -1,1 +1,1 @@
-"""Parietal-cerebellar 3FP control experiments for MuJoCo Ant."""
+"""Parietal-cerebellar BILP control experiments for MuJoCo Ant."""

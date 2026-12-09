@@ -1,4 +1,4 @@
-"""Unit and integration tests for Ant-v5 Parietal-Cerebellar 3FP controller."""
+"""Unit and integration tests for Ant-v5 Parietal-Cerebellar BILP controller."""
 
 from __future__ import annotations
 

@@ -106,8 +106,8 @@ def test_v1_microcolumn_line_masks_are_local_and_unshared() -> None:
 
     model = DirectFeedbackV1CerebellarPong(grid_size=16, v1_orientations=8, seed=3)
     assert model.v1.target_count == 16 * 16 * 8
-    assert model.v1.source_count == 4 * 16 * 16
-    assert model.v1.edge_count == 4 * int(mask.sum().item())
+    assert model.v1.source_count == 2 * 16 * 16
+    assert model.v1.edge_count == 2 * int(mask.sum().item())
 
     random_model = DirectFeedbackV1CerebellarPong(
         grid_size=16, v1_orientations=8, v1_mask_mode="random", seed=3

@@ -1,4 +1,4 @@
-"""Parietal-cerebellar 3FP network for MuJoCo Ant-v5 proprioceptive control."""
+"""Parietal-cerebellar BILP network for MuJoCo Ant-v5 proprioceptive control."""
 
 from __future__ import annotations
 
@@ -71,7 +71,7 @@ def _paired_from_signed(vec: Tensor) -> Tensor:
 
 
 class ParietalCerebellarAnt:
-    """Local 3FP circuit: Somatotopic/Parietal cortex -> Cerebellum -> Tonic Antagonists."""
+    """Local BILP circuit: Somatotopic/Parietal cortex -> Cerebellum -> Tonic Antagonists."""
 
     def __init__(
         self,

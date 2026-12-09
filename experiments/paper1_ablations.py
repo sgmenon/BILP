@@ -1424,7 +1424,7 @@ def run_section_moving_dot(out_dir: Path, *, seeds: int, observations: int) -> N
     json_path = out_dir / "moving_dot.json"
     data = _load_section_json(json_path)
     specs: list[tuple[str, str, dict[str, Any]]] = [
-        ("A1_full_3fp", "Full 3FP (cosine Kp, Ki>0, syn+AIS)", {}),
+        ("A1_full_3fp", "Full BILP (cosine Kp, Ki>0, syn+AIS)", {}),
         (
             "A2_frozen_hidden",
             "Frozen hidden layers (output-only)",
@@ -1510,7 +1510,7 @@ def run_section_deep(out_dir: Path, *, seeds: int, observations: int) -> None:
     specs: list[tuple[str, str, dict[str, Any]]] = [
         (
             "B1a_2L_conductance",
-            "2L Full 3FP (Eq. 3.1 conductance)",
+            "2L Full BILP (Eq. 3.1 conductance)",
             {"hidden_layer_count": 2},
         ),
         (
@@ -1520,7 +1520,7 @@ def run_section_deep(out_dir: Path, *, seeds: int, observations: int) -> None:
         ),
         (
             "B2a_3L_plasticity_replay",
-            "3L Full 3FP (conductance + Δw credit)",
+            "3L Full BILP (conductance + Δw credit)",
             {"hidden_layer_count": 3},
         ),
         (
@@ -1959,11 +1959,11 @@ def run_section_pong(
             data["variants"][vid] = {"desc": desc, "runs": runs}
             _save_section_json(json_path, data)
 
-    # 2. Final V58 Full 3FP + all controlled Pong ablations (8ch V1_2 / 2ch L_sm, 15k)
+    # 2. Final V59 Full BILP + all controlled Pong ablations (8ch V1_2 / 2ch L_sm, 15k)
     specs: list[tuple[str, str, dict[str, Any]]] = [
         (
             "C1_full_3fp",
-            "Full 3FP V58 (Eq. 3.1 conductance + lateral GABA_A gamma=1.0, GABA locked, ON/OFF, tonic, +Kd, DA Kp)",
+            "Full BILP V59 (2ch L0 [ON, OFF], Eq. 3.1 conductance + lateral GABA_A gamma=1.0, GABA locked, ON/OFF, tonic, +Kd, DA Kp)",
             {"wta_mode": "lateral_gaba"},
         ),
         (
@@ -2086,12 +2086,12 @@ def run_section_final_pong(
     observations: int,
     paddle_width: int = 3,
     seed_start: int = 42,
-    json_name: str = "final_v58.json",
-    variant_id: str = "D2_v58_40k",
+    json_name: str = "final_v59.json",
+    variant_id: str = "D2_v59_40k",
 ) -> None:
     json_path = out_dir / json_name
     data = _load_section_json(json_path)
-    desc = f"V58 Final (Unified Eq. 3.1 Lateral GABA_A gamma=1.0, 16ch V1_2, 2ch L_sm, PadW={paddle_width}, 100-ep eval)"
+    desc = f"V59 Final (2ch L0 [ON, OFF], Unified Eq. 3.1 Lateral GABA_A gamma=1.0, 16ch V1_2, 2ch L_sm, PadW={paddle_width}, 100-ep eval)"
     print(
         f"\n[Section D | PadW={paddle_width}] Running {variant_id} ({seeds} seeds starting at {seed_start} x {observations} steps): {desc}",
         flush=True,
@@ -2099,8 +2099,8 @@ def run_section_final_pong(
     runs = list(data.get("variants", {}).get(variant_id, {}).get("runs", []))
     for s_idx in range(seeds):
         seed = seed_start + s_idx
-        w_path = out_dir / f"v58_40k_seed{seed}.pt"
-        g_path = (out_dir / f"v58_40k_seed{seed}_180f.gif") if seed == 42 else None
+        w_path = out_dir / f"v59_40k_seed{seed}.pt"
+        g_path = (out_dir / f"v59_40k_seed{seed}_180f.gif") if seed == 42 else None
         res = _train_pong_variant(
             variant_id,
             seed=seed,
@@ -2162,13 +2162,12 @@ def compile_markdown(
         if k not in ordered_pong:
             ordered_pong[k] = v
     pong_data = ordered_pong
-    final_data = _load_section_json(out_dir / "final_pong.json").get("variants", {})
-    v58_data = _load_section_json(out_dir / "final_v58.json").get("variants", {})
+    v59_data = _load_section_json(out_dir / "final_v59.json").get("variants", {})
 
     lines: list[str] = [
         "# Paper 1 Controlled Ablation Suite & Multi-Seed Benchmark",
         "",
-        "Comprehensive multi-seed ablation study for Paper 1 (*Three-Factor Plasticity with Conductance Integration and Local Predictive Credit Assignment*), targeting *Biological Cybernetics*.",
+        "Comprehensive multi-seed ablation study for Paper 1 (*Three-Factor Plasticity with Conductance Integration and Local Predictive Credit Assignment*), targeting *Nature Machine Intelligence*.",
         "",
         "All ablation hooks are strictly isolated inside [`experiments/paper1_ablations.py`](experiments/paper1_ablations.py) so core network implementations (`experiments/moving_dot/deep.py`, `experiments/pong/network.py`, `experiments/common/`) remain free of conditional switches.",
         "",
@@ -2184,7 +2183,7 @@ def compile_markdown(
         f"# Section C: 16x16 Pong ablations + Online CNN V1 baseline (3 seeds x 15k steps, PadW={paddle_width})",
         f"python -m experiments.paper1_ablations --section pong --paddle-width {paddle_width} --seeds 3 --pong-obs 15000",
         "",
-        f"# Section D: Final V58 40k multi-seed benchmark (5 seeds x 40k steps, 100-ep eval, PadW={paddle_width})",
+        f"# Section D: Final V59 40k multi-seed benchmark (5 seeds x 40k steps, 100-ep eval, PadW={paddle_width})",
         f"python -m experiments.paper1_ablations --section final_pong --paddle-width {paddle_width} --seeds 5 --final-obs 40000",
         "",
         "# Recompile Markdown tables from saved JSONs",
@@ -2330,10 +2329,9 @@ def compile_markdown(
         [
             "",
             "> [!NOTE]",
-            "> **Why `C3_additive` and `C4_unlocked_gaba` improve 15k visual `IntMSE` yet hurt or threaten motor control:**",
-            "> - On WTA-bounded shallow visual layers (`V1_3 -> V1_pred`), Eq. 3.1 conductance divides updates by `g_L + sum(g_kj)`, slowing early weight growth; removing that shunting denominator (`C3_additive`) or letting positive `GABA_A` biases silence inhibitory edges (`C4_unlocked_gaba`) speeds up 15k `IntMSE` (`+57.5%` / `+57.4%` vs `+47.9%`), suggesting lateral softmax WTA already bounds visual drive.",
-            "> - Conversely, conductance shunting is **essential for deep un-WTA'd credit assignment** (Section B: additive collapses 2L `+73.2% -> +21.0%` and 3L `+35.3% -> +0.0%`) and **for the inhibitory-to-tonic motor head (`L_sm -> L_motor`)**, where additive integration drops Eval Hit Rate by **-27.0 pts** (`51.6% -> 24.7%`) and doubles `both>0.95` motor saturation (`3.6% -> 7.7%`). Adding stellate softmax to `L_motor` under additive integration (`C3b_additive_lmotor_softmax`) eliminates `both>0.95` (`0.0%`) but still leaves Eval Hit collapsed at **`25.1% ± 2.0%`** (**-26.6 pts**), showing that Eq. 3.1 conductance's reversal asymptote and self-limiting sensitivity `(E_I - u_j)/(g_L + sum g)` are specifically needed for tonic disinhibition learning. Similarly, locking `GABA_A` (`b_ij == 0`) prevents slow inhibitory bias creep (`l_motor.bias = 0.0000` vs `C4` seed 44 creeping to `0.0254` and dropping to `44.2%`).",
-            "> - For `+K_D = 0.25` (`C1_full_3fp` vs `C9_no_kd`), long-horizon 40k V54/V55/V56 Pong comparisons are also logged in [`EXPERIMENT_PONG_V1_CEREBELLAR.md`](EXPERIMENT_PONG_V1_CEREBELLAR.md).",
+            "> **Interpreting positive `IntMSE` deltas in motor-impaired/undamped cells (`C3`, `C3b`, `C4`, `C8`, `C9`) against the `V59` `C1_full_3fp` baseline (`+68.1% IntMSE` / `72.0% Eval Hit`):**",
+            "> - **`C3_additive` (`+1.8 pts IntMSE`, `-8.1 pts Hit`), `C3b_additive_lmotor_softmax` (`+2.0 pts IntMSE`, `-15.9 pts Hit`), `C4_unlocked_gaba` (`+2.9 pts IntMSE`, `-7.8 pts Hit`), & `C8_non_tonic_lmotor` (`+5.0 pts IntMSE`, `-47.7 pts Hit`):** Removing conductance shunting (`C3`/`C3b`), unlocking `GABA_A` biases (`C4`), or removing tonic `L_motor` baseline (`C8`) degrades or crashes closed-loop motor control (`63.9%` / `56.1%` / `64.1%` / `24.2%` vs `72.0%`, with `C3` co-saturating both motor outputs `10.6%` of steps), which eliminates paddle-induced ball bounces and leaves `V1` predicting simpler near-linear trajectories at `15k`. As Section B shows (`B1`, `B2`), conductance shunting is also mandatory for deep multi-layer credit assignment (`-52.2 pts` / `-35.3 pts`).",
+            "> - **`C9_no_kd` (`+2.6 pts IntMSE`, `-6.7 pts Train Hit`, `+0.2 pts Eval Hit`):** At the short `15k` horizon, disabling derivative damping (`K_D=0`) lowers online training hit rate (`51.4% ± 1.8%` vs `58.1% ± 3.2%`) while matching held-out Eval Hit (`72.2%` vs `72.0%`) and nudging `IntMSE` `+2.6 pts` (`+70.8%` vs `+68.1%`); long-horizon `40k` `K_D` comparisons are logged in [`EXPERIMENT_PONG_V1_CEREBELLAR.md`](EXPERIMENT_PONG_V1_CEREBELLAR.md).",
             "",
         ]
     )
@@ -2346,18 +2344,20 @@ def compile_markdown(
             f"## Section D — Final Long-Running Pong (`40,000` steps × 5 seeds, `16ch V1_2 / 2ch L_sm`, 100-ep top-spawn eval, `PadW={paddle_width}`)",
         ]
     )
-    v56_runs = final_data.get("D1_v56_40k", {}).get("runs", [])
-    if v56_runs:
+    raw_v59_runs = v59_data.get("D2_v59_40k", {}).get("runs", [])
+    v59_by_seed = {int(r["seed"]): r for r in raw_v59_runs}
+    v59_runs = [v59_by_seed[s] for s in sorted(v59_by_seed)]
+    if v59_runs:
         lines.extend(
             [
                 "",
-                "### `D1`: `V56` Masked-Softmax Baseline (`seeds = 42..46`, top-spawn `y in {2,3}`, `WallDamp=1`)",
+                f"### `D2`: `V59` Canonical 2-Channel `L_0` + Unified Eq. 3.1 Lateral `GABA_A` Conductance (`gamma=1.0`, zero `softmax`, `PadW={paddle_width}`, `seeds = 42..46`)",
                 "",
                 "| Seed | Train Hit % (`Hits/Misses`) | Peak Eval Hit % | 100-Ep Eval Hit % | `IntMSE %` | `IntRMS %` | `AbsIntErr` | `both>0.95` | Time (s) |",
                 "| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
             ]
         )
-        for r in v56_runs:
+        for r in v59_runs:
             seed_i = int(r["seed"])
             hm = f"{int(r.get('play_hits', 0))}/{int(r.get('play_misses', 0))}"
             lines.append(
@@ -2367,59 +2367,26 @@ def compile_markdown(
                 f"{r['abs_lat_err']:.2f} | {r['both_one_pct']:.1f}% | {r['runtime_s']:.1f} |"
             )
         lines.append(
-            f"| **Mean ± Std** | **{fmt_ms([r['train_hit_pct'] for r in v56_runs], '.1f', '%')}** | "
-            f"**{fmt_ms([r['peak_eval_hit_pct'] for r in v56_runs], '.1f', '%')}** | "
-            f"**{fmt_ms([r['eval_hit_pct'] for r in v56_runs], '.1f', '%')}** | "
-            f"**{fmt_ms([r['int_mse_gain_pct'] for r in v56_runs], '+.1f', '%')}** | "
-            f"**{fmt_ms([r['int_rms_gain_pct'] for r in v56_runs], '+.1f', '%')}** | "
-            f"{fmt_ms([r['abs_lat_err'] for r in v56_runs], '.2f')} | "
-            f"{fmt_ms([r['both_one_pct'] for r in v56_runs], '.1f', '%')} | "
-            f"{fmt_ms([r['runtime_s'] for r in v56_runs], '.1f')} |"
-        )
-
-    raw_v58_runs = v58_data.get("D2_v58_40k", {}).get("runs", [])
-    v58_by_seed = {int(r["seed"]): r for r in raw_v58_runs}
-    v58_runs = [v58_by_seed[s] for s in sorted(v58_by_seed)]
-    if v58_runs:
-        lines.extend(
-            [
-                "",
-                f"### `D2`: `V58` Unified Eq. 3.1 Lateral `GABA_A` Conductance (`gamma=1.0`, zero `softmax`, `PadW={paddle_width}`, `seeds = 42..46`)",
-                "",
-                "| Seed | Train Hit % (`Hits/Misses`) | Peak Eval Hit % | 100-Ep Eval Hit % | `IntMSE %` | `IntRMS %` | `AbsIntErr` | `both>0.95` | Time (s) |",
-                "| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
-            ]
-        )
-        for r in v58_runs:
-            seed_i = int(r["seed"])
-            hm = f"{int(r.get('play_hits', 0))}/{int(r.get('play_misses', 0))}"
-            lines.append(
-                f"| `{seed_i}` | {r['train_hit_pct']:.1f}% ({hm}) | "
-                f"{r['peak_eval_hit_pct']:.1f}% | **{r['eval_hit_pct']:.1f}%** | "
-                f"{r['int_mse_gain_pct']:+.1f}% | {r['int_rms_gain_pct']:+.1f}% | "
-                f"{r['abs_lat_err']:.2f} | {r['both_one_pct']:.1f}% | {r['runtime_s']:.1f} |"
-            )
-        lines.append(
-            f"| **Mean ± Std** | **{fmt_ms([r['train_hit_pct'] for r in v58_runs], '.1f', '%')}** | "
-            f"**{fmt_ms([r['peak_eval_hit_pct'] for r in v58_runs], '.1f', '%')}** | "
-            f"**{fmt_ms([r['eval_hit_pct'] for r in v58_runs], '.1f', '%')}** | "
-            f"**{fmt_ms([r['int_mse_gain_pct'] for r in v58_runs], '+.1f', '%')}** | "
-            f"**{fmt_ms([r['int_rms_gain_pct'] for r in v58_runs], '+.1f', '%')}** | "
-            f"{fmt_ms([r['abs_lat_err'] for r in v58_runs], '.2f')} | "
-            f"{fmt_ms([r['both_one_pct'] for r in v58_runs], '.1f', '%')} | "
-            f"{fmt_ms([r['runtime_s'] for r in v58_runs], '.1f')} |"
+            f"| **Mean ± Std** | **{fmt_ms([r['train_hit_pct'] for r in v59_runs], '.1f', '%')}** | "
+            f"**{fmt_ms([r['peak_eval_hit_pct'] for r in v59_runs], '.1f', '%')}** | "
+            f"**{fmt_ms([r['eval_hit_pct'] for r in v59_runs], '.1f', '%')}** | "
+            f"**{fmt_ms([r['int_mse_gain_pct'] for r in v59_runs], '+.1f', '%')}** | "
+            f"**{fmt_ms([r['int_rms_gain_pct'] for r in v59_runs], '+.1f', '%')}** | "
+            f"{fmt_ms([r['abs_lat_err'] for r in v59_runs], '.2f')} | "
+            f"{fmt_ms([r['both_one_pct'] for r in v59_runs], '.1f', '%')} | "
+            f"{fmt_ms([r['runtime_s'] for r in v59_runs], '.1f')} |"
         )
 
     lines.extend(
         [
             "",
-            "### Reproduction CLI for Final 40k Model (`V58`, Unified Lateral `GABA_A`)",
+            "### Reproduction CLI for Final 40k Model (`V59`, Canonical 2-Ch `L_0` + Unified Lateral `GABA_A`)",
             "",
             "```bash",
             "python -m experiments.pong.train_pong \\",
             "  --observations 40000 --eval-interval 2000 --eval-episodes 24 \\",
             f"  --v1-2-channels 16 --sm-channels 2 --paddle-width {paddle_width} --seed 42 \\",
-            f"  --save-weights {out_dir}/v58_40k_seed42.pt",
+            f"  --save-weights {out_dir}/v59_40k_seed42.pt",
             "```",
             "",
             "---",
@@ -2428,11 +2395,11 @@ def compile_markdown(
             "",
             "1. **Sparse, Wide & Eligible Beats Dense & Unfiltered (`A2`, `A6`, `A7`):** Freezing hidden layers cuts Moving Dot `Pos Acc` by **-64.6 pts** (`91.7% -> 27.1%`). Matching total synapses in a dense narrow layer (`64 @ 100%` vs `256 @ 25%`) drops **-34.1 pts** (`57.6%`), and updating inactive edges without `q_ij > 0` gating drops **-15.1 pts** (`76.6%`) while halving active-edge sparsity (`7.4% -> 3.7%`).",
             "2. **Plasticity-Replay Unlocks Multi-Layer Credit Assignment (`B2a` vs `B2c`, `B2d`):** In 3-layer Moving Dot, using local synaptic plasticity requests (`Δw` proxy) maintains `53.1%` hidden activity and `+35.3%` MSE improvement, whereas naive `1/w` inverse replay kills **100.0%** of hidden neurons (`+0.0%` MSE) and frozen hidden layers stall at `+0.5%`.",
-            "3. **Excitatory Synaptic Bias Is Essential Under Closed-Loop Pong (`A5b` vs `C5`):** On simple `6×6` Moving Dot, removing `b_ij` increases active edges and helps (`+9.1 pts`); on `16×16` Pong, removing `b_ij` collapses Eval Hit Rate by **-38.0 pts** (`51.6% -> 13.6%`), doubles motor saturation (`7.0%`), and slows compute **2.0×** (`156.2s -> 313.4s`).",
-            "4. **Conductance Integration & Locked `GABA_A` Protect Deep Stacks and Tonic Motor Control (`B1`, `B2`, `C3`, `C4`, `C8`):** Additive integration collapses 2L/3L Moving Dot (`-52.2 pts` / `-35.3 pts`) and crashes Pong motor control by **-27.0 pts** (`51.6% -> 24.7%`, doubling `both>0.95` to `7.7%`). Removing tonic pacemaker rest (`u_rest = 1.0`, `GABA_A` disinhibition) on `L_motor` collapses Pong to random (**-37.7 pts**, `13.9%`).",
-            "5. **Pure Eq. 3.1 Lateral `GABA_A` Conductance Beats Masked-Softmax and Hard `argmax` WTA (`C7a–d`):** Across the 4 lateral-inhibition regimes on 15k Pong, removing inhibition hits `32.1%` Eval Hit (`+31.1%` `IntMSE`), legacy hard `argmax` reaches `43.0%` (`+38.1%` `IntMSE`), masked-softmax reaches `51.6%` (`+47.9%` `IntMSE`), and pure Eq. 3.1 hyperpolarizing lateral `GABA_A` conductance (`gamma=1.0`, zero `softmax`) surges to **`64.4% ± 6.8%`** Eval Hit (`+12.8 pts` over softmax) and **`+54.2% ± 2.7%`** `IntMSE` (`+6.3 pts`) with lower saturation (`2.9%`) and one unified equation across every layer.",
-            "6. **Rectified ON/OFF & Integral `K_I` Matter (`B3`, `C6`, `C11`):** Replacing per-channel rectified ON/OFF targets with net difference `[e, -e]` drops `-7.3 pts` MSE on 3L Moving Dot and `-13.8 pts` `IntMSE` / `-9.6 pts` Eval Hit on Pong. Zeroing `K_I` on Pong drops `-3.9 pts` `IntMSE` and `-4.0 pts` Eval Hit.",
-            "7. **Unshared 3FP V1 vs. Weight-Shared Backprop CNN (`C2` & Section D):** A 2,369-parameter weight-shared CNN (`~196×` spatial reuse) hits `+92.1%` `IntMSE` in `4.9s`; our unshared, sign-constrained, backprop-free V1 reaches **`+67.5% ± 4.2%`** `IntMSE` (`+43.1% ± 3.7%` `IntRMS`, up to **`+72.4%`**) under unified Eq. 3.1 lateral `GABA_A` (`V58` 40k) while driving **`61.7% ± 3.5%`** online Train Hit Rate (up to **`66.5%`**), **`61.4% ± 3.3%`** 100-episode held-out Eval Hit Rate (**`77.8%`** peak eval), vs. softmax `V56`'s `65.0% ± 6.8%` eval / `56.9% ± 5.7%` train.",
+            "3. **Excitatory Synaptic Bias Is Essential Under Closed-Loop Pong (`A5b` vs `C5`):** On simple `6×6` Moving Dot, removing `b_ij` increases active edges and helps (`+9.1 pts`); on `16×16` Pong (`V59`), removing `b_ij` collapses Eval Hit Rate by **-43.9 pts** (`72.0% -> 28.0%`), cuts `IntMSE` by **-22.5 pts** (`+68.1% -> +45.6%`), nearly doubles motor co-saturation (`2.9% -> 5.7%`), and slows compute **1.26×** (`171.6s -> 215.5s`).",
+            "4. **Conductance Integration, Locked `GABA_A`, & Tonic `L_motor` Protect Deep Stacks and Disinhibitory Control (`B1`, `B2`, `C3`, `C4`, `C8`):** Additive integration collapses 2L/3L Moving Dot (`-52.2 pts` / `-35.3 pts`) and degrades Pong Eval Hit by **-8.1 pts** (`72.0% -> 63.9%`, spiking `both>0.95` **3.7×** to `10.6%`; **-15.9 pts** to `56.1%` even with softmax on `L_motor` in `C3b`). Unlocking `GABA_A` biases (`C4`) drops Eval Hit **-7.8 pts** (`64.1% ± 7.8%`), and removing tonic pacemaker rest (`C8`) collapses Pong to random (**-47.7 pts**, `24.2%`).",
+            "5. **Pure Eq. 3.1 Lateral `GABA_A` Conductance Beats Masked-Softmax, Hard `argmax`, and Weak `γ=0.5` WTA (`C7a–d`):** Removing lateral inhibition (`C7c`) drops `-41.3 pts` `IntMSE` / `-37.3 pts` Hit (`34.7%`), halving `γ=0.5` (`C7d`) drops `-23.2 pts` `IntMSE` / `-24.5 pts` Hit (`47.5%`), hard `argmax` (`C7b`) drops `-17.3 pts` `IntMSE` / `-10.6 pts` Hit (`61.4%`), and legacy masked-softmax (`C7a`) drops `-6.8 pts` `IntMSE` (`+61.3%`) / `-0.4 pts` Hit (`71.6%`, `189.2s`), whereas unified Eq. 3.1 `V59` (`C1`, `γ=1.0`, zero `softmax`) achieves **`+68.1% ± 1.9%`** `IntMSE` and **`72.0% ± 6.4%`** Eval Hit (`171.6 ± 8.7s`).",
+            "6. **Rectified ON/OFF, Adaptive `K_P`, & Integral `K_I` Contributions (`B3`, `C6`, `C10`, `C11`):** Replacing per-channel rectified ON/OFF targets with net difference `[e, -e]` drops `-7.3 pts` MSE on 3L Moving Dot (`B3`) and **`-13.6 pts` `IntMSE` / `-6.5 pts` Hit** on Pong (`C6`: `+54.6% / 65.4%`). Switching to cosine `K_P` (`C10a`: `-2.2 pts` `IntMSE` / `-0.3 pts` Hit) or zeroing `K_I` (`C11`: `-1.3 pts` `IntMSE` / `-1.6 pts` Train Hit, `+3.2 pts` Eval Hit) trims `15k` visual prediction accuracy while `C10b_fixed_kp` remains within `-0.1 pts` `IntMSE` / `+0.4 pts` Hit at `15k`.",
+            "7. **Unshared BILP `V59` vs. Weight-Shared Backprop CNN (`C2` & Section D):** Weight-shared online CNNs (`~196×` spatial reuse) reach `+89.5%` (SGD) / `+94.2%` (Adam) `IntMSE`; our unshared, sign-constrained, backprop-free `V59` (`PadW=3`, pure 2-channel `L_0` `[ON, OFF]`) reaches **`+79.3% ± 0.6%`** `IntMSE` (**`+54.5% ± 0.7%`** `IntRMS`) over `40k` steps while solving the closed-loop task at **`70.7% ± 0.8%`** Train Hit Rate and **`70.9% ± 7.6%`** 100-episode held-out Eval Hit Rate (**`83.2% ± 7.3%`** peak mean, up to **`94.6%`**).",
             "",
         ]
     )
@@ -2464,7 +2431,7 @@ def main() -> None:
     parser.add_argument("--threads", type=int, default=1)
     parser.add_argument("--only", type=str, default=None)
     parser.add_argument("--pong-json", type=str, default="pong.json")
-    parser.add_argument("--final-json", type=str, default="final_v58.json")
+    parser.add_argument("--final-json", type=str, default="final_v59.json")
     parser.add_argument("--seed-start", type=int, default=42)
     parser.add_argument("--paddle-width", type=int, default=3)
     parser.add_argument("--skip-compile", action="store_true")
