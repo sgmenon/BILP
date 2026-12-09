@@ -177,6 +177,7 @@ class DirectFeedbackV1CerebellarPong:
         v1_2_size: int | None = None,
         v1_2_mode: str = "local",
         v1_mask_mode: str = "lines",
+        feedback_mode: Literal["l0_only_2ch", "l0_and_err"] = "l0_only_2ch",
         sm_side: int = 16,
         sm_channels: int = 1,
         sm_connectivity: float = 0.08,
@@ -220,8 +221,11 @@ class DirectFeedbackV1CerebellarPong:
         self.pixel_count = grid_size * grid_size
         self.v1_orientations = v1_orientations
         self.v1_size = self.pixel_count * v1_orientations
-        self.v1_1_channels = 2
-        self.v1_1_source_size = 2 * self.pixel_count
+        if feedback_mode not in ("l0_only_2ch", "l0_and_err"):
+            raise ValueError(f"Unsupported feedback_mode: {feedback_mode}")
+        self.feedback_mode = feedback_mode
+        self.v1_1_channels = 6 if self.feedback_mode == "l0_and_err" else 2
+        self.v1_1_source_size = self.v1_1_channels * self.pixel_count
         self.v1_2_channels = v1_2_channels
         if v1_mask_mode not in ("lines", "random"):
             raise ValueError(f"Unsupported v1_mask_mode: {v1_mask_mode}")
@@ -1107,7 +1111,18 @@ class DirectFeedbackV1CerebellarPong:
             vel_off = l0_pairs[:, 1]
 
         inhibited_input_pos = vel_pos
-        v1_1_source = torch.stack([vel_pos, vel_off], dim=1).flatten()
+        if self.feedback_mode == "l0_and_err":
+            pred_on = pred_pairs[:, 0] if had_prev else torch.zeros_like(vel_pos)
+            pred_off = pred_pairs[:, 1] if had_prev else torch.zeros_like(vel_off)
+            on_under = torch.relu(vel_pos - pred_on)
+            on_over = torch.relu(pred_on - vel_pos)
+            off_under = torch.relu(vel_off - pred_off)
+            off_over = torch.relu(pred_off - vel_off)
+            v1_1_source = torch.stack(
+                [vel_pos, vel_off, on_under, on_over, off_under, off_over], dim=1
+            ).flatten()
+        else:
+            v1_1_source = torch.stack([vel_pos, vel_off], dim=1).flatten()
 
         # 3. Cortical V1: V1_1 -> V1_2 -> V1_3
         v1_1_out = self._forward_sparse_layer(0, v1_1_source)
@@ -1667,9 +1682,25 @@ class DirectFeedbackV1CerebellarPong:
             l0_out, _ = self.l0.forward(s0)
             self.l0.previous_feedback = self.l0.uninhibited_sensory_drive(s0).clone()
             l0_pairs = l0_out.view(self.pixel_count, 2)
-            v1_src_list.append(
-                torch.stack([l0_pairs[:, 0], l0_pairs[:, 1]], dim=1).flatten()
-            )
+            if self.feedback_mode == "l0_and_err":
+                zero_ch = torch.zeros_like(l0_pairs[:, 0])
+                v1_src_list.append(
+                    torch.stack(
+                        [
+                            l0_pairs[:, 0],
+                            l0_pairs[:, 1],
+                            l0_pairs[:, 0],
+                            zero_ch,
+                            l0_pairs[:, 1],
+                            zero_ch,
+                        ],
+                        dim=1,
+                    ).flatten()
+                )
+            else:
+                v1_src_list.append(
+                    torch.stack([l0_pairs[:, 0], l0_pairs[:, 1]], dim=1).flatten()
+                )
         v1_sources = torch.stack(v1_src_list)
 
         # Calibrate V1_1 oriented microcolumns
@@ -1872,6 +1903,7 @@ class DirectFeedbackV1CerebellarPong:
                 "v1_2_size": self.v1_2_size,
                 "v1_2_mode": self.v1_2_mode,
                 "v1_mask_mode": self.v1_mask_mode,
+                "feedback_mode": self.feedback_mode,
                 "sm_side": self.sm_side,
                 "sm_channels": self.sm_channels,
                 "sm_connectivity": self.sm_connectivity,
@@ -1962,6 +1994,9 @@ class DirectFeedbackV1CerebellarPong:
                 "feedback_mode",
             )
         }
+        fb_mode = data["config"].get("feedback_mode", "l0_only_2ch")
+        if fb_mode in ("l0_only_2ch", "l0_and_err"):
+            cfg["feedback_mode"] = fb_mode
         model = cls(**cfg).to(device)
         for layer, saved in zip(model.layers, data["layers"]):
             layer.source_index = saved["source_index"].to(device)

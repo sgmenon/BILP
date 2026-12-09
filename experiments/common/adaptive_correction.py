@@ -460,42 +460,26 @@ def backout_sparse_layer(
         controller.advance_cycle()
 
     w_m = layer.weight[active_idx]
-    if eligibility_mode == "source":
-        final_pos = torch.arange(active_idx.numel(), device=source.device)
+    if neuron_dendritic_weight_gain is not None:
+        base_lr_m: Tensor | float = (
+            neuron_dendritic_weight_gain[tgt_idx_m] * learning_rate_scale
+        )
     else:
-        b_m_new = layer.bias[active_idx]
-        final_pos = torch.nonzero((w_m * src_m - b_m_new) > 0, as_tuple=False).squeeze(
-            -1
-        )
-
-    if final_pos.numel() > 0:
-        final_idx = active_idx[final_pos]
-        if neuron_dendritic_weight_gain is not None:
-            base_lr_f: Tensor | float = (
-                neuron_dendritic_weight_gain[tgt_idx_m[final_pos]] * learning_rate_scale
-            )
-        else:
-            base_lr_f = weight_learning_rate * learning_rate_scale
-        norm_f = norm_m[final_pos] if isinstance(norm_m, Tensor) else norm_m
-        req_upd = (
-            (base_lr_f / norm_f)
-            * sig_m[final_pos]
-            * drive_m[final_pos]
-            * src_m[final_pos]
-        )
-        w_f = w_m[final_pos].clone()
-        bounded_upd = torch.where(
-            (w_f >= maximum_weight) & (req_upd > 0),
-            torch.zeros_like(req_upd),
-            req_upd,
-        )
-        apply_soft_weight_update_(
-            w_f,
-            bounded_upd,
-            minimum_weight=minimum_weight,
-            maximum_weight=maximum_weight,
-        )
-        layer.weight[final_idx] = w_f
+        base_lr_m = weight_learning_rate * learning_rate_scale
+    req_upd = base_lr_m * norm_assigned_m * src_m
+    w_f = w_m.clone()
+    bounded_upd = torch.where(
+        (w_f >= maximum_weight) & (req_upd > 0),
+        torch.zeros_like(req_upd),
+        req_upd,
+    )
+    apply_soft_weight_update_(
+        w_f,
+        bounded_upd,
+        minimum_weight=minimum_weight,
+        maximum_weight=maximum_weight,
+    )
+    layer.weight[active_idx] = w_f
 
     if not compute_source_correction:
         return torch.zeros_like(source)
@@ -619,20 +603,15 @@ def _backout_sparse_layer_static(
     layer.bias.sub_(deltas).clamp_min_(0.0)
     layer.bias.masked_fill_(~exc_mask, 0.0)
 
-    final_active = (
-        recorded_active
-        if eligibility_mode == "source"
-        else ((layer.weight * src_at_edges - layer.bias) > 0) & recorded_active
-    )
     base_lr_g: Tensor | float = (
         layer.broadcast_from_target(neuron_dendritic_weight_gain * learning_rate_scale)
         if neuron_dendritic_weight_gain is not None
         else weight_learning_rate * learning_rate_scale
     )
     effective_lr_g = base_lr_g / norm_g
-    requested_weight_update = (
-        effective_lr_g * sign_g * drive_g * src_g * layer.as_target_grid(final_active)
-    ).view(-1)
+    requested_weight_update = (effective_lr_g * sign_g * drive_g * src_g * act_g).view(
+        -1
+    )
     bounded_weight_update = torch.where(
         (layer.weight >= maximum_weight) & (requested_weight_update > 0),
         torch.zeros_like(requested_weight_update),

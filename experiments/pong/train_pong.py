@@ -7,6 +7,7 @@ import math
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 import torch
 from torch import Tensor
@@ -423,6 +424,7 @@ def run_pong_experiment(
     v1_2_size: int | None = None,
     v1_2_mode: str = "local",
     v1_mask_mode: str = "lines",
+    feedback_mode: Literal["l0_only_2ch", "l0_and_err"] = "l0_only_2ch",
     sm_side: int = 16,
     sm_channels: int = 1,
     sm_connectivity: float = 0.08,
@@ -457,6 +459,7 @@ def run_pong_experiment(
         v1_2_size=v1_2_size,
         v1_2_mode=v1_2_mode,
         v1_mask_mode=v1_mask_mode,
+        feedback_mode=feedback_mode,
         sm_side=sm_side,
         sm_channels=sm_channels,
         sm_connectivity=sm_connectivity,
@@ -643,11 +646,11 @@ def run_pong_experiment(
         f"max={float(model.l_motor.bias.max().item()):.4f} | both>0.95={latest.both_one_pct:.1f}%"
     )
 
-    if save_weights is not None:
+    if save_weights:
         w_path = model.save(save_weights)
         print(f"Saved trained Pong model weights to: {w_path}")
 
-    if save_gif is not None:
+    if save_gif:
         gif_path = render_pong_gif(
             model,
             save_gif,
@@ -720,6 +723,13 @@ def main() -> None:
     parser.add_argument("--somatic-h-scale", type=float, default=0.5)
     parser.add_argument("--reversal-scale", type=float, default=2.0)
     parser.add_argument("--leak-conductance", type=float, default=1.0)
+    parser.add_argument(
+        "--feedback-mode",
+        type=str,
+        choices=("l0_only_2ch", "l0_and_err"),
+        default="l0_only_2ch",
+        help="V1_1 input stream: 2ch [L0_on, L0_off] or 6ch [L0_on, L0_off, paired pred errors]",
+    )
     parser.add_argument("--save-weights", type=str, default="artifacts/pong_model.pt")
     parser.add_argument("--save-gif", type=str, default="artifacts/pong_cerebellar.gif")
     args = parser.parse_args()
@@ -732,6 +742,7 @@ def main() -> None:
         v1_2_size=args.v1_2_size,
         v1_2_mode=args.v1_2_mode,
         v1_mask_mode=args.v1_mask_mode,
+        feedback_mode=args.feedback_mode,
         sm_side=args.sm_side,
         sm_channels=args.sm_channels,
         sm_connectivity=args.sm_connectivity,

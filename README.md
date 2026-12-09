@@ -17,10 +17,10 @@ A BILP network is a directed sparse graph of neurons:
 - **Non-negative signals & paired opponent channels:** Every neuron output is non-negative ($y_j \ge 0$), and every gated edge activation is non-negative ($g_{ij} \ge 0$). Any signed physical quantity—such as a frame prediction residual $\widehat{\Delta x} = \widehat{\Delta x}^+ - \widehat{\Delta x}^-$ or an opponent motor command—is represented by paired positive (`+ve`) and negative (`-ve`) channels rather than by negative neuron outputs.
 - **Local state separation:**
 
-| Owner                              | State Variables                                                                                                                                                                                                                  | Role                                                                                                                   |
-| :--------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :--------------------------------------------------------------------------------------------------------------------- |
-| **Per edge / synapse $(i \to j)$** | Weight $w_{ij} \in [w_{\min}, w_{\max}]$, edge bias $b_{ij} \ge 0$ ($b_{ij} \equiv 0$ if $s_i \le 0$), leaky integral $I_{ij} \in [-I_{\max}, I_{\max}]$                                                                         | Forward weight, excitatory gating bias (locked to $0$ on inhibitory edges), slow bias-memory trace                     |
-| **Per neuron $j$**                 | Output gain $a_j > 0$, baseline pre-activation $u_{\mathrm{rest},j}$, neuron bias/threshold $\theta_j$, fast/slow squared-activity EMAs $(F_j, S_j)$, adaptive proportional gains $(K_{P,w,j}, K_{P,b,j}, K_{P,\mathrm{AIS},j})$ | Output scaling, default resting output, neuron threshold, homeostatic activity target, shared learning-rate adaptation |
+| Owner                              | State Variables                                                                                                                                                                                            | Role                                                                                                                   |
+| :--------------------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :--------------------------------------------------------------------------------------------------------------------- |
+| **Per edge / synapse $(i \to j)$** | Weight $w_{ij} \in [w_{\min}, w_{\max}]$, edge bias $b_{ij} \ge 0$ ($b_{ij} \equiv 0$ if $s_i \le 0$), leaky integral $I_{ij} \in [-I_{\max}, I_{\max}]$                                                   | Forward weight, excitatory gating bias (locked to $0$ on inhibitory edges), slow bias-memory trace                     |
+| **Per neuron $j$**                 | Output gain $a_j > 0$, baseline pre-activation $u_{\mathrm{rest},j}$, neuron bias/threshold $\theta_j$, fast/slow squared-activity EMAs $(F_j, S_j)$, adaptive proportional gains $(K_{P,w,j}, K_{P,b,j})$ | Output scaling, default resting output, neuron threshold, homeostatic activity target, shared learning-rate adaptation |
 
 All shared primitives implementing these equations live in [`experiments/common/sparse_connections.py`](experiments/common/sparse_connections.py) and [`experiments/common/adaptive_correction.py`](experiments/common/adaptive_correction.py).
 
@@ -104,17 +104,31 @@ $$
 \Delta x_p^-[t] = \mathrm{ReLU}\bigl(-\Delta x_p[t]\bigr),
 $$
 
-which naturally suppress static background pixels and enter the first cortical layer (`V1_1`) directly as a pixel-interleaved 2-channel stream. At the terminal predictor (`v1_pred`), subtracting the network's top-down estimate $[\widehat{\Delta x}_p^+[t],\; \widehat{\Delta x}_p^-[t]]$ from those arriving peripheral `L_0` channels yields the signed per-channel teaching error,
+which naturally suppress static background pixels and enter the first cortical layer (`V1_1`) directly as a pixel-interleaved 2-channel stream. At the terminal predictor (`v1_pred`), subtracting the module's next-step output prediction $L_{\mathrm{out}}[t]$ (generated from the module's $t-1$ state as paired channels $[\widehat{\Delta x}_p^+[t],\; \widehat{\Delta x}_p^-[t]]$, with element $y_j[t] = L_{\mathrm{out},j}[t]$) from those arriving peripheral `L_0[t]` channels yields the signed per-channel teaching error,
 
 $$
-e_j[t] = y_j^\star[t] - y_j[t],
+e_j[t] = L_{0,j}[t] - L_{\mathrm{out},j}[t],
 \qquad
 \text{i.e., } \bigl[\Delta x_p^+[t] - \widehat{\Delta x}_p^+[t],\; \Delta x_p^-[t] - \widehat{\Delta x}_p^-[t]\bigr].
 $$
 
-Computing the discrepancy **per channel** (rather than collapsing $\widehat{\Delta x}_p^+ - \widehat{\Delta x}_p^-$ into a single net difference) eliminates the co-saturation nullspace where both channels saturate high ($\widehat{\Delta x}_p^+ = \widehat{\Delta x}_p^- \approx E_E$) with zero net error, and propagates local plasticity replay backward through `V1_3 -> V1_2 -> V1_1` without feeding noisy predicted frames back into early sensory channels.
+Unlike classical predictive-coding feedback loops that subtract $L_{\mathrm{out}}$ from $L_0$ before feeding the first layer [[19](#references)], canonical **V59** keeps `V1_1`'s sensory input as the clean 2-channel temporal-change stream $L_0[t]$ and uses $e_j[t]$ solely to drive synaptic plasticity. Subtracting predictions directly from sensory inputs drives forward currents toward zero as prediction accuracy improves (the vanishing-signal effect) and injects noisy early predictions back into `V1_1` (an opt-in 6-channel `[L0, err]` variant is also available via `--feedback-mode l0_and_err` and logged under `V59i` in [EXPERIMENT_PONG_V1_CEREBELLAR.md](EXPERIMENT_PONG_V1_CEREBELLAR.md)).
 
-Let $d_j[t]$ denote the resulting somatic drive correction at neuron $j$. For a terminal neuron with unit output gain ($a_j = 1$) and no derivative damping ($K_D = 0$), $d_j[t] = e_j[t]$ directly; Section 6 derives how hidden (presynaptic) neurons obtain their error $e_j[t]$ and how neuron $j$ maps $e_j[t] \to d_j[t]$ with output scaling and filtered derivative damping.
+Computing the discrepancy **per channel** (rather than collapsing $\widehat{\Delta x}_p^+ - \widehat{\Delta x}_p^-$ into a single net difference) eliminates the co-saturation nullspace where both channels saturate high ($\widehat{\Delta x}_p^+ = \widehat{\Delta x}_p^- \approx E_E$) with zero net error, propagating local plasticity replay backward through `V1_3 -> V1_2 -> V1_1`. Section 6 derives how hidden (presynaptic) neurons obtain their error signal $e_j[t]$.
+
+### Somatic drive conversion & filtered derivative damping (the D term of PID)
+
+Once postsynaptic neuron $j$ (terminal or hidden) has its signed error signal $e_j[t]$, it converts $e_j[t]$ from output space into somatic drive space by dividing by its positive output gain $a_j > 0$ and applies a neuron-owned filtered derivative term ($K_D \ge 0$, equivalent up to scale to subtracting a decayed history trace $\alpha\, \bar{d}_j[t-1]$) to damp overshoot while sharpening transient error impulses:
+
+$$
+d_j^{\mathrm{raw}}[t] = \frac{e_j[t]}{a_j},
+\qquad
+d_j[t] = d_j^{\mathrm{raw}}[t] + K_D\bigl(d_j^{\mathrm{raw}}[t] - \bar{d}_j[t-1]\bigr),
+\qquad
+\bar{d}_j[t] = 0.5\, \bar{d}_j[t-1] + 0.5\, d_j^{\mathrm{raw}}[t].
+$$
+
+Because $a_j > 0$ by construction (and is presently locked at $a_j = 1$), $a_j$ cannot reach $0$; the $10^{-12}$ floor in code is strictly a defensive numerical guard. Together with the proportional and integral terms at the synapses below, this completes the full Proportional–Integral–Derivative (PID) control loop.
 
 ### Per-synapse responsibility: driving-force sensitivity & NLMS normalization
 
@@ -162,19 +176,19 @@ $$
 
 ### Soft-bounded dendritic weight update
 
-After the bias step, only synapses that remain eligible ($m'_{ij}[t] = m_{ij}[t] \cdot \mathbb{1}[w_{ij} x_i[t] - b_{ij}^{\mathrm{new}} > 0]$) request a weight update (both excitatory NMDA and inhibitory $\mathrm{GABA}_A$ synapses remain plastic here):
+Using the same forward eligibility $m_{ij}[t]$ already captured in $c_{ij}[t]$, both excitatory NMDA and inhibitory $\mathrm{GABA}_A$ synapses compute a requested weight step:
 
 $$
-u_{ij}[t] = \frac{K_{P,w,j}[t]}{Z_j[t]}\, \sigma_{ij}[t]\, d_j[t]\, x_i[t]\, m'_{ij}[t].
+\mu_{ij}[t] = K_{P,w,j}[t]\, c_{ij}[t]\, x_i[t].
 $$
 
-Outward requests at the upper ceiling ($w_{ij} \ge w_{\max}$ with $u_{ij}[t] > 0$) are discarded. Remaining updates apply symmetrically soft-bounded multiplicative potentiation and depression so weights approach $w_{\min}$ and $w_{\max} = 1.0$ smoothly without crossing sign, dying irreversibly, or ratcheting upward under zero-mean noise:
+Outward requests at the upper ceiling ($w_{ij} \ge w_{\max}$ with $\mu_{ij}[t] > 0$) are discarded. Remaining updates apply symmetrically soft-bounded multiplicative potentiation and depression so weights approach $w_{\min}$ and $w_{\max} = 1.0$ smoothly without crossing sign, dying irreversibly, or ratcheting upward under zero-mean noise:
 
 $$
 w_{ij} \leftarrow
 \begin{cases}
-w_{\max} - (w_{\max} - w_{ij})\exp\left(-\dfrac{u_{ij}[t]}{w_{\max} - w_{ij}}\right), & u_{ij}[t] > 0, \\
-w_{ij}\exp\left(\dfrac{u_{ij}[t]}{w_{ij}}\right), & u_{ij}[t] < 0,
+w_{\max} - (w_{\max} - w_{ij})\exp\left(-\dfrac{\mu_{ij}[t]}{w_{\max} - w_{ij}}\right), & \mu_{ij}[t] > 0, \\
+w_{ij}\exp\left(\dfrac{\mu_{ij}[t]}{w_{ij}}\right), & \mu_{ij}[t] < 0,
 \end{cases}
 $$
 
@@ -200,34 +214,29 @@ $$
 S_j[t] \leftarrow \mathrm{clip}\left(S_j[t],\; 0.5\, S_{j,0},\; 2.0\, S_{j,0}\right).
 $$
 
-### Homeostatic AIS gain & fan-in-scaled threshold drift
+### Fan-in-scaled homeostatic threshold drift
 
-From $(F_j, S_j)$, neuron $j$ forms the dimensionless activity ratio $\rho_j$ and relative RMS deviation $\delta_{\mathrm{RMS},j}$:
+From $(F_j, S_j)$, neuron $j$ forms its clipped relative RMS activity deviation $\delta_{\mathrm{RMS},j}[t]$:
 
 $$
-\rho_j[t] = \sqrt{\frac{F_j[t] + \epsilon_A}{S_j[t] + \epsilon_A}},
-\qquad
 \delta_{\mathrm{RMS},j}[t] = \mathrm{clip}\left(\frac{\sqrt{F_j[t] + 10^{-6}} - \sqrt{S_j[t] + 10^{-6}}}{\sqrt{S_j[t] + 10^{-6}}},\; -1,\; \delta_{\max}\right).
 $$
 
-1. **Neuron AIS plasticity gain ($K\_{P,\mathrm{AIS},j}$):** Overactivity ($\rho_j > 1$) lowers $K_{P,\mathrm{AIS},j}$; underactivity ($\rho_j < 1$) raises it:
-   $$
-   K_{P,\mathrm{AIS},j}[t] = \mathrm{clip}\left(K_{P,\mathrm{AIS},j}[t-1] + \beta\, K_{P,b,0}\, (1 - \rho_j[t]),\; \mu_{\min} K_{P,b,0},\; \mu_{\max} K_{P,b,0}\right).
-   $$
-2. **Fan-in-scaled threshold regulation:** Rather than using arbitrary per-layer drift constants, threshold drift scales with the layer's mean fan-in $\overline{K}_{\mathrm{in}} = E / N_{\mathrm{target}}$:
-   - **Somatic AIS regulation** (applied to the single somatic threshold $\theta_j$, whose pre-activation fluctuations scale as $1/\sqrt{\overline{K}_{\mathrm{in}}}$ by the Central Limit Theorem):
-     $$
-     \theta_j \leftarrow \max\left(0,\; \theta_j + \frac{h_{\mathrm{som}}}{\sqrt{\overline{K}_{\mathrm{in}}}}\, K_{P,b,0}\, \delta_{\mathrm{RMS},j}[t]\right).
-     $$
-   - **Dendritic bias regulation** (applied across all $\overline{K}_{\mathrm{in}}$ excitatory incoming dendrites, with $b_{ij} \equiv 0$ preserved on inhibitory edges):
-     $$
-     b_{ij} \leftarrow \max\left(0,\; b_{ij} + \frac{1}{\overline{K}_{\mathrm{in}}}\, K_{P,b,0}\, \delta_{\mathrm{RMS},j}[t]\right) \cdot \mathbb{1}[s_i > 0].
-     $$
-     For inhibitory synapses ($s_i < 0$), $b_{ij}$ remains locked at $0$; in tonic motor nuclei driven purely by $\mathrm{GABA}_A$ inhibition, resting drive is governed smoothly by $u_{\mathrm{rest},j}$ and inhibitory weights $w_{ij}$.
+Rather than using arbitrary per-layer drift constants, homeostatic threshold drift scales with the layer's mean fan-in $\overline{K}_{\mathrm{in}} = E / N_{\mathrm{target}}$:
+
+- **Somatic AIS regulation** (applied to the single somatic threshold $\theta_j$, whose pre-activation fluctuations scale as $1/\sqrt{\overline{K}_{\mathrm{in}}}$ by the Central Limit Theorem):
+  $$
+  \theta_j \leftarrow \max\left(0,\; \theta_j + \frac{h_{\mathrm{som}}}{\sqrt{\overline{K}_{\mathrm{in}}}}\, K_{P,b,0}\, \delta_{\mathrm{RMS},j}[t]\right).
+  $$
+- **Dendritic bias regulation** (applied across all $\overline{K}_{\mathrm{in}}$ excitatory incoming dendrites, with $b_{ij} \equiv 0$ preserved on inhibitory edges):
+  $$
+  b_{ij} \leftarrow \max\left(0,\; b_{ij} + \frac{1}{\overline{K}_{\mathrm{in}}}\, K_{P,b,0}\, \delta_{\mathrm{RMS},j}[t]\right) \cdot \mathbb{1}[s_i > 0].
+  $$
+  For inhibitory synapses ($s_i < 0$), $b_{ij}$ remains locked at $0$; in tonic motor nuclei driven purely by $\mathrm{GABA}_A$ inhibition, resting drive is governed smoothly by $u_{\mathrm{rest},j}$ and inhibitory weights $w_{ij}$.
 
 ### Why BCM & proportional gains are shared per neuron (not per synapse)
 
-A neuron's somatic voltage and calcium environment are shared across its dendritic arbor. Storing $(F_j, S_j)$ and $(K_{P,w,j}, K_{P,b,j}, K_{P,\mathrm{AIS},j})$ **per neuron** rather than per synapse:
+A neuron's somatic voltage and calcium environment are shared across its dendritic arbor. Storing $(F_j, S_j)$ and $(K_{P,w,j}, K_{P,b,j})$ **per neuron** rather than per synapse:
 
 - reduces state storage from $O(E)$ to $O(N)$ (two EMA scalars per neuron instead of two per connection);
 - gives every incoming dendrite a coherent aggregate homeostatic signal while preserving connection-specific weights, biases, eligibility, and PI integrals;
@@ -257,14 +266,14 @@ $$
 
 ### Somatic gain & calibrated AIS threshold
 
-- The somatic output gain $a_j$ scales the neuron's output ($y_j = a_j \mathrm{ReLU}(u_j - \theta_j)$) and inversely scales somatic drive conversion ($d_j^{\mathrm{raw}} = e_j / a_j$, Section 6); it is presently held fixed at $a_j = 1$.
+- The somatic output gain $a_j$ scales the neuron's output ($y_j = a_j \mathrm{ReLU}(u_j - \theta_j)$) and inversely scales somatic drive conversion ($d_j^{\mathrm{raw}} = e_j / a_j$, Section 3); it is presently held fixed at $a_j = 1$.
 - The somatic AIS threshold $\theta_j$ is initialized during open-loop calibration (e.g., parameter-free 1-sigma init $\theta_j = \max(0, \mu_j + \sigma_j)$ on expansion layers) and regulated continuously by BCM-like homeostasis (Section 4).
 
 ---
 
-## 6. Hidden-Layer Credit Assignment ($e_j$) & Somatic Drive Damping ($d_j$)
+## 6. Hidden-Layer Credit Assignment ($e_j$)
 
-Section 3 started from a terminal neuron whose signed error $e_j[t]$ is observed directly. We now derive how hidden (presynaptic) neurons obtain their error signal $e_j[t]$, and how every neuron converts $e_j[t]$ into the derivative-damped somatic drive correction $d_j[t]$ used by its incoming synapses.
+Section 3 started from a terminal neuron whose signed error $e_j[t]$ is observed directly and showed how any neuron converts $e_j[t] \to d_j[t]$. We now derive how hidden (presynaptic) neurons obtain their error signal $e_j[t]$.
 
 ### Hidden-layer backward credit propagation (deriving $e_i^{\mathrm{prev}}[t]$)
 
@@ -278,20 +287,6 @@ e_i^{\mathrm{prev}}[t] =
 $$
 
 This propagated scalar $e_i^{\mathrm{prev}}[t]$ becomes the correction signal $e_j[t]$ for the preceding layer.
-
-### Somatic drive conversion & filtered derivative damping (deriving $d_j[t]$)
-
-Once postsynaptic neuron $j$ (terminal or hidden) has its signed error signal $e_j[t]$, it converts $e_j[t]$ from output space into somatic drive space by dividing by its positive output gain $a_j > 0$ and applies a neuron-owned filtered derivative term ($K_D \ge 0$, equivalent up to scale to subtracting a decayed history trace $\alpha\, \bar{d}_j[t-1]$) to damp overshoot while sharpening transient error impulses:
-
-$$
-d_j^{\mathrm{raw}}[t] = \frac{e_j[t]}{a_j},
-\qquad
-d_j[t] = d_j^{\mathrm{raw}}[t] + K_D\bigl(d_j^{\mathrm{raw}}[t] - \bar{d}_j[t-1]\bigr),
-\qquad
-\bar{d}_j[t] = 0.5\, \bar{d}_j[t-1] + 0.5\, d_j^{\mathrm{raw}}[t].
-$$
-
-Because $a_j > 0$ by construction (and is presently locked at $a_j = 1$), $a_j$ cannot reach $0$; the $10^{-12}$ floor in code is strictly a defensive numerical guard. Together with the proportional and integral terms at the synapses (Section 3), this completes the full Proportional–Integral–Derivative (PID) control loop.
 
 ### Properties & open limitations
 
