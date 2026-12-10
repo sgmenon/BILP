@@ -84,7 +84,7 @@ def main() -> None:
     # Panel (a): Moving Dot 1L / 2L / 3L MSE Impr %
     # ------------------------------------------------------------------
     a_items = [
-        (md["A1_full_3fp"]["runs"], "1L Full 3FP (A1)", True, ""),
+        (md["A1_full_3fp"]["runs"], "1L Full BILP (A1)", True, ""),
         (md["A2_frozen_hidden"]["runs"], "1L Frozen Hidden (A2)", False, ""),
         (md["A6_dense_narrow"]["runs"], "1L Dense Narrow (A6)", False, ""),
         (md["A7_inactive_edges"]["runs"], "1L No Elig. Gate (A7)", False, ""),
@@ -152,7 +152,7 @@ def main() -> None:
     # Panel (b): 16x16 Pong Mechanistic Ablations (IntMSE % vs Eval Hit %)
     # ------------------------------------------------------------------
     b_items = [
-        ("C1_full_3fp", "Full 3FP V59 (C1, Base)"),
+        ("C1_full_3fp", "Full BILP (C1, Base)"),
         ("C7a_stellate_softmax", "Masked Softmax WTA (C7a)"),
         ("C7b_hard_argmax_wta", "Hard Argmax WTA (C7b)"),
         ("C7d_lateral_gaba_05", "Weak GABA_A g=0.5 (C7d)"),
@@ -231,7 +231,7 @@ def main() -> None:
     ax_b.text(
         v59_40k_mse - 1.0,
         y_top_low,
-        f"V59 40k\n{v59_40k_mse:.1f}%",
+        f"BILP 40k\n{v59_40k_mse:.1f}%",
         ha="right",
         va="bottom",
         fontsize=7.3,

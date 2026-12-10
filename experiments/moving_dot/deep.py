@@ -2345,32 +2345,32 @@ def run_online_experiment(
 def main() -> None:
     parser = ArgumentParser()
     parser.add_argument("--observations", type=int, default=10_000)
-    parser.add_argument("--hidden-size", type=int, default=300)
+    parser.add_argument("--hidden-size", type=int, default=256)
     parser.add_argument(
         "--hidden-spatial-sides",
         type=int,
         nargs="+",
         default=None,
-        help="spatial side lengths for 2D Cartesian hidden layers (e.g. --hidden-spatial-sides 40)",
+        help="spatial side lengths for 2D Cartesian hidden layers (default: 16 per layer when scope=all)",
     )
-    parser.add_argument("--hidden-layers", type=int, default=2)
+    parser.add_argument("--hidden-layers", type=int, default=1)
     parser.add_argument("--inhibitory-fraction", type=float, default=0.06)
     parser.add_argument(
         "--local-connectivity",
         type=float,
-        default=0.06,
+        default=0.35,
         help="fraction of learned edges retained per source neuron",
     )
     parser.add_argument(
         "--local-connectivity-sigma",
         type=float,
-        default=None,
+        default=0.35,
         help="spatial spread of learned local edges on a normalized layer",
     )
     parser.add_argument(
         "--local-connectivity-scope",
         choices=["all", "hidden"],
-        default="hidden",
+        default="all",
     )
     parser.add_argument("--pruning-interval", type=int, default=1000)
     parser.add_argument("--no-pruning", action="store_true")
@@ -2396,6 +2396,12 @@ def main() -> None:
         help="disable sampled hidden active-fan-in initialization",
     )
     args = parser.parse_args()
+    if args.hidden_spatial_sides is not None:
+        spatial_sides: tuple[int, ...] | None = tuple(args.hidden_spatial_sides)
+    elif args.local_connectivity_scope == "all":
+        spatial_sides = (16,) * args.hidden_layers
+    else:
+        spatial_sides = None
 
     started = perf_counter()
     model, history = run_online_experiment(
@@ -2403,11 +2409,7 @@ def main() -> None:
         observations=args.observations,
         hidden_size=args.hidden_size,
         hidden_layer_count=args.hidden_layers,
-        hidden_spatial_sides=(
-            tuple(args.hidden_spatial_sides)
-            if args.hidden_spatial_sides is not None
-            else None
-        ),
+        hidden_spatial_sides=spatial_sides,
         inhibitory_fraction=args.inhibitory_fraction,
         local_connectivity_fraction=args.local_connectivity,
         local_connectivity_sigma=args.local_connectivity_sigma,
@@ -2430,7 +2432,8 @@ def main() -> None:
         "Initial topology:      "
         + (
             "dense"
-            if model.local_connectivity_fraction != 1
+            if model.local_connectivity_fraction is None
+            or model.local_connectivity_fraction >= 1.0
             else (
                 f"{model.local_connectivity_fraction:.1%} Gaussian "
                 f"(sigma={model.local_connectivity_sigma:.3f}, "

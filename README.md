@@ -341,34 +341,7 @@ Experiments in this repository compose networks from four reusable structural mo
 
 ### Conceptual system flow
 
-```
-Sensory Frame x[t] ──▶ L_0 opponent temporal-difference ──▶ paired [Δx⁺, Δx⁻] (2ch pixel-interleaved)
-                                                              │
-                                                              ▼
-                  V1_1 Microcolumns (unshared oriented local patches over [L0_on, L0_off])
-                                                              │
-                                                              ▼  local 2D or global visual integration
-                        V1_2 (fan-in-scaled homeostasis)
-                                                              │
-                                                              ▼  1-to-1 V1_2[j]  ◀── ZOH L_motor[t-1] (efference copy)
-                        V1_3 (minicolumn lateral GABA_A conductance)
-                                                              │
-                                                              ├──▶ v1_pred ──▶ paired [Δx̂⁺, Δx̂⁻] (error vs. L_0 [Δx⁺, Δx⁻])
-                                                              │
-                                                              ▼  (proximal connectivity, lateral GABA_A conductance)
-                        L_sm (2D sheet or 1D effector strip)
-                                                              │
-        ┌───────────────┴───────────────────────┐
-        │ Direct mode (100% I)                  │ Cerebellar MPC mode (E / paired ±1)
-        │                                       ▼
-        │                                     L_g (2D topographic granule + optional Golgi GABA_A, predicts V1_3)
-        │                                       │
-        │                                       ▼
-        │                                     L_p (100% I Purkinje, 2D topographic lateral GABA_A)
-        └───────────────┬───────────────────────┘
-                        ▼
-                 L_motor [Left, Right] (Tonic pacemaker u_rest = 1.0, θ = 0, bounded [0, 1])
-```
+![conceptual flow](paper/figures/architecture_cerebellar.drawio.svg)
 
 ---
 

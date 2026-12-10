@@ -1290,13 +1290,18 @@ def _train_moving_dot_variant(
     observations: int,
     hidden_layer_count: int = 1,
     hidden_size: int = 256,
-    local_connectivity_fraction: float = 0.25,
+    hidden_spatial_sides: tuple[int, ...] | None = None,
+    use_2d_retinotopic: bool = True,
+    local_connectivity_fraction: float = 0.35,
+    local_connectivity_sigma: float | None = 0.35,
+    local_connectivity_scope: str = "all",
+    inhibitory_fraction: float = 0.06,
     update_hidden: bool = True,
     ais_activity_homeostasis: bool = True,
     bias_proportional_gain: float = 1.5e-3,
     bias_integral_gain: float = 1.5e-4,
-    correction_gain_adaptation_rate: float = 0.05,
-    dopamine_kp: bool = False,
+    correction_gain_adaptation_rate: float = 0.0,
+    dopamine_kp: bool = True,
     additive: bool = False,
     unlocked_gaba: bool = False,
     no_synaptic_bias: bool = False,
@@ -1308,15 +1313,26 @@ def _train_moving_dot_variant(
 ) -> dict[str, float]:
     torch.manual_seed(seed)
     torch.set_grad_enabled(False)
+    if (
+        hidden_spatial_sides is None
+        and use_2d_retinotopic
+        and local_connectivity_scope == "all"
+    ):
+        spatial_sides: tuple[int, ...] | None = (16,) * hidden_layer_count
+    else:
+        spatial_sides = hidden_spatial_sides
     model = DeepMovingDotPredictor(
         grid_size=6,
         hidden_size=hidden_size,
         hidden_layer_count=hidden_layer_count,
+        hidden_spatial_sides=spatial_sides,
         seed=seed,
         bias_proportional_gain=bias_proportional_gain,
         bias_integral_gain=bias_integral_gain,
-        inhibitory_fraction=0.1,
+        inhibitory_fraction=inhibitory_fraction,
         local_connectivity_fraction=local_connectivity_fraction,
+        local_connectivity_sigma=local_connectivity_sigma,
+        local_connectivity_scope=local_connectivity_scope,
         update_hidden=update_hidden,
         ais_activity_homeostasis=ais_activity_homeostasis,
         correction_gain_adaptation_rate=correction_gain_adaptation_rate,
@@ -1422,9 +1438,9 @@ def _train_moving_dot_variant(
 
 def run_section_moving_dot(out_dir: Path, *, seeds: int, observations: int) -> None:
     json_path = out_dir / "moving_dot.json"
-    data = _load_section_json(json_path)
+    data = {"variants": {}}
     specs: list[tuple[str, str, dict[str, Any]]] = [
-        ("A1_full_3fp", "Full BILP (cosine Kp, Ki>0, syn+AIS)", {}),
+        ("A1_full_3fp", "Full BILP (2D 16x16, dopamine Kp, Ki>0, b_ij+AIS)", {}),
         (
             "A2_frozen_hidden",
             "Frozen hidden layers (output-only)",
@@ -1436,18 +1452,18 @@ def run_section_moving_dot(out_dir: Path, *, seeds: int, observations: int) -> N
             {
                 "bias_proportional_gain": 0.0,
                 "bias_integral_gain": 0.0,
-                "correction_gain_adaptation_rate": 0.0,
+                "dopamine_kp": False,
             },
         ),
         (
             "A3b_fixed_kp",
-            "Fixed Kp (no persistence adaptation)",
-            {"correction_gain_adaptation_rate": 0.0},
+            "Fixed Kp (no gain adaptation)",
+            {"dopamine_kp": False},
         ),
         (
-            "A3d_dopamine_kp",
-            "Outcome-driven dopamine Kp",
-            {"dopamine_kp": True, "correction_gain_adaptation_rate": 0.0},
+            "A3d_cosine_kp",
+            "Cosine persistence Kp",
+            {"dopamine_kp": False, "correction_gain_adaptation_rate": 0.05},
         ),
         (
             "A4a_noisy_with_ki",
@@ -1461,18 +1477,24 @@ def run_section_moving_dot(out_dir: Path, *, seeds: int, observations: int) -> N
         ),
         (
             "A5a_synaptic_only",
-            "Synaptic bias only (AIS threshold=0)",
+            "No somatic AIS (theta_j=0)",
             {"ais_activity_homeostasis": False},
         ),
         (
             "A5b_somatic_only",
-            "Somatic AIS bias only (b_ij=0)",
+            "No dendritic bias (b_ij=0)",
             {"no_synaptic_bias": True},
         ),
         (
             "A6_dense_narrow",
             "Dense narrower (64 units, 100% conn)",
-            {"hidden_size": 64, "local_connectivity_fraction": 1.0},
+            {
+                "hidden_size": 64,
+                "use_2d_retinotopic": False,
+                "local_connectivity_fraction": 1.0,
+                "local_connectivity_sigma": None,
+                "local_connectivity_scope": "hidden",
+            },
         ),
         (
             "A7_inactive_edges",
@@ -1506,7 +1528,7 @@ def run_section_moving_dot(out_dir: Path, *, seeds: int, observations: int) -> N
 
 def run_section_deep(out_dir: Path, *, seeds: int, observations: int) -> None:
     json_path = out_dir / "deep.json"
-    data = _load_section_json(json_path)
+    data = {"variants": {}}
     specs: list[tuple[str, str, dict[str, Any]]] = [
         (
             "B1a_2L_conductance",
@@ -1699,6 +1721,60 @@ def _run_online_cnn_pong(
     }
 
 
+def _apply_pong_sensor_noise(
+    frame: Tensor,
+    noise_gen: torch.Generator,
+    *,
+    bg_tone: float,
+    noise_std: float,
+    noise_clip: float,
+    noise_prob: float = 1.0,
+) -> Tensor:
+    """Place frame on optional background tone and add (optionally sparse) clipped Gaussian noise."""
+    toned = bg_tone + (1.0 - bg_tone) * frame if bg_tone > 0.0 else frame
+    noise = (torch.randn(frame.shape, generator=noise_gen) * noise_std).clamp(
+        -noise_clip, noise_clip
+    )
+    if noise_prob < 1.0:
+        mask = (torch.rand(frame.shape, generator=noise_gen) < noise_prob).to(
+            frame.dtype
+        )
+        noise = noise * mask
+    return (toned + noise).clamp(0.0, 1.0)
+
+
+@contextlib.contextmanager
+def patch_noisy_pong_input(
+    model: DirectFeedbackV1CerebellarPong,
+    *,
+    bg_tone: float = 0.0,
+    noise_std: float = 0.08,
+    noise_clip: float = 1.0,
+    noise_prob: float = 0.06,
+    seed: int,
+) -> Iterator[None]:
+    """Inject (optionally sparse) Gaussian pixel noise into Pong frames seen by `model.forward`."""
+    orig_forward = model.forward
+    noise_gen = torch.Generator().manual_seed(seed)
+
+    def noisy_forward(frame: Tensor, *args: Any, **kwargs: Any) -> Any:
+        noisy = _apply_pong_sensor_noise(
+            frame,
+            noise_gen,
+            bg_tone=bg_tone,
+            noise_std=noise_std,
+            noise_clip=noise_clip,
+            noise_prob=noise_prob,
+        )
+        return orig_forward(noisy, *args, **kwargs)
+
+    model.forward = noisy_forward  # type: ignore[assignment]
+    try:
+        yield
+    finally:
+        model.forward = orig_forward  # type: ignore[assignment]
+
+
 def _train_pong_variant(
     variant_id: str,
     *,
@@ -1719,6 +1795,10 @@ def _train_pong_variant(
     non_tonic_lmotor: bool = False,
     kp_mode: str = "dopamine",
     bias_integral_gain: float = 1.5e-4,
+    frame_bg_tone: float = 0.0,
+    frame_noise_std: float = 0.0,
+    frame_noise_clip: float = 1.0,
+    frame_noise_prob: float = 1.0,
     save_weights_path: Path | None = None,
     save_gif_path: Path | None = None,
 ) -> dict[str, float]:
@@ -1760,6 +1840,20 @@ def _train_pong_variant(
         )
         calib_frames.append(calib_env.step(step_act).frame)
 
+    if frame_noise_std > 0.0 or frame_bg_tone > 0.0:
+        calib_noise_gen = torch.Generator().manual_seed(seed + 4999)
+        calib_frames = [
+            _apply_pong_sensor_noise(
+                f,
+                calib_noise_gen,
+                bg_tone=frame_bg_tone,
+                noise_std=frame_noise_std,
+                noise_clip=frame_noise_clip,
+                noise_prob=frame_noise_prob,
+            )
+            for f in calib_frames
+        ]
+
     t0 = time.perf_counter()
     with contextlib.ExitStack() as stack:
         if unlocked_gaba:
@@ -1790,6 +1884,17 @@ def _train_pong_variant(
             stack.enter_context(patch_net_diff_on_off(model))
         if kp_mode != "dopamine":
             stack.enter_context(patch_pong_kp_mode(model, kp_mode))
+        if frame_noise_std > 0.0 or frame_bg_tone > 0.0:
+            stack.enter_context(
+                patch_noisy_pong_input(
+                    model,
+                    bg_tone=frame_bg_tone,
+                    noise_std=frame_noise_std,
+                    noise_clip=frame_noise_clip,
+                    noise_prob=frame_noise_prob,
+                    seed=seed + 5000,
+                )
+            )
 
         train_env = Pong16x16(
             paddle_width=paddle_width, max_speed=1, physics=False, seed=seed + 1
@@ -2032,6 +2137,23 @@ def run_section_pong(
             "No integral bias term (K_I=0)",
             {"bias_integral_gain": 0.0},
         ),
+        (
+            "C11a_noisy_with_ki",
+            "Noisy Pong (sparse p=0.06, sigma=0.08), K_I>0",
+            {
+                "frame_noise_std": 0.08,
+                "frame_noise_prob": 0.06,
+            },
+        ),
+        (
+            "C11b_noisy_no_ki",
+            "Noisy Pong (sparse p=0.06, sigma=0.08), K_I=0",
+            {
+                "frame_noise_std": 0.08,
+                "frame_noise_prob": 0.06,
+                "bias_integral_gain": 0.0,
+            },
+        ),
     ]
     for vid, desc, kwargs in specs:
         if only is not None and vid != only:
@@ -2156,6 +2278,8 @@ def compile_markdown(
         "C10a_cosine_kp",
         "C10b_fixed_kp",
         "C11_no_ki",
+        "C11a_noisy_with_ki",
+        "C11b_noisy_no_ki",
     ]
     ordered_pong = {k: pong_data[k] for k in c_order if k in pong_data}
     for k, v in pong_data.items():
@@ -2329,7 +2453,7 @@ def compile_markdown(
         [
             "",
             "> [!NOTE]",
-            "> **Interpreting positive `IntMSE` deltas in motor-impaired/undamped cells (`C3`, `C3b`, `C4`, `C8`, `C9`) against the `V59` `C1_full_3fp` baseline (`+68.1% IntMSE` / `72.0% Eval Hit`):**",
+            "> **Interpreting positive `IntMSE` deltas in motor-impaired/undamped cells (`C3`, `C3b`, `C4`, `C8`, `C9`) against the `C1_full_3fp` baseline (`+68.1% IntMSE` / `72.0% Eval Hit`):**",
             "> - **`C3_additive` (`+1.8 pts IntMSE`, `-8.1 pts Hit`), `C3b_additive_lmotor_softmax` (`+2.0 pts IntMSE`, `-15.9 pts Hit`), `C4_unlocked_gaba` (`+2.9 pts IntMSE`, `-7.8 pts Hit`), & `C8_non_tonic_lmotor` (`+5.0 pts IntMSE`, `-47.7 pts Hit`):** Removing conductance shunting (`C3`/`C3b`), unlocking `GABA_A` biases (`C4`), or removing tonic `L_motor` baseline (`C8`) degrades or crashes closed-loop motor control (`63.9%` / `56.1%` / `64.1%` / `24.2%` vs `72.0%`, with `C3` co-saturating both motor outputs `10.6%` of steps), which eliminates paddle-induced ball bounces and leaves `V1` predicting simpler near-linear trajectories at `15k`. As Section B shows (`B1`, `B2`), conductance shunting is also mandatory for deep multi-layer credit assignment (`-52.2 pts` / `-35.3 pts`).",
             "> - **`C9_no_kd` (`+2.6 pts IntMSE`, `-6.7 pts Train Hit`, `+0.2 pts Eval Hit`):** At the short `15k` horizon, disabling derivative damping (`K_D=0`) lowers online training hit rate (`51.4% ± 1.8%` vs `58.1% ± 3.2%`) while matching held-out Eval Hit (`72.2%` vs `72.0%`) and nudging `IntMSE` `+2.6 pts` (`+70.8%` vs `+68.1%`); long-horizon `40k` `K_D` comparisons are logged in [`EXPERIMENT_PONG_V1_CEREBELLAR.md`](EXPERIMENT_PONG_V1_CEREBELLAR.md).",
             "",
