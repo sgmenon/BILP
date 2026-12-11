@@ -98,7 +98,7 @@
   they differ fundamentally from biological brains: they learn during an offline training phase and remain fixed during
   deployment, whereas biological networks learn continually from ongoing experience. Here we present a biologically
   inspired neural architecture that learns continually without an initial training phase by pairing local three-factor
-  plasticity—combining pre- and postsynaptic activity with prediction-error and reward signals—with homeostatic regulation
+  plasticity---combining pre- and postsynaptic activity with prediction-error and reward signals---with homeostatic regulation
   of neural activity. Framing synaptic plasticity through classical control theory, our ablations uncover functional
   reasons for familiar neurobiological motifs: baseline tonic firing (as seen in deep cerebellar nuclei) prevents
   oscillations in predictive error as homeostasis competes with fast synaptic plasticity, and conductance-based
@@ -117,43 +117,36 @@ Biologically plausible learning, Sensorimotor control}
 
 \section{Introduction}\label{sec:intro}
 
-% Draft from outline.md (Note: Biological Cybernetics / Springer Nature advises against subheadings in Introduction).
-% Cover:
-% 1. Biological credit-assignment constraints vs. standard backpropagation.
-% 2. Core Backout Backprop primitives and hypotheses.
-% 3. Scope and summary of Paper 1 contributions.
-
 Modern machine learning systems have rapidly evolved and matured over the past decade, and are now part of our daily lives.
-All these systems are based on artificial neural network architectures that are trailed using a simple optimization strategy
-called back-propagation~\citep{rumelhart1986backprop,lecun1989backprop}. As a consequence, models have 2 distinct phases or
+All these systems are based on artificial neural network architectures that are trained using a simple optimization strategy
+called back-propagation~\citep{rumelhart1986backprop,lecun1989backprop}. As a consequence, models have two distinct phases of
 operation --- learning and inference. During learning,
 weights are updated using back-propagation, and during inference, these weights essentially stay unchanged. While some
 degree of in-context learning does happen, especially with large language models, true learning only happens when model
-weights are updated to reflect the experience gathered by a model. Back-propagation, is significantly more computationally
+weights are updated to reflect the experience gathered by a model. Back-propagation is significantly more computationally
 expensive than inference, and training data sets are often large (sometimes significant portions of the internet and human
 literature). This means that each retraining effort is extremely expensive, and fine tuning a model to a particular task
 involves a separate data collection and curation effort. Back-propagation also has an imprint on the architecture of
 the networks we choose because the process is inherently susceptible to vanishing and exploding
 gradients~\citep{pascanu2013difficulty}, which requires
 network authors to be careful about the depth of the network while interspersing the network with normalization
-layers~\citep{ba2016layernorm},
-and residual skip connections~\citep{he2016deep} and gradient clipping~\citep{pascanu2013difficulty}.
+layers~\citep{ba2016layernorm}, residual skip connections~\citep{he2016deep}, and gradient clipping~\citep{pascanu2013difficulty}.
 
-In contrast, biological neural networks, particularly in avian and mammalian brains are capable of continual learning,
+In contrast, biological neural networks, particularly in avian and mammalian brains, are capable of continual learning,
 and can adapt to new tasks and environments without requiring a separate training
 phase~\citep{lillicrap2020backprop,dohare2024plasticity}. While specialized regions of brains
 have networks that have specific wiring topologies that tune them to specific tasks, implying that there is a limit to
 the degree of plasticity in these networks, the ability to learn continually is a fundamental property of biological neural networks.
 
 Here we show how to build a biologically inspired neural network that incorporates five separate mathematical processes,
-each operating locally at the level of individual neurons that allow the network to cleanly converge and learn continually.
+each operating locally at the level of individual neurons, that allow the network to cleanly converge and learn continually.
 
 \begin{enumerate}
-  \item \textbf{Presynaptic dendritic eligibility}~\citep{poirazi2003pyramidal,losonczy2008dendritic}: Each synapse has a bia
-    gated edge activation. Only neurons that fire are elegible for credit and updates.
-  \item \textbf{Postsynaptic conductance based somatic integration}: The signals from each synapse are integrated and normalized
-    in conformance with the hodgkin-huxley model of a neuron~\citep{hodgkin1952quantitative,gerstner2014neuronal}. The neuron's
-    output is a function of the integrated signal and a neuron level
+  \item \textbf{Presynaptic dendritic eligibility}~\citep{poirazi2003pyramidal,losonczy2008dendritic}: Each synapse has a bias-gated
+    edge activation. Only connections whose gates open are eligible for credit and updates.
+  \item \textbf{Postsynaptic conductance-based somatic integration}: The signals from each synapse are integrated and normalized
+    in conformance with the Hodgkin--Huxley model of a neuron~\citep{hodgkin1952quantitative,gerstner2014neuronal}. The neuron's
+    output is a function of the integrated signal and a neuron-level
     activation (mirroring the Axon Initial Segment, AIS, potential)~\citep{grubb2010ais}.
   \item \textbf{Labile (short-term) synaptic plasticity}: Synaptic weights and dendritic biases adjust rapidly via
     Proportional--Integral--Derivative (PID) control~\citep{astrom2021feedback}
@@ -167,7 +160,7 @@ each operating locally at the level of individual neurons that allow the network
     whereas persistent
     new errors raise $K_P$ again to restore adaptability---mirroring neuromodulatory systems such as
     dopamine~\citep{pignatelli2015dopamine,fremaux2016threefactor,abraham1996metaplasticity}.
-  \item \textbf{Intrinsic homeostasis}: The neuron level activation (weights and bias) are adjusted based on the neuron's own
+  \item \textbf{Intrinsic homeostasis}: Neuron-level activation parameters (biases) are adjusted based on the neuron's own
     history of activity.
     This mirrors the homeostatic mechanisms in the brain that ensure that neurons do not become hyperactive or
     inactive~\citep{bienenstock1982bcm,turrigiano2008scaling,grubb2010ais}.
@@ -199,7 +192,7 @@ For instance, there are architectural equivalents to convolutional neural networ
 by extension a conceptual equivalent to attention-based transformers (deferred to future work). Notably, specialized gating
 architectures such as \texttt{LSTM}s and \texttt{GRU}s for storing temporal state become unnecessary here, because delayed local
 feedback loops and multi-timescale synaptic and homeostatic traces maintain state natively, and those architectural elements inherently
-try to work around problems like vanishing/exploding gradients, that are not relevant when we are not doing back-propagation.
+try to work around problems like vanishing/exploding gradients that are not relevant when we are not doing back-propagation.
 
 Formally, a network is a directed sparse graph governed by four structural conventions:
 
@@ -241,7 +234,7 @@ Formally, a network is a directed sparse graph governed by four structural conve
 
 Before we dive into the details of each of these computations, it is worth bearing in mind that performing each operation has a
 computational cost, so it is in our interests to keep these equations as simple as possible, sometimes with the cost of deviating from
-biological fidelity. We will discuss this in \autoref{subsec:disc_compute}, but here is where the natural sparsity that ends up
+biological fidelity. We will discuss this in Section~\ref{subsec:disc_compute}, but here is where the natural sparsity that ends up
 developing in
 the network ends up making this architecture computationally attractive, particularly after initial convergence.
 
@@ -263,11 +256,10 @@ $x_i[t] \ge 0$, synaptic weight $w_{ij}$, and dendritic bias
 $b_{ij}$~\citep{poirazi2003pyramidal,losonczy2008dendritic,hoffman1997kchannels}:
 \begin{equation}\label{eq:dendritic_gate}
   g_{ij}[t] = \mathrm{ReLU}\bigl(w_{ij}\, x_i[t] - b_{ij}\bigr) \ge 0,
-  \qquad
-  \text{with }
+  \quad
   \begin{cases}
-    b_{ij} \ge 0 \text{ (plastic)} & \text{if } s_i > 0 \text{ (excitatory)}, \\
-    b_{ij} \equiv 0 \text{ (locked)} & \text{if } s_i \le 0 \text{ (inhibitory / $\mathrm{GABA}_A$)}.
+    b_{ij} \ge 0 \text{ (plastic)}, & s_i > 0 \text{ (excitatory)}, \\
+    b_{ij} \equiv 0 \text{ (locked)}, & s_i \le 0 \text{ ($\mathrm{GABA}_A$ inhibitory)}.
   \end{cases}
 \end{equation}
 A connection \emph{participated} in the forward pass---and is therefore \emph{eligible} for synaptic plasticity and backward
@@ -325,7 +317,7 @@ held at $a_j = 1$ while remaining explicit in both the forward pass and backward
 
 \subsection{Synaptic Fast Plasticity: Terminal Errors, NLMS Normalization, and Soft-Bounded Updates}\label{subsec:synaptic}
 
-Now that we know how the forward inference works, we can dive into plasticity --- ie how weights are updated every step.
+Now that we know how the forward inference works, we can dive into plasticity---i.e., how weights are updated every step.
 
 We first cover fast plasticity at individual synapses $(i \to j)$, starting with the clearest case: a postsynaptic neuron $j$ at
 a terminal (output) layer. At the terminal output, it is very clear what the error signal must be --- the physical target
@@ -337,7 +329,7 @@ Before diving into equations, it may help to understand a relevant portion of th
 conception of this approach.
 
 In our experiments, we chose perception tasks that required self-supervised learning, and this played well into an architecture inspired by
-\citet{rao1999predictive}, where a module (ie. a part of a larger model, an analog being that the V1 region of the brain is a
+\citet{rao1999predictive}, where a module (i.e., a part of a larger model, an analog being that the V1 region of the brain is a
 module in a larger sensorimotor system) learns by predicting its own arriving sensory transitions---for example, predicting the
 frame-to-frame sensory change $\Delta x[t] = x[t] - x[t-1]$.
 
@@ -347,13 +339,13 @@ Because all neurons are non-negative, an input tensor to our module (call it $L_
 \begin{equation}\label{eq:on_off_targets}
   \Delta x_p^+[t] = \mathrm{ReLU}\bigl(\Delta x_p[t]\bigr),
   \qquad
-  \Delta x_p^-[t] = \mathrm{ReLU}\bigl(-\Delta x_p[t]\bigr),
+  \Delta x_p^-[t] = \mathrm{ReLU}\bigl(-\Delta x_p[t]\bigr).
 \end{equation}
 
-This naturally suppress static background pixels and the tensors enter the model as a pixel-interleaved 2-channel stream.
+This naturally suppresses static background pixels, and the tensors enter the model as a pixel-interleaved 2-channel stream.
 
 At the terminal predictor layer of this module, we subtract the module's output prediction ($L_{\mathrm{out}}$)
-$[\widehat{\Delta x}_p^+[t],\; \widehat{\Delta x}_p^-[t]]$ from those arriving at input $L_0$ tensor. This yields the signed
+$[\widehat{\Delta x}_p^+[t],\; \widehat{\Delta x}_p^-[t]]$ from those arriving at the input $L_0$ tensor. This yields the signed
 per-channel error:
 
 \begin{align}\label{eq:terminal_error}
@@ -369,7 +361,7 @@ toward zero as prediction accuracy improves (the vanishing-signal effect) and fe
 Computing this discrepancy per ON/OFF channel (rather than collapsing $\widehat{\Delta x}_p^+ - \widehat{\Delta x}_p^-$ into a single
 net difference) is important because it eliminates the co-saturation case where both channels saturate high ($\widehat{\Delta x}_p^+ =
 \widehat{\Delta x}_p^- \approx E_E$) with zero net error. We show ablations to this effect (\texttt{B3} and \texttt{C6}) in
-\autoref{sec:results}.
+Section~\ref{sec:results}.
 
 \paragraph{Somatic drive conversion and filtered derivative damping (the D term of PID).}
 Once postsynaptic neuron $j$ (terminal or hidden) receives its signed error $e_j[t]$, it converts $e_j[t]$ from output space into
@@ -377,10 +369,10 @@ somatic drive space via its positive output gain $a_j > 0$ (held at $a_j = 1$ in
 derivative term ($K_D \ge 0$) to brake overshoot while sharpening transient error
 impulses~\citep{astrom2021feedback,lundstrom2008fractional}:
 \begin{align}\label{eq:drive_damping}
-  d_j^{\mathrm{raw}}[t] &= \frac{e_j[t]}{a_j} \\
+  d_j^{\mathrm{raw}}[t] &= \frac{e_j[t]}{a_j}, \\
   d_j[t] &= d_j^{\mathrm{raw}}[t] + K_D\bigl(d_j^{\mathrm{raw}}[t] - \bar{d}_j[t-1]\bigr),
-  \qquad
-  (K_D = 0.5)
+  \qquad (K_D = 0.25), \\
+  \bar{d}_j[t] &= 0.5\,\bar{d}_j[t-1] + 0.5\,d_j^{\mathrm{raw}}[t]. \nonumber
 \end{align}
 Because $d_j[t]$ feeds directly into the per-synapse corrections below, both dendritic biases and weights share this
 filtered derivative damping (the D term of our PID controller). Section~\ref{subsec:replay} derives how hidden (presynaptic)
@@ -388,10 +380,10 @@ neurons obtain their error signal $e_j[t]$.
 
 \paragraph{Driving-force sensitivity and NLMS normalization.}
 
-We now have a desired membrane-drive correction $d_j[t]$ for postsynaptic neuron $j$ as a whole, we need to see how the other weights of the
-neuron are updated. Lets start with the 2 per-neuron parameters $a_j$ and $\theta_j$. As mentioned in~\ref{subsec:conductance}, $a_j$ is
-held constant at 1, but $\theta_j$ is updated, but only via slow homeostasis, which we will cover in~\ref{subsec:homeostasis}. This means
-that $d_j$ only really affects pre-synaptic edge parameter updates.
+We now have a desired membrane-drive correction $d_j[t]$ for postsynaptic neuron $j$ as a whole. We now need to see how the
+parameters of the neuron are updated. Let's start with the two per-neuron parameters $a_j$ and $\theta_j$. As mentioned in
+Section~\ref{subsec:conductance}, $a_j$ is held constant at $1$, while $\theta_j$ is updated only via slow homeostasis, which we
+cover in Section~\ref{subsec:homeostasis}. This means that $d_j$ only really affects pre-synaptic edge parameter updates.
 
 Next, we need to proportionately apply drive correction to each active incoming synapse $i \to j$ on neuron $j$'s dendrites in
 proportion to how strongly that synapse can actually
@@ -425,8 +417,8 @@ active presynaptic energy entering neuron $j$ (floored at $1.0$ to prevent ampli
 \end{align}
 
 Because of $m_{ij}[t]$, $c_{ij}[t]$ is discontinuous across the dendritic threshold $w_{ij} x_i[t] = b_{ij}$: inactive synapses
-receive zero correction and zero update. We will see in some of our practical models that if about \texttt{5\%} of neurons are active at
-any given time, that the computational cost of this calculation ends up being small (when run on appropriate hardware).
+receive zero correction and zero update. We will see in some of our practical models that if about $5\%$ of synapses are active at
+any given time, the computational cost of this calculation ends up being small (when run on appropriate hardware)\ref{subsec:disc_compute}.
 
 \paragraph{PID dendritic bias controller}
 
@@ -437,13 +429,11 @@ are updated.
 We follow a PID control structure for shifting biases and weights toward desired levels. Specifically a series (interacting) PID controller,
 given that the differential term is already applied.
 
-We started from proportional control, but noticed that adding integral and filtered derivative terms (\texttt{C9}, \texttt{C11} in
-Section~\ref{sec:results}) improved convergence stability and steady-state tracking under noise.
+We started from proportional control and added filtered derivative damping (\texttt{C9}) to curb overshoot, alongside a leaky
+integral trace (\texttt{C11}) to reject persistent steady-state offsets when opposing forces (homeostasis and fast plasticity) are present.
 
 Each excitatory edge ($s_i > 0$) maintains a bounded leaky integral trace $I_{ij}[t]$ accumulating persistent directional errors
-while decaying passively at rate $\lambda \in (0, 1)$, whereas inhibitory edges hold $I_{ij}[t] = 0$ and $b_{ij} \equiv 0$. The biological
-analog for this mechanism can be thought of as slow sulfhydration-mediated NMDA
-maintenance~\citep{li2017sulfhydration,giovinazzo2021h2s,munteanu2025h2s}:
+while decaying passively at rate $\lambda \in (0, 1)$, whereas inhibitory edges hold $I_{ij}[t] = 0$ and $b_{ij} \equiv 0$:
 
 \begin{equation}\label{eq:integral_trace}
   I_{ij}[t] =
@@ -479,7 +469,7 @@ irreversibly, or ratcheting upward under zero-mean noise:
   w_{ij} \leftarrow
   \begin{cases}
     w_{\max} - (w_{\max} - w_{ij})\exp\!\left(-\dfrac{\mu_{ij}[t]}{w_{\max} - w_{ij}}\right), & \mu_{ij}[t] > 0, \\[8pt]
-    w_{ij}\exp\!\left(\dfrac{\mu_{ij}[t]}{w_{ij}}\right), & \mu_{ij}[t] < 0,
+    w_{ij}\exp\!\left(\dfrac{\mu_{ij}[t]}{w_{ij}}\right), & \mu_{ij}[t] \le 0.
   \end{cases}
 \end{equation}
 
@@ -492,7 +482,8 @@ irreversibly, or ratcheting upward under zero-mean noise:
   depression steps, remaining strictly inside $(0, 1)$.}\label{fig:soft_weight}
 \end{figure}
 
-This keeps weight updates close to linear except when they approach limits~\citep{vanrossum2000stable}. The biological analog for
+This keeps weight updates close to linear except when they approach limits
+(Fig.~\ref{fig:soft_weight})~\citep{vanrossum2000stable}. The biological analog for
 synaptic weight updates is AMPA potentiation for excitatory synapses~\citep{malinow2002ampa} and $\mathrm{GABA}_A$ potentiation
 for inhibitory synapses~\citep{kullmann2012inhibition}.
 
@@ -502,7 +493,7 @@ regulated by the postsynaptic neuron $j$, described next.
 
 \subsection{Neuron-Level Homeostasis and Metaplastic Gain Adaptation}\label{subsec:homeostasis}
 
-\paragraph{BCM-like homeostatic plasticity ($F_j, S_j$).}
+\paragraph{BCM-like homeostatic plasticity \texorpdfstring{($F_j, S_j$)}{(F\_j, S\_j)}.}
 
 Homeostasis is an important mechanism that keeps a neuron's excitation in a healthy operational band. Without this mechanism, a temporary
 sudden increase in activity of a neuron, via the plasticity mechanisms we described earlier, can push a neuron to runaway excitation, and
@@ -546,7 +537,7 @@ $1/\overline{K}_{\mathrm{in}}$):
   \delta_{\mathrm{RMS},j}[t]\right)\mathbf{1}[s_i > 0].
 \end{align}
 
-The neuron-level activation threshold regulation has the biological equivalent of AIS Plasticity (\citep{grubb2010ais}), while
+The neuron-level activation threshold regulation has the biological equivalent of AIS plasticity~\citep{grubb2010ais}, while
 excitatory dendritic bias drift parallels slow CaMKIV-mediated homeostatic synaptic
 downscaling/upscaling~\citep{joseph2017camkiv} (acting as an implicit homeostatic counterbalance to recent bias potentiation).
 
@@ -554,14 +545,14 @@ Sharing $(F_j, S_j)$ and $(K_{P,w,j}, K_{P,b,j})$ per neuron rather than per syn
 shared somatic calcium and voltage environment, reduces homeostatic state from $O(|\mathcal{E}|)$ to $O(N)$, and provides a
 coherent homeostatic signal across incoming dendrites while preserving synapse-specific $(w_{ij}, b_{ij}, I_{ij})$.
 
-\paragraph{Reward driven metaplasticity.}
+\paragraph{Reward-driven metaplasticity.}\label{subsec:dopamine}
 
 In the brain, dopamine drives Long Term Potentiation (LTP) by locking down the short-term plasticity gains when a reward signal is received.
 
-An approach that is more faithful to the current understanding of how biological neurons work, would have been for the short term plasticity
-gains we discussed in~\ref{subsec:synaptic} to decay to some baseline, and have this baseline change with a dopamine signal. However, this
-required each synapse to have new parameters and complex time driven decay equations. Instead, we have chosen a mathematically simpler
-approach that has a similar effect.
+An approach that is more faithful to the current understanding of how biological neurons work would have been for the short-term plasticity
+gains we discussed in Section~\ref{subsec:synaptic} to decay to some baseline, and have this baseline change with a dopamine
+signal. However, this requires each synapse to carry extra parameters and complex time-driven decay equations. Instead, we have
+chosen a mathematically simpler approach that has a similar effect.
 
 In our architecture, to govern how labile versus consolidated neuron $j$'s incoming synapses are over time---without storing duplicate
 rollback weights per synapse---each neuron adapts the shared proportional gains $(K_{P,b,j}, K_{P,w,j})$ used in
@@ -582,7 +573,7 @@ spike or miss) raises $K_{P,j}$ to reopen rapid plasticity. We use this surprise
 benchmarks---comparing it against local cosine-similarity persistence and fixed $K_P$ in our ablations---as it is mathematically
 simpler and yields stronger closed-loop Pong performance.
 
-\textbf{Note}: $K_{I,b}$ and $K_{D,b}$ remain fixed through each update.
+\textbf{Note}: $K_{I,b}$ and $K_D$ remain fixed through each update.
 
 \subsection{Hidden-Layer Credit Assignment}\label{subsec:replay}
 
@@ -592,14 +583,15 @@ error signal $e_j[t]$.
 
 \paragraph{Hidden-layer backward credit propagation.}\label{subsec:hidden_credit}
 
-After each postsynaptic synapse $(i \to j)$ computes its eligibility-gated drive request $\tilde{c}_{ij}[t]\eqref{eq:edge_correction}$
+After each postsynaptic synapse $(i \to j)$ computes its eligibility-gated drive request $\tilde{c}_{ij}[t]$
+(Eq.~\eqref{eq:edge_correction})
 and applies its local weight update (Section~\ref{subsec:synaptic}), credit propagates backward to the
 presynaptic neuron $i$. Conceptually this error signal $e_i^{\mathrm{prev}}[t]$ is just a damped weighted average of the
 unnormalized downstream drive request $\tilde{c}_{ij}[t]$. We use the unnormalized value, because if we shift perspective to the
 upstream neuron, its synapse should not really care about the degree of fan-in of the downstream neuron --- the normalization
 that matters to it is that of its outgoing edges.
 
-The error term is calcualted a weight-averaged combination of active, error-carrying outgoing edges using the \emph{updated} forward
+The error term is calculated as a weight-averaged combination of active, error-carrying outgoing edges using the \emph{updated} forward
 weights $w_{ij}$, damped by the layer's mean valid weight $\bar{w}$ and gated by presynaptic activity $\mathbf{1}[x_i[t] > 0]$:
 \begin{equation}\label{eq:backout_credit}
   e_i^{\mathrm{prev}}[t] =
@@ -619,7 +611,7 @@ presynaptic unit ($x_i = 0$) receives zero credit.
 
 As noted above, we lock $b_{ij} \equiv 0$ on inhibitory ($\mathrm{GABA}_A$) edges. Beyond biological fidelity, this prevents an
 inhibitory silencing ratchet: if an inhibitory synapse carries a trainable threshold, fast plasticity updates can push $b_{ij}$
-above $w_{ij} x_i[t]$, silencing the synapse ($g_{ij}[t] = 0$) and excluding it from subsequent credit propagation—even though its
+above $w_{ij} x_i[t]$, silencing the synapse ($g_{ij}[t] = 0$) and excluding it from subsequent credit propagation---even though its
 absence actively disinhibits a tonic downstream neuron ($u_{\mathrm{rest}} > 0$). Excitatory synapses do not suffer this
 asymmetry because a silent excitatory edge contributes zero drive. As shown in the ablations in Section~\ref{sec:results}
 (\texttt{C4}), unlocking inhibitory biases can appear competitive early in training before bias creep destabilizes or degrades
@@ -636,11 +628,12 @@ normalization of its own inputs, we do not get hyperpolarization without followi
 hyperpolarization is achieving the equivalent of \texttt{argmax} or \texttt{softmax} activation.
 
 Rather than explicitly applying an external \texttt{argmax} or exponential \texttt{softmax} normalization, which do not play well with the
-normalization that is already inherent via the conductance equations (Eq.~\ref{eq:soma_conductance}), we take inspiration from the wiring of
+normalization that is already inherent via the conductance equations (Eq.~\eqref{eq:soma_conductance}), we take inspiration from
+the wiring of
 basket cells in the brain. Essentially, in layers where this kind of hyperpolarization is necessary, we have neurons in the same layer
-each provide an inhibitory (GABA) connection to their neighbors.
+each provide an inhibitory ($\mathrm{GABA}_A$) connection to their local neighbors (Fig.~\ref{fig:topographic-2d}).
 
-What this results in is local competition mechanism which unifies directly with the Eq.~\eqref{eq:soma_conductance}
+What this results in is a local competition mechanism that unifies directly with the Eq.~\eqref{eq:soma_conductance}
 conductance equation as a fixed hyperpolarizing $\mathrm{GABA}_A$ shunting
 conductance ($\gamma = 1.0$, reversal $E_I = -2.0$) driven by the mean pre-lateral firing rate $\bar{y}_{\mathcal{N}(j)}$ of
 active neighbors within a neuron's spatial neighborhood (sensorimotor bridge $L_{\mathrm{sm}}$) or
@@ -656,26 +649,30 @@ cortical minicolumn ($\mathrm{V1}_3$)~\citep{carandini2012normalization,gerstner
 Under Eq.~\eqref{eq:lateral_gaba}, a neuron whose neighbors are silent ($\bar{y}_{\mathcal{N}(j)} = 0$) retains $100\%$ of its
 pre-lateral drive. When multiple neighbors are co-active, every unit in the neighborhood experiences both divisive shunting in the
 denominator and a hyperpolarizing pull toward $E_I$: strongly driven units remain above $\theta_j$ at a reduced, contrast-enhanced
-amplitude, whereas weaker co-active neighbors are driven below $\theta_j$ and silenced.
+amplitude, whereas weaker co-active neighbors are driven below $\theta_j$ and silenced (Fig.~\ref{fig:lateral-gaba-softmax}).
 
 \begin{figure}[t]
   \centering
   \includegraphics[width=\textwidth]{figures/lateral_gaba_vs_softmax.pdf}
   \caption{Hyperpolarizing lateral $\mathrm{GABA}_A$ conductance (Eq.~\eqref{eq:lateral_gaba}, $\gamma=1$, $E_E=+2$, $E_I=-2$,
-    $g_L=1$) contrasted with scaled softmax ($2\,\mathrm{softmax}(\beta u_0)-1$) for (a) a two-neuron competing pair and (b) an
-  8-neuron $\mathrm{V1}_3$ minicolumn.}
+    $g_L=1$, $\theta_j=0$): \textbf{a}, context-dependent shunting curves across increasing neighbor activity
+    $\bar{y}_{\mathcal{N}}$, shifting the effective firing threshold rightward ($u_{0,\mathrm{thr}} = 2\gamma\bar{y}_{\mathcal{N}}
+    / (1 + \gamma\bar{y}_{\mathcal{N}})$); \textbf{b}, spatial contrast sharpening of a broad 15-neuron 1D stimulus bump
+  ($L_{\mathrm{sm}}$ motif) compared against a centered sigmoid $\mathrm{ReLU}(2\sigma(4(u_0 - \bar{y}_{\mathcal{N}})) - 1)$.}
   \label{fig:lateral-gaba-softmax}
 \end{figure}
 \begin{figure}[t]
   \centering
   \includegraphics[width=0.92\textwidth]{figures/topographic_2d_connectivity.pdf}
-  \caption{2D topographic sparse connectivity between adjacent layers: each neuron in layer $\ell$ draws unshared feedforward
-  synapses from a Gaussian-localized receptive field in layer $\ell - 1$ ($P(i \to j) \propto \exp(-\|r_i - r_j\|^2 / 2\sigma^2)$).}
+  \caption{2D topographic sparse connectivity and lateral inhibition: each neuron in layer $\ell$ draws unshared feedforward
+    synapses from a Gaussian-localized receptive field in layer $\ell - 1$ ($P(i \to j) \propto \exp(-\|r_i - r_j\|^2 / 2\sigma^2)$)
+    while receiving fixed intra-layer lateral $\mathrm{GABA}_A$ shunting from its local neighborhood $\mathcal{N}(j)$
+  (Eq.~\eqref{eq:lateral_gaba}).}
   \label{fig:topographic-2d}
 \end{figure}
 
 Now, unlike other inhibitory connections, these lateral shunting connections do not have synaptic weights that participate in plasticity.
-This was done primarily as a simplification so as to avoid an algebraic loop while calculation of the error signal.
+This was done primarily as a simplification so as to avoid an algebraic loop while calculating the error signal.
 
 \subsection{Closed-Loop Visual and Sensorimotor Circuitry}\label{subsec:sensorimotor}
 
@@ -687,8 +684,10 @@ layer~\citep{vanvreeswijk1996chaos}:
 \paragraph{V1-style unshared microcolumns.}
 
 The first module of our architecture is a three-layer visual stack $\mathrm{V1}_1 \to \mathrm{V1}_2 \to \mathrm{V1}_3$. For
-simplicity, we treat it as a compact stand-in for early dorsal-stream visual cortex (roughly $V1$ through $V2/MT$). $V1_1$
-detects local oriented motion transients, $V1_2$ integrates them over a wider patch, and $V1_3$ combines visual motion with a
+simplicity, we treat it as a compact stand-in for early dorsal-stream visual cortex (roughly $\mathrm{V1}$ through
+$\mathrm{V2/MT}$). $\mathrm{V1}_1$
+detects local oriented motion transients, $\mathrm{V1}_2$ integrates them over a wider patch, and $\mathrm{V1}_3$ combines visual
+motion with a
 motor efference copy to predict the next frame.
 
 Our tasks are very simple --- play the game of \emph{Pong}, or predict moving dots in a small visual field, and so a small visual region is
@@ -713,23 +712,23 @@ instance, in our \emph{Pong} model the input field is a $16 \times 16$ grid; at 
 neurons---one per orientation ($0^\circ$ to $157.5^\circ$ in $22.5^\circ$ steps)---and wire each neuron only to the input pixels
 inside its local $5 \times 5$ window (cropped at the edges) that lie along its corresponding orientation line.
 
-\paragraph{Proximally connected sensorimotor bridge ($L_{\mathrm{sm}}$).}
+\paragraph{Proximally connected sensorimotor bridge \texorpdfstring{($L_{\mathrm{sm}}$)}{(L\_sm)}.}
 
 As we alluded to in the last section, $\mathrm{V1}_2 \to \mathrm{V1}_3$ also receives a zero-order-hold motor efference
-copy $L_{\mathrm{motor}}[t-1]$ and predicts paired next-frame residuals $[\widehat{\Delta x}^+, \widehat{\Delta x}^-]$). This is projected
+copy $L_{\mathrm{motor}}[t-1]$ and predicts paired next-frame residuals $[\widehat{\Delta x}^+, \widehat{\Delta x}^-]$. This is projected
 into a proximally connected, $100\%$ inhibitory sensorimotor bridge $L_{\mathrm{sm}}$ (a 2D retinotopic sheet with broader
 receptive fields than V1 and Eq.~\eqref{eq:lateral_gaba} lateral $\mathrm{GABA}_A$ competition) that directly drives the motor
 neurons.
 
-\paragraph{Tonic pacemaker motor nuclei.}
+\paragraph{Tonic pacemaker motor nuclei.}\label{subsec:tonic}
 Antagonist motor outputs (e.g., $[\texttt{Left}, \texttt{Right}]$ in visual Pong) are modeled as tonically active pacemaker
 nuclei with positive resting potential $u_{\mathrm{rest},j} = 1.0 > \theta_j = 0$, driven solely by inhibitory afferents ($E_I <
 0$) from $L_{\mathrm{sm}}$ (mirroring tonically active motor output nuclei~\citep{apps2005cerebellar}):
 
 \begin{align}\label{eq:tonic_motor}
-u_j[t] &= \frac{g_L\, u_{\mathrm{rest},j} + \sum_{i \in \mathcal{E}_{\mathrm{in}}(j)} g_{ij}[t]\, E_I}{g_L + \sum_{i \in
-\mathcal{E}_{\mathrm{in}}(j)} g_{ij}[t]} \nonumber \\
-y_j[t] &= a_j\,\mathrm{ReLU}\bigl(u_j[t]\bigr) \in [0, 1].
+  u_j[t] &= \frac{g_L\, u_{\mathrm{rest},j} + \sum_{i \in \mathcal{E}_{\mathrm{in}}(j)} g_{ij}[t]\, E_I}{g_L + \sum_{i \in
+  \mathcal{E}_{\mathrm{in}}(j)} g_{ij}[t]} \nonumber \\
+  y_j[t] &= a_j\,\mathrm{ReLU}\bigl(u_j[t]\bigr) \in [0, 1].
 \end{align}
 
 When uninhibited, the pair rests symmetrically at $[1, 1]$ (\texttt{Stay}); inhibiting the opposing channel steers motion
@@ -737,32 +736,47 @@ smoothly within $[0, 1]$ without negative firing rates, dead-synapse ratcheting,
 (Fig.~\ref{fig:arch-system}).
 
 \begin{figure}[t]
-\centering
-\includegraphics[width=0.98\textwidth]{figures/architecture_cerebellar.png}
-\caption{Unified cortico-sensorimotor and optional cerebellar architecture for $16\times 16$ Visual Pong and deeper
-  multi-dimensional physics. Residual \texttt{ON}/\texttt{OFF} pairs ($L_0$) feed simplified V1 ($\mathrm{V1}_1 \to
-    \mathrm{V1}_2 \to \mathrm{V1}_3$, with zero-order-hold motor efference copy and local predictive credit via
-  \texttt{v1\_pred}), projecting into the parietal sensorimotor bridge ($L_{\mathrm{sm}}$). In Paper~1 Direct mode,
-  $L_{\mathrm{sm}}$ is $100\%$ inhibitory and drives the tonic excitatory motor nuclei ($L_{\mathrm{motor}}$) directly
-  (faint bypass arrow); for more complex dynamics requiring internal-model lookup, an optional cerebellar loop
-  ($L_{\mathrm{granule}} + \text{Golgi}$, dense forward-model supervision via $L_{g,\mathrm{pred}}$, and a $100\%$
-  inhibitory Purkinje bottleneck $L_{\mathrm{purkinje}}$) sits between an excitatory $L_{\mathrm{sm}}$ and
-$L_{\mathrm{motor}}$.}
-\label{fig:arch-system}
+  \centering
+  \includegraphics[width=0.98\textwidth]{figures/architecture_cerebellar.png}
+  \caption{Unified cortico-sensorimotor and optional cerebellar architecture for $16\times 16$ Visual Pong and deeper
+    multi-dimensional physics. Residual \texttt{ON}/\texttt{OFF} pairs ($L_0$) feed simplified V1 ($\mathrm{V1}_1 \to
+      \mathrm{V1}_2 \to \mathrm{V1}_3$, with zero-order-hold motor efference copy and local predictive credit via
+    \texttt{v1\_pred}), projecting into the parietal sensorimotor bridge ($L_{\mathrm{sm}}$). In the direct sensorimotor mode
+    evaluated here,
+    $L_{\mathrm{sm}}$ is $100\%$ inhibitory and drives the tonic excitatory motor nuclei ($L_{\mathrm{motor}}$) directly
+    (faint bypass arrow); for more complex dynamics requiring internal-model lookup, an optional cerebellar loop
+    ($L_{\mathrm{granule}} + \text{Golgi}$, dense forward-model supervision via $L_{g,\mathrm{pred}}$, and a $100\%$
+    inhibitory Purkinje bottleneck $L_{\mathrm{purkinje}}$) sits between an excitatory $L_{\mathrm{sm}}$ and
+  $L_{\mathrm{motor}}$.}
+  \label{fig:arch-system}
 \end{figure}
+
 We chose tonically firing motor neurons for a specific reason: if $L_{\mathrm{sm}}$ were excitatory and $L_{\mathrm{motor}}$
-were not tonic, actions that produce no motion in the visual field would drive the motor pathway toward low activity, starving
-local plasticity of active synapses. With tonic $L_{\mathrm{motor}}$ neurons, low $L_{\mathrm{sm}}$ activity leaves both
-opposing \texttt{Left} and \texttt{Right} channels symmetrically high (producing \texttt{Stay} while keeping the circuit alive),
-whereas higher inhibitory $L_{\mathrm{sm}}$ activity selectively suppresses the opposing channel to steer motion while naturally
-capping activity in $[0, 1]$. Ablations in Section~\ref{sec:results} demonstrate this directly. Quite remarkably, the brain is
-wired in the same way, with Deep Cerebellar Nuclei (DCN) neurons firing tonically under Purkinje inhibition; our simulation
-results offer a functional explanation for that evolutionary pattern.
+were not tonic, as the input error gets lower, the energy in the network lowers and this scenario is indistinguishable from
+when the error is low because there simply are no motor demands from the network. This results in a few problems. Firstly, plasticity of a
+well-performing network has a ceiling because at some level, before the error can be completely eliminated, we would have starved
+local plasticity of active synapses by giving it no motor input. Secondly, there is a significant difference in energy of the
+network when it is active and when it is inactive, and this makes our slow-homeostasis term not accurately reflect true activity.
+With tonic $L_{\mathrm{motor}}$ neurons, low $L_{\mathrm{sm}}$ activity leaves both opposing \texttt{Left} and \texttt{Right}
+channels symmetrically high (producing \texttt{Stay}) which, owing to the motor signal efference in the feedback loop, keeps some
+activity in the network. Higher inhibitory $L_{\mathrm{sm}}$ activity selectively suppresses the opposing channel to steer
+motion, and in the case where both $L_{\mathrm{motor}}$ neurons are suppressed, there is less energy in the feedback loop from
+the motor efference signal, but the network has enough energy from other sensory inputs. This keeps activity in the network at a
+healthy level, so homeostasis does not need to fight a sensorimotor loop that is only sporadically active. In our case of Pong,
+homeostasis would end up having a noticeable effect on performance during periods where the paddle was waiting for the ball to
+come to a predictable location, like a corner (during the occasional case where a ball may end up following a predictable loop).
+Ablations in Section~\ref{sec:results} demonstrate this directly. Quite remarkably, the brain is wired in the same way, with Deep Cerebellar
+Nuclei (DCN) neurons firing tonically under Purkinje inhibition; our observations from examining our simple analog offer a functional
+explanation for that evolutionary pattern. Similarly, regarding homeostasis during sensory droughts, cortical and
+thalamocortical loops in the real brain maintain low-rate ($\sim 0.5\text{--}2\;\mathrm{Hz}$) spontaneous background and
+pacemaker activity~\citep{steriade1993slow,buzsaki2014logdynamic}, which gives homeostasis a live floor without needing any
+stimulus. In our examples, apart from the motor neurons, we did not have a need for this homeostatic counterbalancing in the
+sensory modules.
 
 \section{Experimental Setup and Evaluation Protocol}\label{sec:setup}
 
 To isolate how each local mechanism contributes to multi-layer prediction, closed-loop sensorimotor control, and continual
-adaptation, we evaluate the Backout Backprop framework across three progressively richer benchmarks. All ablations are injected
+adaptation, we evaluate the BILP framework across three progressively richer benchmarks. All ablations are injected
 through non-invasive hooks around the unmodified core network modules (see Code Availability), ensuring that every comparison
 isolates a single mechanism under identical random seeds and input streams.
 
@@ -774,7 +788,8 @@ trajectories and processes $10{,}000$ online single-transition steps (batch size
 neurons) with $35\%$ local 2D Gaussian connectivity ($\sigma = 0.35$ across all layers), $6\%$ fixed inhibitory cells (with
 locked $\mathrm{GABA}_A$ biases $b_{ij} \equiv 0$), Eq.~\eqref{eq:soma_conductance}
 conductance integration ($g_L = 1$, $E = 2$), dendritic eligibility gating ($m_{ij} = \mathbf{1}[g_{ij} > 0]$), surprise-driven
-dopamine $K_{P,j}$ adaptation, and PI bias control ($K_{P,b,0} = 1.5 \times 10^{-3}$, $K_{I,b} = 1.5 \times 10^{-4}$). Deep 2-layer (\texttt{B1})
+dopamine $K_{P,j}$ adaptation, and PI bias control ($K_{P,b,0} = 1.5 \times 10^{-3}$, $K_{I,b} = 1.5 \times 10^{-4}$). Deep
+2-layer (\texttt{B1})
 and 3-layer (\texttt{B2}--\texttt{B3}) stacks propagate local credit through the plasticity-replay rule of Eq.~\eqref{eq:backout_credit}.
 
 After online training, weights and homeostatic traces are frozen and evaluated across $256$ held-out transitions using five
@@ -783,7 +798,7 @@ error reduction $100 \times (1 - \mathrm{Eval\ MSE} / \mathrm{Persist\ MSE})$; (
 accuracy $\mathbf{1}[\arg\max(x_t + \widehat{\Delta x}_t) = p_{t+1}]$; (iv) \textbf{Active Edge \%}, the per-step fraction of
 synapses with open dendritic gates ($g_{ij} > 0$); and (v) \textbf{Dead Hidden \%}, the fraction of hidden neurons outputting
 zero across held-out steps. Variant \texttt{A4} additionally injects zero-mean pixel noise ($\sigma = 0.08$) and a constant offset
-($+0.05$) to probe bias drift rejection by $K_I$.
+($+0.05$) to test robustness to noisy, shifted inputs.
 
 \subsection{Closed-Loop \texorpdfstring{$16\times 16$}{16x16} Visual Pong and Online Backprop Baseline}\label{subsec:setup_pong}
 
@@ -800,8 +815,8 @@ Each run begins with open-loop stochastic calibration over $120$ sample frames t
 followed by random motor exploration until held-out dynamic-playfield MSE improvement exceeds $15\%$ (checked every $500$ steps,
 capped at $2{,}000$ steps), and then closed-loop online goal play with motor exploration noise annealing from $\sigma = 0.08$ to
 $0.015$ over $8{,}000$ steps and outcome-driven dopamine modulation of $K_{P,j}$ upon ball hits and misses. Section~C sweeps $15$
-mechanistic Pong ablations (\texttt{C1}, \texttt{C3}--\texttt{C11}) over $15{,}000$ steps ($8$-channel $\mathrm{V1}_2$ /
-$2$-channel $L_{\mathrm{sm}}$,
+mechanistic Pong ablations (\texttt{C1}, \texttt{C3}--\texttt{C12}) over $15{,}000$ steps ($8$-channel $\mathrm{V1}_2$ /
+  $2$-channel $L_{\mathrm{sm}}$,
 $3$ seeds $42\text{--}44$, $50$-episode frozen evaluation of $80$ steps each). Section~D scales width ($16$-channel
 $\mathrm{V1}_2/\mathrm{V1}_3$, $4{,}096$ units each) over $40{,}000$ steps across $5$ seeds ($42\text{--}46$) with $100$-episode
 top-spawn evaluation. We also compare visual prediction against a matched-receptive-field, 3-layer spatial convolutional network
@@ -819,18 +834,19 @@ $\mathrm{PadW} = 3$) and subject them to abrupt regime shifts without resetting 
 Across four protocols (\texttt{P1}--\texttt{P4}), all metrics are evaluated over $40$ frozen held-out episodes ($80$ steps/episode) every
 $500$ steps for the first $3{,}000$ post-shift steps and every $1{,}000$ steps thereafter:
 \begin{itemize}
-\item \textbf{P1 (Effector slip shift, $12\mathrm{k}$ steps):} Ball speed stays $1\times$, while the paddle fails to execute
-  commanded moves with probability $\texttt{paddle\_slip} = 0.35$, testing motor re-calibration under attenuated gain. It is important to
-  note that speed is the speed in both \texttt{x} and \texttt{y} axes, so doubling the speed increases the velocity vector by a factor of 4.
-  At that rate, there are several cases where it is impossible for the ball to be intercepted, so a lower hit rate is inevitable.
-\item \textbf{P2 (Sensory physics shift, $12\mathrm{k}$ steps):} Slip is $0$, while maximum ball speed doubles ($2\times$),
-  introducing out-of-distribution $2\text{-px/tick}$ motion and $2{:}1$ slopes.
-\item \textbf{P3 (Combined $A \to B \to A$ sawtooth, $15\mathrm{k} + 10\mathrm{k}$ steps):} Simultaneous $2\times$ speed and
-  $30\%$ slip for $15{,}000$ steps (Phase~1, Regime~B), followed immediately by a $10{,}000$-step return to nominal
-  $1\times$/$0\%$ Regime~A (Phase~2), with periodic baseline-retention probes during Phase~1.
-\item \textbf{P4 (Scratch control on Regime~B, $15\mathrm{k}$ steps):} Freshly initialized models trained for $15{,}000$ steps
-  directly on $2\times$ speed and $30\%$ slip over an equal post-shift step budget, isolating positive forward transfer
-  from loss of plasticity.
+  \item \textbf{P1 (Effector slip shift, $12\mathrm{k}$ steps):} Ball speed stays $1\times$, while the paddle fails to execute
+    commanded moves with probability $\texttt{paddle\_slip} = 0.35$, testing motor re-calibration under attenuated gain.
+  \item \textbf{P2 (Sensory physics shift, $12\mathrm{k}$ steps):} Slip is $0$, while maximum ball speed doubles ($2\times$),
+    introducing out-of-distribution $2\text{-px/tick}$ motion and $2{:}1$ slopes. Note that speed applies independently along
+    both the \texttt{x} and \texttt{y} axes, so doubling maximum speed increases the number of possible velocity vectors by a
+    factor of $4$; because paddle speed does not increase, several trajectories become physically impossible to intercept, making
+    a lower hit-rate ceiling inevitable.
+  \item \textbf{P3 (Combined $A \to B \to A$ sawtooth, $15\mathrm{k} + 10\mathrm{k}$ steps):} Simultaneous $2\times$ speed and
+    $30\%$ slip for $15{,}000$ steps (Phase~1, Regime~B), followed immediately by a $10{,}000$-step return to nominal
+    $1\times$/$0\%$ Regime~A (Phase~2), with periodic baseline-retention probes during Phase~1.
+  \item \textbf{P4 (Scratch control on Regime~B, $15\mathrm{k}$ steps):} Freshly initialized models trained for $15{,}000$ steps
+    directly on $2\times$ speed and $30\%$ slip over an equal post-shift step budget, isolating positive forward transfer
+    from loss of plasticity.
 \end{itemize}
 We track adaptation speed (steps to $80\% / 90\%$ of each phase's peak Eval Hit and IntMSE), adaptive motor gain
 $K_{P,w,\mathrm{mot}}$, mean weight norm $\bar{w}$, and dormant unit percentages ($F_j < 10^{-6}$) in $\mathrm{V1}_2$ and
@@ -867,41 +883,39 @@ improvement up ($+79.1\%$ vs.\ $+77.5\%$) while doubling active edges ($3.9\% \t
 (Section~\ref{subsec:res_pong15k}).
 
 \begin{table}[h]
-\caption{Section~A: 1-layer $6\times 6$ Moving Dot ablations ($16\times 16$ 2D retinotopic hidden layer, $35\%$ local Gaussian
-connectivity, $10{,}000$ online steps, $3$ seeds $42\text{--}44$, Mean $\pm$ Std).}\label{tab:res_dot1l}
-\fontsize{6.5}{8}\selectfont
-\setlength{\tabcolsep}{1.5pt}
-\begin{tabular}{@{}lp{0.20\textwidth}cccccc@{}}
-  \toprule
-  ID & Variant & Eval & MSE & Pos & $\Delta$ Base & Act. & Time \\
-  & & MSE & Impr (\%) & Acc (\%) & (pts) & Edge (\%) & (s) \\
-  \midrule
-  \texttt{A1} & Full BILP (2D $16\times 16$, DA $K_P$, $b_{ij}$+AIS) & $0.01251{\pm}0.00206$ & $+77.5{\pm}3.7$ & $86.8{\pm}3.5$ & Base
-  (ON) & $3.9{\pm}0.1$ & $25.2{\pm}1.5$ \\
-  \texttt{A2} & Frozen hidden layers (output-only) & $0.02188{\pm}0.00119$ & $+60.6{\pm}2.1$ & $39.2{\pm}1.8$ & $-16.9/-47.7$ &
-  $4.1{\pm}0.0$ & $20.3{\pm}0.4$ \\
-  \texttt{A3a} & No bias plasticity ($K_{P,b}=0, K_I=0$) & $0.01135{\pm}0.00168$ & $+79.6{\pm}3.0$ & $88.7{\pm}3.6$ &
-  $+2.1/+1.8$ & $4.1{\pm}0.0$ & $25.7{\pm}0.5$ \\
-  \texttt{A3b} & Fixed $K_P$ (no gain adapt.) & $0.01172{\pm}0.00132$ & $+78.9{\pm}2.4$ & $87.9{\pm}3.5$ & $+1.4/+1.0$ &
-  $3.9{\pm}0.0$ & $27.2{\pm}0.6$ \\
-  \texttt{A3d} & Cosine persistence $K_P$ & $0.01095{\pm}0.00117$ & $+80.3{\pm}2.1$ & $87.1{\pm}3.1$ & $+2.8/+0.3$ &
-  $3.3{\pm}0.1$ & $42.0{\pm}7.9$ \\
-  \texttt{A4a} & Noisy/offset ($\sigma=0.08, +0.05$), $K_I>0$ & $0.01591{\pm}0.00181$ & $+71.4{\pm}3.3$ & $75.7{\pm}2.9$ &
-  Noisy Base & $19.1{\pm}1.2$ & $42.9{\pm}2.4$ \\
-  \texttt{A4b} & Noisy/offset ($\sigma=0.08, +0.05$), $K_I=0$ & $0.01622{\pm}0.00285$ & $+70.8{\pm}5.1$ & $77.9{\pm}7.2$ &
-  $-0.6/+2.2$ & $20.7{\pm}1.1$ & $39.2{\pm}4.0$ \\
-  \texttt{A5a} & No somatic AIS ($\theta_j = 0$) & $0.01248{\pm}0.00221$ & $+77.5{\pm}4.0$ & $86.6{\pm}4.6$ & $+0.1/-0.3$ &
-  $3.9{\pm}0.1$ & $29.6{\pm}0.1$ \\
-  \texttt{A5b} & No dendritic bias ($b_{ij} = 0$) & $0.01162{\pm}0.00050$ & $+79.1{\pm}0.9$ & $89.7{\pm}2.7$ & $+1.6/+2.9$
-  & $7.8{\pm}0.5$ & $34.9{\pm}0.4$ \\
-  \texttt{A6} & Dense narrow ($64$ units, $100\%$ conn.) & $0.02332{\pm}0.00164$ & $+58.0{\pm}3.0$ & $43.2{\pm}4.2$ &
-  $-19.5/-43.6$ & $6.5{\pm}0.5$ & $14.1{\pm}1.9$ \\
-  \texttt{A7} & No eligibility gating (all edges) & $0.01406{\pm}0.00261$ & $+74.7{\pm}4.7$ & $78.0{\pm}10.6$ & $-2.8/-8.9$ &
-  $2.7{\pm}0.4$ & $25.0{\pm}0.2$ \\
-  \texttt{A8} & $\mathrm{GABA}_A$ inhibitory bias unlocked & $0.01302{\pm}0.00223$ & $+76.6{\pm}4.0$ & $84.9{\pm}2.8$ &
-  $-0.9/-2.0$ & $3.2{\pm}0.0$ & $25.0{\pm}0.5$ \\
-  \botrule
-\end{tabular}%
+  \caption{Section~A: 1-layer $6\times 6$ Moving Dot ablations ($16\times 16$ 2D retinotopic hidden layer, $35\%$ local Gaussian
+  connectivity, $10{,}000$ online steps, $3$ seeds $42\text{--}44$, Mean $\pm$ Std).}\label{tab:res_dot1l}
+  \fontsize{6.5}{8}\selectfont
+  \setlength{\tabcolsep}{1.5pt}
+  \begin{tabular}{@{}lp{0.20\textwidth}cccccc@{}}
+    \toprule
+    ID & Variant & Eval & MSE & Pos & $\Delta$ Base & Act. & Time \\
+    & & MSE & Impr (\%) & Acc (\%) & (pts) & Edge (\%) & (s) \\
+    \midrule
+    \texttt{A1} & Full BILP (2D $16\times 16$, DA $K_P$, $b_{ij}$+AIS) & $0.01251{\pm}0.00206$ & $+77.5{\pm}3.7$ & $86.8{\pm}3.5$ & Base
+    (ON) & $3.9{\pm}0.1$ & $25.2{\pm}1.5$ \\
+    \texttt{A2} & Frozen hidden layers (output-only) & $0.02188{\pm}0.00119$ & $+60.6{\pm}2.1$ & $39.2{\pm}1.8$ & $-16.9/-47.7$ &
+    $4.1{\pm}0.0$ & $20.3{\pm}0.4$ \\
+    \texttt{A3a} & No bias plasticity ($K_{P,b}=0, K_I=0$) & $0.01135{\pm}0.00168$ & $+79.6{\pm}3.0$ & $88.7{\pm}3.6$ &
+    $+2.1/+1.8$ & $4.1{\pm}0.0$ & $25.7{\pm}0.5$ \\
+    \texttt{A3b} & Fixed $K_P$ (no gain adapt.) & $0.01172{\pm}0.00132$ & $+78.9{\pm}2.4$ & $87.9{\pm}3.5$ & $+1.4/+1.0$ &
+    $3.9{\pm}0.0$ & $27.2{\pm}0.6$ \\
+    \texttt{A3d} & Cosine persistence $K_P$ & $0.01095{\pm}0.00117$ & $+80.3{\pm}2.1$ & $87.1{\pm}3.1$ & $+2.8/+0.3$ &
+    $3.3{\pm}0.1$ & $42.0{\pm}7.9$ \\
+    \texttt{A4} & Noisy/offset ($\sigma=0.08, +0.05$) & $0.01591{\pm}0.00181$ & $+71.4{\pm}3.3$ & $75.7{\pm}2.9$ &
+    $-6.1/-11.2$ & $19.1{\pm}1.2$ & $42.9{\pm}2.4$ \\
+    \texttt{A5a} & No somatic AIS ($\theta_j = 0$) & $0.01248{\pm}0.00221$ & $+77.5{\pm}4.0$ & $86.6{\pm}4.6$ & $+0.1/-0.3$ &
+    $3.9{\pm}0.1$ & $29.6{\pm}0.1$ \\
+    \texttt{A5b} & No dendritic bias ($b_{ij} = 0$) & $0.01162{\pm}0.00050$ & $+79.1{\pm}0.9$ & $89.7{\pm}2.7$ & $+1.6/+2.9$
+    & $7.8{\pm}0.5$ & $34.9{\pm}0.4$ \\
+    \texttt{A6} & Dense narrow ($64$ units, $100\%$ conn.) & $0.02332{\pm}0.00164$ & $+58.0{\pm}3.0$ & $43.2{\pm}4.2$ &
+    $-19.5/-43.6$ & $6.5{\pm}0.5$ & $14.1{\pm}1.9$ \\
+    \texttt{A7} & No eligibility gating (all edges) & $0.01406{\pm}0.00261$ & $+74.7{\pm}4.7$ & $78.0{\pm}10.6$ & $-2.8/-8.9$ &
+    $2.7{\pm}0.4$ & $25.0{\pm}0.2$ \\
+    \texttt{A8} & $\mathrm{GABA}_A$ inhibitory bias unlocked & $0.01302{\pm}0.00223$ & $+76.6{\pm}4.0$ & $84.9{\pm}2.8$ &
+    $-0.9/-2.0$ & $3.2{\pm}0.0$ & $25.0{\pm}0.5$ \\
+    \botrule
+  \end{tabular}%
 \end{table}
 
 \subsection{Deep Moving Dot: 2-Layer and 3-Layer Scaling}\label{subsec:res_dotdeep}
@@ -911,45 +925,49 @@ Fig.~\ref{fig:ablation_summary}a) shows that depth improves accuracy---reaching 
 seed $42$, $+83.0\%$ MSE) and sustaining $84.2\% \pm 20.5\%$ ($96.9\%$ on seed $42$, $+74.8\%$ MSE) at 3 layers---while
 exposing two strict requirements for multi-layer local learning:
 \begin{enumerate}
-\item \textbf{Divisively normalized conductance prevents representation collapse:} Replacing Eq.~\eqref{eq:soma_conductance}
-  conductance integration with additive current summation causes complete collapse to $+0.0\%$ MSE ($0.0\%$ Pos Acc) at both
-  depth $2$ (\texttt{B1b}: $-83.0\;\mathrm{pts}$, $87.0\%$ dead hidden units) and depth $3$ (\texttt{B2b}: $-74.8\;\mathrm{pts}$,
-  $91.3\%$ dead hidden units). This shows that normalization at the neuron level is essential once signals pass through
-  multiple local layers.
-\item \textbf{Plasticity-replay credit and paired ON/OFF targets succeed where $1/w$ inversion fails:} In 3-layer stacks,
-  propagating upstream requests from local synaptic plasticity (\texttt{B2a}, Eq.~\eqref{eq:backout_credit}) sustains $43.5\%$
-  hidden activity, $+74.8\% \pm 9.3\%$ MSE improvement, and $84.2\%$ Pos Acc. By contrast, naive $1/w$ weight inversion
-  (\texttt{B2c}) kills $100.0\% \pm 0.0\%$ of hidden neurons ($+0.0\%$ MSE), performing worse than leaving hidden layers
-  completely frozen (\texttt{B2d}: $+0.5\%$). Collapsing terminal ON/OFF targets into net differences $[e, -e]$ (\texttt{B3})
-  degrades 3-layer MSE by $-27.3\;\mathrm{pts}$ ($+47.5\%$) and slashes Pos Acc from $84.2\%$ to $28.3\%$.
+  \item \textbf{Divisively normalized conductance prevents representation collapse:} Replacing Eq.~\eqref{eq:soma_conductance}
+    conductance integration with additive current summation causes complete collapse to $+0.0\%$ MSE ($0.0\%$ Pos Acc) at both
+    depth $2$ (\texttt{B1b}: $-83.0\;\mathrm{pts}$, $87.0\%$ dead hidden units) and depth $3$ (\texttt{B2b}: $-74.8\;\mathrm{pts}$,
+    $91.3\%$ dead hidden units). This shows that normalization at the neuron level is essential once signals pass through
+    multiple local layers.
+  \item \textbf{Multi-hop local credit and separate ON/OFF targets are both required in 3-layer stacks (\texttt{B2a},
+    \texttt{B2d}, \texttt{B3}):}
+    Propagating upstream requests from local synaptic plasticity (\texttt{B2a}, Eq.~\eqref{eq:backout_credit}) sustains $43.5\%$
+    hidden activity, $+74.8\% \pm 9.3\%$ MSE improvement, and $84.2\%$ Pos Acc across two hidden layers---whereas freezing the
+    hidden layers (\texttt{B2d}) stalls at $+0.5\%$ MSE and $0.0\%$ Pos Acc, confirming that multi-hop local credit is doing the
+    representation learning rather than the readout alone. Equally important is how error is delivered to paired ON/OFF output
+    neurons. In full BILP, each pixel's target change $\Delta x$ is split into separate non-negative targets
+    ($\mathrm{ReLU}(\Delta x)$ for ON and $\mathrm{ReLU}(-\Delta x)$ for OFF) so the active channel matches the target while
+    the silent channel is actively pushed toward zero. In \texttt{B3} (\emph{net-diff $[e, -e]$}), both channels instead receive
+    opposite signs of one combined error $e = \Delta x - (y^+ - y^-)$. Because that error only constrains the difference
+    $y^+ - y^-$, both neurons can fire simultaneously and cancel each other out, wasting capacity and muddying upstream credit:
+    3-layer MSE drops by $-27.3\;\mathrm{pts}$ ($+47.5\%$) and Pos Acc falls from $84.2\%$ to $28.3\%$.
 \end{enumerate}
 
 \begin{table}[h]
-\caption{Section~B: Deep Moving Dot ($2$-layer and $3$-layer 2D $16\times 16$ retinotopic, $10{,}000$ steps, $3$ seeds
-$42\text{--}44$, Mean $\pm$ Std).}\label{tab:res_dotdeep}
-\fontsize{6.5}{8}\selectfont
-\setlength{\tabcolsep}{1.5pt}
-\begin{tabular}{@{}lp{0.22\textwidth}cccccc@{}}
-  \toprule
-  ID & Variant & Eval & MSE & $\Delta$ Base & Pos & Dead & Time \\
-  & & MSE & Impr (\%) & (pts) & Acc (\%) & Hid. (\%) & (s) \\
-  \midrule
-  \texttt{B1a} & 2L Full BILP (Eq.~\eqref{eq:soma_conductance} cond.) & $0.00943{\pm}0.00448$ & $+83.0{\pm}8.1$ & 2L Base &
-  $95.3{\pm}7.5$ & $71.3{\pm}1.7$ & $62.2{\pm}0.9$ \\
-  \texttt{B1b} & 2L Additive (current-based) & $0.05556{\pm}0.00000$ & $+0.0{\pm}0.0$ & $-83.0$ & $0.0{\pm}0.0$ &
-  $87.0{\pm}0.6$ & $44.0{\pm}3.1$ \\
-  \texttt{B2a} & 3L Full BILP (cond. + $\Delta w$ credit) & $0.01401{\pm}0.00518$ & $+74.8{\pm}9.3$ & 3L Base & $84.2{\pm}20.5$ &
-  $56.5{\pm}2.3$ & $133.2{\pm}16.1$ \\
-  \texttt{B2b} & 3L Additive (current-based) & $0.05556{\pm}0.00000$ & $+0.0{\pm}0.0$ & $-74.8$ & $0.0{\pm}0.0$ &
-  $91.3{\pm}0.4$ & $68.0{\pm}11.5$ \\
-  \texttt{B2c} & 3L Naive $1/w$ inverse replay & $0.05556{\pm}0.00000$ & $+0.0{\pm}0.0$ & $-74.8$ & $0.0{\pm}0.0$ &
-  $100.0{\pm}0.0$ & $69.0{\pm}2.7$ \\
-  \texttt{B2d} & 3L Frozen hidden layers & $0.05525{\pm}0.00013$ & $+0.5{\pm}0.2$ & $-74.2$ & $0.0{\pm}0.0$ & $62.7{\pm}0.2$ &
-  $25.3{\pm}0.4$ \\
-  \texttt{B3} & 3L Legacy net-diff $[e, -e]$ & $0.02917{\pm}0.00099$ & $+47.5{\pm}1.8$ & $-27.3$ & $28.3{\pm}5.9$ &
-  $51.1{\pm}2.1$ & $71.7{\pm}1.1$ \\
-  \botrule
-\end{tabular}%
+  \caption{Section~B: Deep Moving Dot ($2$-layer and $3$-layer 2D $16\times 16$ retinotopic, $10{,}000$ steps, $3$ seeds
+  $42\text{--}44$, Mean $\pm$ Std).}\label{tab:res_dotdeep}
+  \fontsize{6.5}{8}\selectfont
+  \setlength{\tabcolsep}{1.5pt}
+  \begin{tabular}{@{}lp{0.22\textwidth}cccccc@{}}
+    \toprule
+    ID & Variant & Eval & MSE & $\Delta$ Base & Pos & Dead & Time \\
+    & & MSE & Impr (\%) & (pts) & Acc (\%) & Hid. (\%) & (s) \\
+    \midrule
+    \texttt{B1a} & 2L Full BILP (Eq.~\eqref{eq:soma_conductance} cond.) & $0.00943{\pm}0.00448$ & $+83.0{\pm}8.1$ & 2L Base &
+    $95.3{\pm}7.5$ & $71.3{\pm}1.7$ & $62.2{\pm}0.9$ \\
+    \texttt{B1b} & 2L Additive (current-based) & $0.05556{\pm}0.00000$ & $+0.0{\pm}0.0$ & $-83.0$ & $0.0{\pm}0.0$ &
+    $87.0{\pm}0.6$ & $44.0{\pm}3.1$ \\
+    \texttt{B2a} & 3L Full BILP (cond. + $\Delta w$ credit) & $0.01401{\pm}0.00518$ & $+74.8{\pm}9.3$ & 3L Base & $84.2{\pm}20.5$ &
+    $56.5{\pm}2.3$ & $133.2{\pm}16.1$ \\
+    \texttt{B2b} & 3L Additive (current-based) & $0.05556{\pm}0.00000$ & $+0.0{\pm}0.0$ & $-74.8$ & $0.0{\pm}0.0$ &
+    $91.3{\pm}0.4$ & $68.0{\pm}11.5$ \\
+    \texttt{B2d} & 3L Frozen hidden layers & $0.05525{\pm}0.00013$ & $+0.5{\pm}0.2$ & $-74.2$ & $0.0{\pm}0.0$ & $62.7{\pm}0.2$ &
+    $25.3{\pm}0.4$ \\
+    \texttt{B3} & 3L Net-diff $[e, -e]$ ON/OFF & $0.02917{\pm}0.00099$ & $+47.5{\pm}1.8$ & $-27.3$ & $28.3{\pm}5.9$ &
+    $51.1{\pm}2.1$ & $71.7{\pm}1.1$ \\
+    \botrule
+  \end{tabular}%
 \end{table}
 
 \subsection{\texorpdfstring{$16\times 16$}{16x16} Pong Mechanistic Ablations}\label{subsec:res_pong15k}
@@ -959,102 +977,123 @@ the canonical full model (\texttt{C1}) achieves $+68.1\% \pm 1.9\%$ interior pla
 $58.1\% \pm 3.2\%$ online Train Hit Rate, and $72.0\% \pm 6.4\%$ held-out 50-episode Eval Hit Rate while keeping mutual motor
 saturation low ($\texttt{both}>0.95$: $2.9\%$). Every core architectural component leaves a distinct signature when ablated:
 \begin{itemize}
-\item \textbf{Excitatory dendritic bias is essential in closed loop (\texttt{C5}):} Contrary to the trivial 1-layer dot gain in
-  \texttt{A5b}, zeroing $b_{ij}$ in Pong collapses Eval Hit Rate by $-43.9\;\mathrm{pts}$ ($72.0\% \to 28.0\%$), cuts IntMSE by
-  $-22.5\;\mathrm{pts}$ ($+68.1\% \to +45.6\%$), nearly doubles motor co-saturation ($2.9\% \to 5.7\%$), and slows wall
-  time $1.26\times$ ($171.6\;\mathrm{s} \to 215.5\;\mathrm{s}$) because dense gate openings flood downstream layers.
-\item \textbf{Unified Eq.~\eqref{eq:lateral_gaba} lateral $\mathrm{GABA}_A$ inhibition beats softmax, hard argmax, and
-  weak $\gamma$ (\texttt{C7a}--\texttt{C7d}):} Removing lateral competition (\texttt{C7c}) drops $-41.3\;\mathrm{pts}$ IntMSE ($+26.9\%$)
-  and $-37.3\;\mathrm{pts}$ Eval Hit ($34.7\%$). Halving inhibition to $\gamma = 0.5$ (\texttt{C7d}) still loses
-  $-23.2\;\mathrm{pts}$ IntMSE and $-24.5\;\mathrm{pts}$ Hit ($47.5\%$). Replacing conductance shunting with hard
-  argmax (\texttt{C7b}) loses $-17.3\;\mathrm{pts}$ IntMSE and $-10.6\;\mathrm{pts}$ Hit ($61.4\%$), while non-local masked
-  softmax (\texttt{C7a}) loses $-6.8\;\mathrm{pts}$ IntMSE ($+61.3\%$) and runs slower ($189.2\;\mathrm{s}$ vs.\
-  $171.6\;\mathrm{s}$).
-\item \textbf{Conductance shunting, locked $\mathrm{GABA}_A$ bias, and tonic motor rest (\texttt{C3}, \texttt{C3b},
-  \texttt{C4}, \texttt{C8}):}
-  Removing conductance integration (\texttt{C3}) degrades Eval Hit by $-8.1\;\mathrm{pts}$ ($63.9\%$) and spikes motor
-  co-saturation $3.7\times$ ($2.9\% \to 10.6\%$), while adding softmax on $L_{\mathrm{motor}}$ (\texttt{C3b}) drops Hit by
-  $-15.9\;\mathrm{pts}$ ($56.1\%$). Unlocking inhibitory $\mathrm{GABA}_A$ biases (\texttt{C4}) drops Eval Hit by
-  $-7.8\;\mathrm{pts}$ ($64.1\%$), and removing tonic pacemaker drive (\texttt{C8}: $u_{\mathrm{rest}} = 0$, $s = +1$) collapses
-  Pong control to near-random ($24.2\%$, $-47.7\;\mathrm{pts}$). Notably, in \texttt{C3}, \texttt{C3b}, \texttt{C4}, and
-  \texttt{C8}, impaired motor
-  control misses the ball and eliminates unpredictable paddle-induced bounces, leaving V1 predicting simpler near-linear
-  trajectories---explaining their slight apparent $+1.8$ to $+5.0\;\mathrm{pts}$ uptick in shallow $15\mathrm{k}$ IntMSE
-  despite broken task control.
-\item \textbf{Per-channel ON/OFF, $K_D$, $K_P$, and $K_I$ (\texttt{C6}, \texttt{C9}--\texttt{C11}):} Collapsing ON/OFF targets
-  to net differences
-  $[e, -e]$ (\texttt{C6}) drops $-13.6\;\mathrm{pts}$ IntMSE ($+54.6\%$) and $-6.5\;\mathrm{pts}$ Hit ($65.4\%$). Zeroing
-  derivative damping (\texttt{C9}, $K_D=0$) drops online Train Hit by $-6.7\;\mathrm{pts}$ ($58.1\% \to 51.4\%$) while
-  matching Eval Hit ($72.2\%$) and edging $+2.6\;\mathrm{pts}$ IntMSE at $15\mathrm{k}$. Switching dopamine $K_P$
-  to cosine (\texttt{C10a}) drops $-2.2\;\mathrm{pts}$ IntMSE and $-0.3\;\mathrm{pts}$ Hit, zeroing $K_I$ (\texttt{C11}) drops
-  $-1.3\;\mathrm{pts}$ IntMSE ($-1.6\;\mathrm{pts}$ Train Hit, $+3.2\;\mathrm{pts}$ Eval Hit), and fixed $K_P$
-  (\texttt{C10b}) remains within $0.1\;\mathrm{pts}$ IntMSE at $15\mathrm{k}$ prior to non-stationary shifts
-  (Section~\ref{subsec:res_plasticity}). Under sparse pixel noise ($p = 0.06$, $\sigma = 0.08$, $\approx 15$ noisy pixels per
-  frame), BILP retains strong visual prediction and playability: keeping $K_I > 0$ (\texttt{C11a}) improves noisy visual IntMSE
-  by $+3.0\;\mathrm{pts}$ across all three seeds ($+63.6\%$ vs.\ $+60.6\%$ in \texttt{C11b}) and matches online Train Hit
-  ($59.0\%$ vs.\ $58.7\%$), while $K_I = 0$ (\texttt{C11b}) scores higher on frozen Eval Hit ($72.7\%$ vs.\ $58.0\%$) because
-  $L_0$ temporal differencing already cancels static pixel offsets.
+  \item \textbf{Excitatory dendritic bias is essential in closed loop (\texttt{C5}):} Contrary to the trivial 1-layer dot gain in
+    \texttt{A5b}, zeroing $b_{ij}$ in Pong collapses Eval Hit Rate by $-43.9\;\mathrm{pts}$ ($72.0\% \to 28.0\%$), cuts IntMSE by
+    $-22.5\;\mathrm{pts}$ ($+68.1\% \to +45.6\%$), nearly doubles motor co-saturation ($2.9\% \to 5.7\%$), and slows wall
+    time $1.26\times$ ($171.6\;\mathrm{s} \to 215.5\;\mathrm{s}$) because dense gate openings flood downstream layers.
+  \item \textbf{Unified Eq.~\eqref{eq:lateral_gaba} lateral $\mathrm{GABA}_A$ inhibition beats softmax, hard argmax, and
+    weak $\gamma$ (\texttt{C7a}--\texttt{C7d}):} Removing lateral competition (\texttt{C7c}) drops $-41.3\;\mathrm{pts}$ IntMSE ($+26.9\%$)
+    and $-37.3\;\mathrm{pts}$ Eval Hit ($34.7\%$). Halving inhibition to $\gamma = 0.5$ (\texttt{C7d}) still loses
+    $-23.2\;\mathrm{pts}$ IntMSE and $-24.5\;\mathrm{pts}$ Hit ($47.5\%$). Replacing conductance shunting with hard
+    argmax (\texttt{C7b}) loses $-17.3\;\mathrm{pts}$ IntMSE and $-10.6\;\mathrm{pts}$ Hit ($61.4\%$), while non-local masked
+    softmax (\texttt{C7a}) loses $-6.8\;\mathrm{pts}$ IntMSE ($+61.3\%$) and runs slower ($189.2\;\mathrm{s}$ vs.\
+    $171.6\;\mathrm{s}$). The intuition for this mechanism is clear, if the predicted ball position is probabilistically distributed around
+    a region, the pixel with the highest probability needs to be hyperpolarized. This subsequently helps give motor modules a crisp input.
+  \item \textbf{Conductance shunting, locked $\mathrm{GABA}_A$ bias, and tonic motor rest (\texttt{C3}, \texttt{C3b},
+    \texttt{C4}, \texttt{C8}):}
+    Removing conductance integration (\texttt{C3}) degrades Eval Hit by $-8.1\;\mathrm{pts}$ ($63.9\%$) and spikes motor
+    co-saturation $3.7\times$ ($2.9\% \to 10.6\%$), while adding softmax on $L_{\mathrm{motor}}$ (\texttt{C3b}) drops Hit by
+    $-15.9\;\mathrm{pts}$ ($56.1\%$). Unlocking inhibitory $\mathrm{GABA}_A$ biases (\texttt{C4}) drops Eval Hit by
+    $-7.8\;\mathrm{pts}$ ($64.1\%$), and removing tonic pacemaker drive (\texttt{C8}: $u_{\mathrm{rest}} = 0$, $s = +1$) collapses
+    Pong control to near-random ($24.2\%$, $-47.7\;\mathrm{pts}$). Notably, in \texttt{C3}, \texttt{C3b}, \texttt{C4}, and
+    \texttt{C8}, impaired motor
+    control misses the ball and eliminates unpredictable paddle-induced bounces, leaving V1 predicting simpler near-linear
+    trajectories---explaining their slight apparent $+1.8$ to $+5.0\;\mathrm{pts}$ uptick in shallow $15\mathrm{k}$ IntMSE
+    despite broken task control.
+  \item \textbf{Per-channel ON/OFF(\texttt{C6}):} Collapsing ON/OFF targets to net differences
+    $[e, -e]$ (\texttt{C6}) drops $-13.6\;\mathrm{pts}$ IntMSE ($+54.6\%$) and $-6.5\;\mathrm{pts}$ Hit ($65.4\%$).
+  \item \textbf{The importance of the derivative control in synaptic plasticity (\texttt{C9}):}
+    While just the ablation number doens't capture this nuance adequately (\texttt{C9} doesn't appear too different from the baseline),
+    zeroing derivative damping (\texttt{C9}, $K_D=0$) exposes its transient-acceleration role (Fig.~\ref{fig:kd_convergence}). Without
+    $K_D$, held-out motor accuracy lags behind during learning ($49.8\%$ vs.\ $70.9\%$ at $10\mathrm{k}$ steps,
+    $-21.1\;\mathrm{pts}$) before catching up to the same ceiling by $15\mathrm{k}$ ($72.2\%$ vs.\ $72.0\%$ in
+    Table~\ref{tab:res_pong15k}), leaving cumulative online Train Hit $-6.7\;\mathrm{pts}$ lower ($51.4\%$ vs.\ $58.1\%$) while
+    V1 IntMSE edges $+2.6\;\mathrm{pts}$ higher.
+  \item \textbf{$K_P$ regulation using dopamine style rewards (\texttt{C10}):}
+    Switching dopamine-style rewards from regulating $K_P$ to an alternate mechanism based on cosine similarity (\texttt{C10a}) drops
+    $-2.2\;\mathrm{pts}$ IntMSE and $-0.3\;\mathrm{pts}$ Hit. In this alternate version $K_{P,j}$ can instead be adapted from the cosine
+    similarity $p_j[t] \in [-1, +1]$ between incoming corrections $c_{ij}[t]$ and their integral histories $I_{ij}[t-1]$. While it did
+    reasonably well, it was computationally far more complex and still not as good as the simple reward mechanism we described
+    earlier\ref{subsec:dopamine}
+  \item \textbf{Did $K_I$ help? (\texttt{C11}):}
+    Zeroing $K_I$ (\texttt{C11}) is nearly neutral ($-1.3\;\mathrm{pts}$ IntMSE, $-1.6\;\mathrm{pts}$ Train Hit, $+3.2\;\mathrm{pts}$ Eval
+    Hit), and fixed $K_P$ (\texttt{C10b}) remains within $0.1\;\mathrm{pts}$ IntMSE at $15\mathrm{k}$ prior to non-stationary shifts
+    (Section~\ref{subsec:res_plasticity}). Under sparse pixel noise ($p = 0.06$, $\sigma = 0.08$, $\approx 15$ noisy pixels per
+    frame, \texttt{C12}), BILP stays playable ($+63.6\%$ IntMSE, $59.0\%$ Train Hit, $58.0\%$ Eval Hit). That $K_I$ is
+    largely neutral on clean Pong (\texttt{C11}) makes control-theoretic sense: our tasks have no persistent opposing physical
+    force (such as gravity or friction on a continuous joystick-style paddle) where an integral term is needed to clear
+    steady-state error.
 \end{itemize}
 
 \begin{figure}[h]
-\centering
-\includegraphics[width=0.98\textwidth]{figures/ablation_summary.pdf}
-\caption{Summary of multi-layer Moving Dot scaling (\texttt{A1}--\texttt{A7}, \texttt{B1}--\texttt{B3}, panel \textbf{a}) and
-  closed-loop $16\times 16$ Pong
-  mechanistic ablations (\texttt{C1}, \texttt{C3}--\texttt{C8}, panel \textbf{b}), alongside Full BILP $40\mathrm{k}$ ($+79.3\%$) and
-  weight-shared online
-backprop CNN references (Mean $\pm 1$ Std, $n = 3$ seeds).}\label{fig:ablation_summary}
+  \centering
+  \includegraphics[width=0.98\textwidth]{figures/ablation_summary.pdf}
+  \caption{Summary of multi-layer Moving Dot scaling (\texttt{A1}--\texttt{A7}, \texttt{B1}--\texttt{B3}, panel \textbf{a}) and
+    closed-loop $16\times 16$ Pong
+    mechanistic ablations (\texttt{C1}, \texttt{C3}--\texttt{C8}, panel \textbf{b}), alongside Full BILP $40\mathrm{k}$ ($+79.3\%$) and
+    weight-shared online
+  backprop CNN references (Mean $\pm 1$ Std, $n = 3$ seeds).}\label{fig:ablation_summary}
+\end{figure}
+
+\begin{figure}[h]
+  \centering
+  \includegraphics[width=0.98\textwidth]{figures/kd_convergence.pdf}
+  \caption{Effect of filtered derivative damping ($K_D$) on closed-loop Visual Pong motor convergence (\texttt{C1}, $K_D = 0.25$,
+    solid blue vs.\ \texttt{C9}, $K_D = 0$, dashed orange; $n = 3$ seeds $42\text{--}44$, $\mathrm{PadW}=3$, Mean $\pm 1$ Std):
+    \textbf{a}, frozen 50-episode held-out Eval Hit Rate evaluated every $1{,}000$ steps, showing $K_D = 0.25$ reaching its
+    asymptotic plateau $\approx 5{,}000$ steps earlier ($70.9\%$ vs.\ $49.8\%$ at $10\mathrm{k}$, $+21.1\;\mathrm{pts}$) before
+    $K_D = 0$ catches up by $15\mathrm{k}$ ($72.4\%$ vs.\ $74.5\%$); \textbf{b}, cumulative online Train Hit Rate across the
+    same trajectories, where faster early convergence maintains a steady lead through $15\mathrm{k}$ ($59.5\%$ vs.\ $54.1\%$,
+  $+5.5\;\mathrm{pts}$).}\label{fig:kd_convergence}
 \end{figure}
 
 \begin{sidewaystable}
-\caption{Section~C: $16\times 16$ Pong ablations and matched online CNN V1 comparison ($8\mathrm{ch}\;\mathrm{V1}_2 /
-    2\mathrm{ch}\;L_{\mathrm{sm}}$, $15{,}000$ steps, $3$ seeds $42\text{--}44$, $50$-ep eval, $\mathrm{PadW}=3$, Mean $\pm$
-Std).}\label{tab:res_pong15k}
-\footnotesize
-\setlength{\tabcolsep}{3.0pt}
-\begin{tabular}{@{}lp{0.26\textheight}ccccccc@{}}
-  \toprule
-  ID & Variant & IntMSE & IntRMS & Train & Eval & $\Delta$ Base & $\texttt{both}$ & Time \\
-  & & (\%) & (\%) & Hit (\%) & Hit (\%) & (MSE/Hit) & $>0.95$ (\%) & (s) \\
-  \midrule
-  \texttt{C2a} & Online CNN (SGD, k=5/3/1) & $+89.5 \pm 0.5$ & $+67.7 \pm 0.7$ & -- & -- & $+21.4/$-- & -- & $5.7 \pm 0.8$ \\
-  \texttt{C2b} & Online CNN (Adam, k=5/3/1) & $+94.2 \pm 0.6$ & $+76.0 \pm 1.3$ & -- & -- & $+26.1/$-- & -- & $6.6 \pm 1.4$ \\
-  \texttt{C1} & Full BILP (dopamine $K_P$, 2ch $L_0$, Eq.~\eqref{eq:lateral_gaba}) & $+68.1 \pm 1.9$ & $+43.6 \pm 1.7$ & $58.1 \pm 3.2$ &
-  $72.0 \pm 6.4$ & Base (ON) & $2.9 \pm 0.4$ & $171.6 \pm 8.7$ \\
-  \texttt{C3} & Additive integration & $+69.9 \pm 1.3$ & $+45.2 \pm 1.2$ & $50.9 \pm 2.1$ & $63.9 \pm 6.6$ & $+1.8/-8.1$ &
-  $10.6 \pm 0.7$ & $152.3 \pm 7.1$ \\
-  \texttt{C3b} & Additive + $L_{\mathrm{motor}}$ softmax & $+70.1 \pm 1.8$ & $+45.3 \pm 1.6$ & $52.5 \pm 0.9$ & $56.1 \pm 4.5$
-  & $+2.0/-15.9$ & $0.0 \pm 0.0$ & $152.4 \pm 6.9$ \\
-  \texttt{C4} & $\mathrm{GABA}_A$ bias unlocked & $+71.1 \pm 2.0$ & $+46.2 \pm 1.8$ & $63.7 \pm 1.7$ & $64.1 \pm 7.8$ &
-  $+2.9/-7.8$ & $3.5 \pm 0.8$ & $149.2 \pm 7.6$ \\
-  \texttt{C5} & No dendritic bias ($b_{ij}=0$) & $+45.6 \pm 8.7$ & $+26.4 \pm 5.8$ & $57.1 \pm 37.5$ & $28.0 \pm 9.1$ &
-  $-22.5/-43.9$ & $5.7 \pm 1.2$ & $215.5 \pm 14.1$ \\
-  \texttt{C6} & Net-diff $[e,-e]$ \texttt{v1\_pred} & $+54.6 \pm 7.5$ & $+32.7 \pm 5.4$ & $69.7 \pm 14.0$ & $65.4 \pm 12.0$ &
-  $-13.6/-6.5$ & $5.5 \pm 4.3$ & $172.3 \pm 9.9$ \\
-  \texttt{C7a} & Masked softmax WTA & $+61.3 \pm 0.7$ & $+37.8 \pm 0.6$ & $53.2 \pm 5.6$ & $71.6 \pm 7.1$ & $-6.8/-0.4$ &
-  $3.1 \pm 0.3$ & $189.2 \pm 1.3$ \\
-  \texttt{C7b} & Hard argmax WTA & $+50.8 \pm 0.4$ & $+29.9 \pm 0.3$ & $64.2 \pm 5.7$ & $61.4 \pm 10.0$ & $-17.3/-10.6$ & $3.8
-  \pm 0.7$ & $175.4 \pm 4.9$ \\
-  \texttt{C7c} & No lateral WTA & $+26.9 \pm 4.0$ & $+14.5 \pm 2.4$ & $87.1 \pm 14.1$ & $34.7 \pm 10.8$ & $-41.3/-37.3$ & $5.9
-  \pm 0.9$ & $183.2 \pm 4.5$ \\
-  \texttt{C7d} & Weak $\mathrm{GABA}_A$ ($\gamma=0.5$) & $+44.9 \pm 8.1$ & $+25.9 \pm 5.6$ & $68.5 \pm 18.1$ & $47.5 \pm 12.6$
-  & $-23.2/-24.5$ & $4.7 \pm 1.1$ & $175.0 \pm 5.4$ \\
-  \texttt{C8} & Non-tonic motor ($u_{\mathrm{rest}}=0$) & $+73.1 \pm 0.9$ & $+48.1 \pm 0.9$ & $27.1 \pm 1.4$ & $24.2 \pm 1.9$ &
-  $+5.0/-47.7$ & $0.0 \pm 0.0$ & $163.8 \pm 6.1$ \\
-  \texttt{C9} & No derivative ($K_D=0$) & $+70.8 \pm 0.4$ & $+45.9 \pm 0.3$ & $51.4 \pm 1.8$ & $72.2 \pm 7.0$ & $+2.6/+0.2$ &
-  $3.2 \pm 0.7$ & $166.2 \pm 4.4$ \\
-  \texttt{C10a} & Cosine persistence $K_P$ & $+66.0 \pm 0.7$ & $+41.7 \pm 0.6$ & $57.9 \pm 2.4$ & $71.7 \pm 6.8$ & $-2.2/-0.3$
-  & $3.0 \pm 0.3$ & $159.4 \pm 17.7$ \\
-  \texttt{C10b} & Fixed $K_P$ (no adapt.) & $+68.0 \pm 2.9$ & $+43.5 \pm 2.5$ & $58.2 \pm 2.0$ & $72.4 \pm 3.3$ & $-0.1/+0.4$ &
-  $3.3 \pm 0.3$ & $141.1 \pm 12.4$ \\
-  \texttt{C11} & No integral bias ($K_I=0$) & $+66.8 \pm 3.3$ & $+42.5 \pm 2.9$ & $56.5 \pm 1.4$ & $75.2 \pm 3.5$ & $-1.3/+3.2$
-  & $2.9 \pm 0.3$ & $141.8 \pm 11.0$ \\
-  \texttt{C11a} & Noisy Pong ($p=0.06, \sigma=0.08$), $K_I>0$ & $+63.6 \pm 3.0$ & $+39.7 \pm 2.5$ & $59.0 \pm 1.4$ &
-  $58.0 \pm 5.3$ & $-4.6/-14.0$ & $4.4 \pm 1.2$ & $123.8 \pm 5.3$ \\
-  \texttt{C11b} & Noisy Pong ($p=0.06, \sigma=0.08$), $K_I=0$ & $+60.6 \pm 3.4$ & $+37.3 \pm 2.7$ & $58.7 \pm 3.8$ &
-  $72.7 \pm 6.4$ & $-7.5/+0.7$ & $3.3 \pm 0.4$ & $121.1 \pm 2.6$ \\
-  \botrule
-\end{tabular}%
+  \caption{Section~C: $16\times 16$ Pong ablations and matched online CNN V1 comparison ($8\mathrm{ch}\;\mathrm{V1}_2 /
+      2\mathrm{ch}\;L_{\mathrm{sm}}$, $15{,}000$ steps, $3$ seeds $42\text{--}44$, $50$-ep eval, $\mathrm{PadW}=3$, Mean $\pm$
+  Std).}\label{tab:res_pong15k}
+  \footnotesize
+  \setlength{\tabcolsep}{3.0pt}
+  \begin{tabular}{@{}lp{0.26\textheight}ccccccc@{}}
+    \toprule
+    ID & Variant & IntMSE & IntRMS & Train & Eval & $\Delta$ Base & $\texttt{both}$ & Time \\
+    & & (\%) & (\%) & Hit (\%) & Hit (\%) & (MSE/Hit) & $>0.95$ (\%) & (s) \\
+    \midrule
+    \texttt{C2a} & Online CNN (SGD, k=5/3/1) & $+89.5 \pm 0.5$ & $+67.7 \pm 0.7$ & -- & -- & $+21.4/$-- & -- & $5.7 \pm 0.8$ \\
+    \texttt{C2b} & Online CNN (Adam, k=5/3/1) & $+94.2 \pm 0.6$ & $+76.0 \pm 1.3$ & -- & -- & $+26.1/$-- & -- & $6.6 \pm 1.4$ \\
+    \texttt{C1} & Full BILP (dopamine $K_P$, 2ch $L_0$, Eq.~\eqref{eq:lateral_gaba}) & $+68.1 \pm 1.9$ & $+43.6 \pm 1.7$ & $58.1 \pm 3.2$ &
+    $72.0 \pm 6.4$ & Base (ON) & $2.9 \pm 0.4$ & $171.6 \pm 8.7$ \\
+    \texttt{C3} & Additive integration & $+69.9 \pm 1.3$ & $+45.2 \pm 1.2$ & $50.9 \pm 2.1$ & $63.9 \pm 6.6$ & $+1.8/-8.1$ &
+    $10.6 \pm 0.7$ & $152.3 \pm 7.1$ \\
+    \texttt{C3b} & Additive + $L_{\mathrm{motor}}$ softmax & $+70.1 \pm 1.8$ & $+45.3 \pm 1.6$ & $52.5 \pm 0.9$ & $56.1 \pm 4.5$
+    & $+2.0/-15.9$ & $0.0 \pm 0.0$ & $152.4 \pm 6.9$ \\
+    \texttt{C4} & $\mathrm{GABA}_A$ bias unlocked & $+71.1 \pm 2.0$ & $+46.2 \pm 1.8$ & $63.7 \pm 1.7$ & $64.1 \pm 7.8$ &
+    $+2.9/-7.8$ & $3.5 \pm 0.8$ & $149.2 \pm 7.6$ \\
+    \texttt{C5} & No dendritic bias ($b_{ij}=0$) & $+45.6 \pm 8.7$ & $+26.4 \pm 5.8$ & $57.1 \pm 37.5$ & $28.0 \pm 9.1$ &
+    $-22.5/-43.9$ & $5.7 \pm 1.2$ & $215.5 \pm 14.1$ \\
+    \texttt{C6} & Net-diff $[e,-e]$ \texttt{v1\_pred} & $+54.6 \pm 7.5$ & $+32.7 \pm 5.4$ & $69.7 \pm 14.0$ & $65.4 \pm 12.0$ &
+    $-13.6/-6.5$ & $5.5 \pm 4.3$ & $172.3 \pm 9.9$ \\
+    \texttt{C7a} & Masked softmax WTA & $+61.3 \pm 0.7$ & $+37.8 \pm 0.6$ & $53.2 \pm 5.6$ & $71.6 \pm 7.1$ & $-6.8/-0.4$ &
+    $3.1 \pm 0.3$ & $189.2 \pm 1.3$ \\
+    \texttt{C7b} & Hard argmax WTA & $+50.8 \pm 0.4$ & $+29.9 \pm 0.3$ & $64.2 \pm 5.7$ & $61.4 \pm 10.0$ & $-17.3/-10.6$ & $3.8
+    \pm 0.7$ & $175.4 \pm 4.9$ \\
+    \texttt{C7c} & No lateral WTA & $+26.9 \pm 4.0$ & $+14.5 \pm 2.4$ & $87.1 \pm 14.1$ & $34.7 \pm 10.8$ & $-41.3/-37.3$ & $5.9
+    \pm 0.9$ & $183.2 \pm 4.5$ \\
+    \texttt{C7d} & Weak $\mathrm{GABA}_A$ ($\gamma=0.5$) & $+44.9 \pm 8.1$ & $+25.9 \pm 5.6$ & $68.5 \pm 18.1$ & $47.5 \pm 12.6$
+    & $-23.2/-24.5$ & $4.7 \pm 1.1$ & $175.0 \pm 5.4$ \\
+    \texttt{C8} & Non-tonic motor ($u_{\mathrm{rest}}=0$) & $+73.1 \pm 0.9$ & $+48.1 \pm 0.9$ & $27.1 \pm 1.4$ & $24.2 \pm 1.9$ &
+    $+5.0/-47.7$ & $0.0 \pm 0.0$ & $163.8 \pm 6.1$ \\
+    \texttt{C9} & No derivative ($K_D=0$) & $+70.8 \pm 0.4$ & $+45.9 \pm 0.3$ & $51.4 \pm 1.8$ & $72.2 \pm 7.0$ & $+2.6/+0.2$ &
+    $3.2 \pm 0.7$ & $166.2 \pm 4.4$ \\
+    \texttt{C10a} & Cosine persistence $K_P$ & $+66.0 \pm 0.7$ & $+41.7 \pm 0.6$ & $57.9 \pm 2.4$ & $71.7 \pm 6.8$ & $-2.2/-0.3$
+    & $3.0 \pm 0.3$ & $159.4 \pm 17.7$ \\
+    \texttt{C10b} & Fixed $K_P$ (no adapt.) & $+68.0 \pm 2.9$ & $+43.5 \pm 2.5$ & $58.2 \pm 2.0$ & $72.4 \pm 3.3$ & $-0.1/+0.4$ &
+    $3.3 \pm 0.3$ & $141.1 \pm 12.4$ \\
+    \texttt{C11} & No integral bias ($K_I=0$) & $+66.8 \pm 3.3$ & $+42.5 \pm 2.9$ & $56.5 \pm 1.4$ & $75.2 \pm 3.5$ & $-1.3/+3.2$
+    & $2.9 \pm 0.3$ & $141.8 \pm 11.0$ \\
+    \texttt{C12} & Noisy Pong ($p=0.06, \sigma=0.08$) & $+63.6 \pm 3.0$ & $+39.7 \pm 2.5$ & $59.0 \pm 1.4$ &
+    $58.0 \pm 5.3$ & $-4.6/-14.0$ & $4.4 \pm 1.2$ & $123.8 \pm 5.3$ \\
+    \botrule
+  \end{tabular}%
 \end{sidewaystable}
 
 \subsection{\texorpdfstring{$40{,}000$}{40,000}-Step 5-Seed Pong Benchmark and Prediction Scaling}\label{subsec:res_pong40k}
@@ -1071,43 +1110,43 @@ Hit Rate (up to $94.6\%$ on seed $45$), and $70.9\% \pm 7.6\%$ final 100-episode
 $\texttt{both}>0.95$: $3.3\%$).
 
 \begin{table}[h]
-\caption{Section~D: $40{,}000$-step 5-seed Full BILP Pong benchmark ($16\mathrm{ch}\;\mathrm{V1}_2 / 2\mathrm{ch}\;L_{\mathrm{sm}}$,
-$100$-ep top-spawn eval, $\mathrm{PadW}=3$).}\label{tab:res_pong40k}
-\scriptsize
-\setlength{\tabcolsep}{2.2pt}
-\begin{tabular}{@{}lcccccccc@{}}
-  \toprule
-  Seed & Train Hit \% & Peak & 100-Ep & IntMSE & IntRMS & AbsInt & $\texttt{both}$ & Time \\
-  & (Hits/Misses) & Eval (\%) & Eval (\%) & (\%) & (\%) & Err & $>0.95$ (\%) & (s) \\
-  \midrule
-  $42$ & $70.1$ ($1185/505$) & $85.5$ & $76.5$ & $+78.8$ & $+53.9$ & $2.20$ & $3.0$ & $707.2$ \\
-  $43$ & $70.8$ ($1191/492$) & $76.2$ & $66.6$ & $+79.7$ & $+54.9$ & $2.54$ & $3.5$ & $693.8$ \\
-  $44$ & $69.6$ ($1181/515$) & $78.2$ & $62.5$ & $+80.3$ & $+55.6$ & $2.57$ & $3.8$ & $696.1$ \\
-  $45$ & $71.5$ ($1197/478$) & $94.6$ & $81.0$ & $+79.0$ & $+54.2$ & $2.28$ & $2.6$ & $701.2$ \\
-  $46$ & $71.5$ ($1197/477$) & $81.2$ & $68.0$ & $+78.8$ & $+54.0$ & $2.49$ & $3.7$ & $700.8$ \\
-  \midrule
-  Mean & $70.7$ & $83.2$ & $70.9$ & $+79.3$ & $+54.5$ & $2.42$ & $3.3$ & $699.8$ \\
-  Std & $\pm 0.8$ & $\pm 7.3$ & $\pm 7.6$ & $\pm 0.6$ & $\pm 0.7$ & $\pm 0.17$ & $\pm 0.5$ & $\pm 5.2$ \\
-  \botrule
-\end{tabular}%
+  \caption{Section~D: $40{,}000$-step 5-seed Full BILP Pong benchmark ($16\mathrm{ch}\;\mathrm{V1}_2 / 2\mathrm{ch}\;L_{\mathrm{sm}}$,
+  $100$-ep top-spawn eval, $\mathrm{PadW}=3$).}\label{tab:res_pong40k}
+  \scriptsize
+  \setlength{\tabcolsep}{2.2pt}
+  \begin{tabular}{@{}lcccccccc@{}}
+    \toprule
+    Seed & Train Hit \% & Peak & 100-Ep & IntMSE & IntRMS & AbsInt & $\texttt{both}$ & Time \\
+    & (Hits/Misses) & Eval (\%) & Eval (\%) & (\%) & (\%) & Err & $>0.95$ (\%) & (s) \\
+    \midrule
+    $42$ & $70.1$ ($1185/505$) & $85.5$ & $76.5$ & $+78.8$ & $+53.9$ & $2.20$ & $3.0$ & $707.2$ \\
+    $43$ & $70.8$ ($1191/492$) & $76.2$ & $66.6$ & $+79.7$ & $+54.9$ & $2.54$ & $3.5$ & $693.8$ \\
+    $44$ & $69.6$ ($1181/515$) & $78.2$ & $62.5$ & $+80.3$ & $+55.6$ & $2.57$ & $3.8$ & $696.1$ \\
+    $45$ & $71.5$ ($1197/478$) & $94.6$ & $81.0$ & $+79.0$ & $+54.2$ & $2.28$ & $2.6$ & $701.2$ \\
+    $46$ & $71.5$ ($1197/477$) & $81.2$ & $68.0$ & $+78.8$ & $+54.0$ & $2.49$ & $3.7$ & $700.8$ \\
+    \midrule
+    Mean & $70.7$ & $83.2$ & $70.9$ & $+79.3$ & $+54.5$ & $2.42$ & $3.3$ & $699.8$ \\
+    Std & $\pm 0.8$ & $\pm 7.3$ & $\pm 7.6$ & $\pm 0.6$ & $\pm 0.7$ & $\pm 0.17$ & $\pm 0.5$ & $\pm 5.2$ \\
+    \botrule
+  \end{tabular}%
 \end{table}
 
 \begin{figure}[h]
-\centering
-\includegraphics[width=0.98\textwidth]{figures/pong_40k_learning_curve.pdf}
-\caption{$40{,}000$-step online Visual Pong learning trajectory ($n = 5$ seeds $42\text{--}46$, $\mathrm{PadW}=3$, Mean $\pm 1$
-  Std): \textbf{a}, interior playfield IntMSE improvement clearing the $15\%$ calibration threshold by step $500$ and reaching
-  $+78.7\% \pm 2.2\%$ at $40\mathrm{k}$; \textbf{b}, frozen held-out Eval Hit Rate and $100$-rally rolling online Train Hit
-Rate.}\label{fig:pong_40k_curve}
+  \centering
+  \includegraphics[width=0.98\textwidth]{figures/pong_40k_learning_curve.pdf}
+  \caption{$40{,}000$-step online Visual Pong learning trajectory ($n = 5$ seeds $42\text{--}46$, $\mathrm{PadW}=3$, Mean $\pm 1$
+    Std): \textbf{a}, interior playfield IntMSE improvement clearing the $15\%$ calibration threshold by step $500$ and reaching
+    $+78.7\% \pm 2.2\%$ at $40\mathrm{k}$; \textbf{b}, frozen held-out Eval Hit Rate and $100$-rally rolling online Train Hit
+  Rate.}\label{fig:pong_40k_curve}
 \end{figure}
 
 \begin{figure}[h]
-\centering
-\includegraphics[width=0.98\textwidth]{figures/pong_eval_still.png}
-\caption{Snapshot from frozen closed-loop Visual Pong evaluation after $40{,}000$ online steps (seed $42$, $t=50$, $2$ hits /
-  $0$ misses). From left to right: current $16\times 16$ sensory frame $x[t]$, reconstructed next-frame prediction from
-  $\mathrm{V1}_3 \to \texttt{v1\_pred}$, signed prediction residual ($x - \hat{x}$, red positive / blue negative), and tonic
-antagonist motor outputs $L_{\mathrm{motor}}$ ($[\texttt{Left}, \texttt{Right}]$) steering right.}\label{fig:pong_eval_still}
+  \centering
+  \includegraphics[width=0.98\textwidth]{figures/pong_eval_still.png}
+  \caption{Snapshot from frozen closed-loop Visual Pong evaluation after $40{,}000$ online steps (seed $42$, $t=50$, $2$ hits /
+    $0$ misses). From left to right: current $16\times 16$ sensory frame $x[t]$, reconstructed next-frame prediction from
+    $\mathrm{V1}_3 \to \texttt{v1\_pred}$, signed prediction residual ($x - \hat{x}$, red positive / blue negative), and tonic
+  antagonist motor outputs $L_{\mathrm{motor}}$ ($[\texttt{Left}, \texttt{Right}]$) steering right.}\label{fig:pong_eval_still}
 \end{figure}
 
 \subsection{Continual Plasticity Under Non-Stationary Regime Shifts}\label{subsec:res_plasticity}
@@ -1155,62 +1194,62 @@ $15\mathrm{k}$), and \texttt{P3} Phase~2 beating the $40\mathrm{k}$ baseline ref
 rather than outperforming an unshifted $65\mathrm{k}$ run.
 
 \begin{table}[h]
-\caption{Continual plasticity and non-stationary regime shifts on Full BILP ($n = 3$ seeds $42\text{--}44$, $40$-episode
-eval, $\mathrm{PadW}=3$, Mean $\pm$ Std, population $\mathrm{ddof}=0$).}\label{tab:res_plasticity}
-\fontsize{6.5}{8}\selectfont
-\setlength{\tabcolsep}{1.1pt}
-\begin{tabular}{@{}lcccccccc@{}}
-  \toprule
-  Protocol & Cum & Zero-Shot & Peak & Final & End & Act. & $80\%$ Hit & $K_{P,w,\mathrm{mot}}$ \\
-  (Shift) & Train (\%) & Hit (MSE) & Hit (\%) & Hit (\%) & MSE (\%) & (\%) & Steps & Pk$\to$End \\
-  \midrule
-  \texttt{P1} & $69.2$ & $49.7\%$ & $65.8$ & $53.2$ & $+79.1$ & $48.7$ & $333$ & $.0204$ \\
-  (\texttt{slip35}, $12\mathrm{k}$) & ($\pm 3.0$) & ($+77.1$) & ($\pm 5.0$) & ($\pm 2.1$) & ($\pm 1.2$) & ($\pm 1.2$) & ($\pm
-  236$) & $\to .0125$ \\
-  \addlinespace[2pt]
-  \texttt{P2} & $44.0$ & $37.0\%$ & $54.2$ & $47.1$ & $+61.1$ & $49.5$ & $3000$ & $.0487$ \\
-  (\texttt{speed2}, $12\mathrm{k}$) & ($\pm 3.3$) & ($+47.9$) & ($\pm 4.6$) & ($\pm 4.4$) & ($\pm 1.0$) & ($\pm 1.4$) & ($\pm
-  3536$) & $\to .0334$ \\
-  \addlinespace[2pt]
-  \texttt{P3} Ph1 & $34.2$ & $28.0\%$ & $40.6$ & $35.2$ & $+61.9$ & $46.0$ & $667$ & $.1996$ \\
-  ($2\times{+}30\%$, $15\mathrm{k}$) & ($\pm 1.7$) & ($+47.3$) & ($\pm 1.4$) & ($\pm 2.3$) & ($\pm 0.9$) & ($\pm 2.4$) & ($\pm
-  471$) & $\to .1987$ \\
-  \addlinespace[2pt]
-  \texttt{P3} Ph2 & $84.6$ & $52.1\%$ & $86.5$ & $83.4$ & $+80.7$ & $44.1$ & $1167$ & $.1987$ \\
-  (Return, $10\mathrm{k}$) & ($\pm 6.1$) & ($+67.7$) & ($\pm 3.2$) & ($\pm 5.3$) & ($\pm 1.9$) & ($\pm 3.5$) & ($\pm 471$) &
-  $\to .0128$ \\
-  \addlinespace[2pt]
-  \texttt{P4} (Scratch) & $30.2$ & $21.0\%$ & $38.1$ & $31.7$ & $+55.2$ & $41.2$ & $6667$ & $.2000$ \\
-  ($2\times{+}30\%$, $15\mathrm{k}$) & ($\pm 1.0$) & ($+0.1$) & ($\pm 2.2$) & ($\pm 5.6$) & ($\pm 0.6$) & ($\pm 6.6$) & ($\pm
-  3300$) & $\to .1991$ \\
-  \botrule
-\end{tabular}%
+  \caption{Continual plasticity and non-stationary regime shifts on Full BILP ($n = 3$ seeds $42\text{--}44$, $40$-episode
+  eval, $\mathrm{PadW}=3$, Mean $\pm$ Std, population $\mathrm{ddof}=0$).}\label{tab:res_plasticity}
+  \fontsize{6.5}{8}\selectfont
+  \setlength{\tabcolsep}{1.1pt}
+  \begin{tabular}{@{}lcccccccc@{}}
+    \toprule
+    Protocol & Cum & Zero-Shot & Peak & Final & End & Act. & $80\%$ Hit & $K_{P,w,\mathrm{mot}}$ \\
+    (Shift) & Train (\%) & Hit (MSE) & Hit (\%) & Hit (\%) & MSE (\%) & (\%) & Steps & Pk$\to$End \\
+    \midrule
+    \texttt{P1} & $69.2$ & $49.7\%$ & $65.8$ & $53.2$ & $+79.1$ & $48.7$ & $333$ & $.0204$ \\
+    (\texttt{slip35}, $12\mathrm{k}$) & ($\pm 3.0$) & ($+77.1$) & ($\pm 5.0$) & ($\pm 2.1$) & ($\pm 1.2$) & ($\pm 1.2$) & ($\pm
+    236$) & $\to .0125$ \\
+    \addlinespace[2pt]
+    \texttt{P2} & $44.0$ & $37.0\%$ & $54.2$ & $47.1$ & $+61.1$ & $49.5$ & $3000$ & $.0487$ \\
+    (\texttt{speed2}, $12\mathrm{k}$) & ($\pm 3.3$) & ($+47.9$) & ($\pm 4.6$) & ($\pm 4.4$) & ($\pm 1.0$) & ($\pm 1.4$) & ($\pm
+    3536$) & $\to .0334$ \\
+    \addlinespace[2pt]
+    \texttt{P3} Ph1 & $34.2$ & $28.0\%$ & $40.6$ & $35.2$ & $+61.9$ & $46.0$ & $667$ & $.1996$ \\
+    ($2\times{+}30\%$, $15\mathrm{k}$) & ($\pm 1.7$) & ($+47.3$) & ($\pm 1.4$) & ($\pm 2.3$) & ($\pm 0.9$) & ($\pm 2.4$) & ($\pm
+    471$) & $\to .1987$ \\
+    \addlinespace[2pt]
+    \texttt{P3} Ph2 & $84.6$ & $52.1\%$ & $86.5$ & $83.4$ & $+80.7$ & $44.1$ & $1167$ & $.1987$ \\
+    (Return, $10\mathrm{k}$) & ($\pm 6.1$) & ($+67.7$) & ($\pm 3.2$) & ($\pm 5.3$) & ($\pm 1.9$) & ($\pm 3.5$) & ($\pm 471$) &
+    $\to .0128$ \\
+    \addlinespace[2pt]
+    \texttt{P4} (Scratch) & $30.2$ & $21.0\%$ & $38.1$ & $31.7$ & $+55.2$ & $41.2$ & $6667$ & $.2000$ \\
+    ($2\times{+}30\%$, $15\mathrm{k}$) & ($\pm 1.0$) & ($+0.1$) & ($\pm 2.2$) & ($\pm 5.6$) & ($\pm 0.6$) & ($\pm 6.6$) & ($\pm
+    3300$) & $\to .1991$ \\
+    \botrule
+  \end{tabular}%
 \end{table}
 
 \begin{figure}[h]
-\centering
-\includegraphics[width=0.98\textwidth]{figures/plasticity_convergence_speed.pdf}
-\caption{Re-convergence speed (steps to $80\%$ and $90\%$ of phase peak) for visual prediction (\textbf{a}) and motor hit rate
-  (\textbf{b}) across \texttt{P1}--\texttt{P4}. Pre-trained \texttt{P3} Phase~1 reaches $80\%$ peak Hit Rate $10.0\times$ faster
-than scratch \texttt{P4} ($0.67\mathrm{k}$ vs.\ $6.67\mathrm{k}$ steps).}\label{fig:plasticity_speed}
+  \centering
+  \includegraphics[width=0.98\textwidth]{figures/plasticity_convergence_speed.pdf}
+  \caption{Re-convergence speed (steps to $80\%$ and $90\%$ of phase peak) for visual prediction (\textbf{a}) and motor hit rate
+    (\textbf{b}) across \texttt{P1}--\texttt{P4}. Pre-trained \texttt{P3} Phase~1 reaches $80\%$ peak Hit Rate $10.0\times$ faster
+  than scratch \texttt{P4} ($0.67\mathrm{k}$ vs.\ $6.67\mathrm{k}$ steps).}\label{fig:plasticity_speed}
 \end{figure}
 
 \begin{figure}[h]
-\centering
-\includegraphics[width=0.98\textwidth]{figures/plasticity_forward_transfer.pdf}
-\caption{Adaptation trajectories under non-stationary regime shifts across \texttt{P1}--\texttt{P4} ($n = 3$ seeds, Mean $\pm 1$
-  Std): \textbf{a}, interior playfield IntMSE; \textbf{b}, 40-episode held-out Eval Hit Rate; \textbf{c}, cumulative online
-Train Hit Rate; \textbf{d}, motor action match rate.}\label{fig:plasticity_transfer}
+  \centering
+  \includegraphics[width=0.98\textwidth]{figures/plasticity_forward_transfer.pdf}
+  \caption{Adaptation trajectories under non-stationary regime shifts across \texttt{P1}--\texttt{P4} ($n = 3$ seeds, Mean $\pm 1$
+    Std): \textbf{a}, interior playfield IntMSE; \textbf{b}, 40-episode held-out Eval Hit Rate; \textbf{c}, cumulative online
+  Train Hit Rate; \textbf{d}, motor action match rate.}\label{fig:plasticity_transfer}
 \end{figure}
 
 \begin{figure}[h]
-\centering
-\includegraphics[width=0.96\textwidth]{figures/plasticity_sawtooth_dynamics.pdf}
-\caption{Sawtooth $A \to B \to A$ regime-shift dynamics in \texttt{P3} ($n = 3$, Mean $\pm 1$ Std). \textbf{a}, Trajectory
-  and baseline retention across Regime~B ($0\text{--}15\mathrm{k}$) and return to Regime~A ($15\text{--}25\mathrm{k}$).
-  \textbf{b}, Dopamine-modulated adaptive persistence gain $K_{P,w,\mathrm{mot}}$ acting as an $\approx 15\times$ wake-up switch
-  and relaxing back to consolidated rest ($0.0128$). \textbf{c}, Tightly bounded mean weights $\bar{w}$ and near-zero dormant
-unit percentages ($0.0\%$ $\mathrm{V1}_2$, $0.5\%$ $L_{\mathrm{sm}}$ at $25\mathrm{k}$).}\label{fig:plasticity_sawtooth}
+  \centering
+  \includegraphics[width=0.96\textwidth]{figures/plasticity_sawtooth_dynamics.pdf}
+  \caption{Sawtooth $A \to B \to A$ regime-shift dynamics in \texttt{P3} ($n = 3$, Mean $\pm 1$ Std). \textbf{a}, Trajectory
+    and baseline retention across Regime~B ($0\text{--}15\mathrm{k}$) and return to Regime~A ($15\text{--}25\mathrm{k}$).
+    \textbf{b}, Dopamine-modulated adaptive persistence gain $K_{P,w,\mathrm{mot}}$ acting as an $\approx 15\times$ wake-up switch
+    and relaxing back to consolidated rest ($0.0128$). \textbf{c}, Tightly bounded mean weights $\bar{w}$ and near-zero dormant
+  unit percentages ($0.0\%$ $\mathrm{V1}_2$, $0.5\%$ $L_{\mathrm{sm}}$ at $25\mathrm{k}$).}\label{fig:plasticity_sawtooth}
 \end{figure}
 
 \section{Discussion}\label{sec:discussion}
@@ -1224,24 +1263,15 @@ unit percentages ($0.0\%$ $\mathrm{V1}_2$, $0.5\%$ $L_{\mathrm{sm}}$ at $25\math
 Framing synaptic plasticity as a closed-loop control problem turns out to offer plain functional explanations for several
 well-known biological patterns that might otherwise look like evolutionary quirks:
 \begin{itemize}
-\item \textbf{Tonic motor pacemakers (DCN):} Firing tonically at rest under inhibitory control (rather than starting at zero
-  under excitatory drive) keeps downstream synapses active during idle periods and naturally bounds motor outputs in $[0, 1]$
-  without dead-synapse collapse or excitatory runaway.
-\item \textbf{Perisomatic basket-cell shunting:} Local $\mathrm{GABA}_A$ conductance at the soma delivers divisive
-  normalization and sharp competition directly inside the membrane equation, eliminating the need for an external
-  \texttt{softmax} or \texttt{argmax} layer.
-\item \textbf{Plastic excitatory gates vs.\ unlocked inhibitory synapses:} Excitatory synapses rely on tunable dendritic
-  thresholds ($b_{ij} > 0$) to stay sparse and selective, whereas inhibitory $\mathrm{GABA}_A$ synapses must stay locked at
-  $b_{ij} \equiv 0$ so inhibition responds immediately whenever activity spikes.
-\item \textbf{Slow integral maintenance ($K_I$) and sulfhydration---a testable hypothesis:} In our controller, proportional
-  updates alone leave steady-state error whenever inputs carry persistent noise or offset; a slow leaky integral ($I_{ij}$) is
-  what keeps dendritic thresholds properly calibrated. Biologically, slow $\mathrm{H}_2\mathrm{S}$-mediated protein
-  sulfhydration modulates NMDA-dependent synaptic plasticity~\citep{li2017sulfhydration,munteanu2025h2s} and is markedly
-  depleted in Alzheimer's disease~\citep{giovinazzo2021h2s}. While speculative and not directly tested here, our control model
-  suggests a concrete, testable mechanism: when tonic $\mathrm{H}_2\mathrm{S}$ / sulfhydration maintenance is lost, steady-state
-  noise error can drift NMDA gating thresholds in only one direction --- low (or high for tonic neurons). This causes synapses to stop
-  recording real signals that should trigger long term potentiation in the direction of more excitation --- leaving AMPA
-  conductance to drift in one direction only, downward toward silence.
+  \item \textbf{Tonic motor pacemakers (DCN):} Firing tonically at rest under inhibitory control (rather than starting at zero
+    under excitatory drive) keeps downstream synapses active during idle periods and naturally bounds motor outputs in $[0, 1]$
+    without dead-synapse collapse or excitatory runaway. This was discussed in detail earlier (Section~\ref{subsec:tonic}).
+  \item \textbf{Perisomatic basket-cell shunting:} Local $\mathrm{GABA}_A$ conductance at the soma delivers divisive
+    normalization and sharp competition directly inside the membrane equation, eliminating the need for an external
+    \texttt{softmax} or \texttt{argmax} layer.
+  \item \textbf{Plastic excitatory gates vs.\ unlocked inhibitory synapses:} Excitatory synapses rely on tunable dendritic
+    thresholds ($b_{ij} > 0$) to stay sparse and selective, whereas inhibitory $\mathrm{GABA}_A$ synapses must stay locked at
+    $b_{ij} \equiv 0$ so inhibition responds immediately whenever activity spikes.
 \end{itemize}
 
 \paragraph{Explicit non-equivalences.}
@@ -1249,8 +1279,19 @@ At the same time, this is an engineering and control-theoretic model, not a biop
 non-negative rate-coded outputs rather than discrete action potentials, synchronous discrete time steps, and fixed Dale's-law
 signs. Collapsing A-type $\mathrm{K}^+$ forward dendritic thresholding and NMDA $\mathrm{Mg}^{2+}$-unblock plasticity gating
 into a single per-edge scalar $b_{ij}$ is a deliberate simplification (in real neurons these are distinct, co-regulated channels
-acting at the dendritic-branch level). Likewise, our filtered derivative damping ($K_D$) and correction-persistence gain
-adaptation ($p_j[t]$) are introduced strictly as control-theoretic mechanisms, with no claimed one-to-one molecular equivalent.
+acting at the dendritic-branch level). Biologically, if AMPA receptors pass drive when NMDA receptors fail to open, a synapse's
+plasticity ledger drifts out of sync with its forward gate; whether slow $\mathrm{H}_2\mathrm{S}$-mediated
+sulfhydration~\citep{li2017sulfhydration,munteanu2025h2s} helps keep those two gates aligned so the effective bias reflects
+reality---rather than acting as a literal integral controller---is an open biological question not tested here.
+
+Likewise, our leaky integral term ($K_I$), filtered derivative damping ($K_D$), and cosine-persistence gain adaptation
+(\texttt{A3d}, \texttt{C10a}) are
+introduced strictly as control-theoretic mechanisms, with no claimed one-to-one molecular equivalent. In control terms, $K_I$ is
+designed to clear steady-state error against a persistent opposing force (such as gravity or friction on a continuous
+joystick-style paddle), which explains why zeroing $K_I$ is neutral on Moving Dot and clean Pong (\texttt{C11}) where no such
+physical drag exists. The original motivation for its addition was not to counteract steady-state error from an opposing plant-model
+element, but from the opposing pull of homeostasis itself. However, ablations show that, at least in our experimental setup, it is
+unnecessary.
 
 \subsection{Computational Cost and Hardware Implications}\label{subsec:disc_compute}
 
@@ -1261,43 +1302,49 @@ FLOPs, zero backward pass), online continual learning reverses this balance once
 (Table~\ref{tab:compute_cost}).
 
 \begin{table}[h]
-\caption{Per-step computational cost and state memory for an unshared layer with $E$ synapses and $N \ll E$ neurons (batch
-  size~$1$). Empirical BILP sparsity uses $p_x \approx 15\%$ active sources and $p_{\mathrm{act}} \approx 7\%$ eligible edges
-  ($g_{ij} > 0$, range $5\%\text{--}10\%$). BILP per-edge state stores $(w_{ij}, b_{ij}, I_{ij})$ plus $O(N)$ neuron-level scalars
-  with no multi-step BPTT tape. Active-set CPU backward ranges from $\approx 1.8E$ (lazy passive decay on next activation) to
-  $\approx 4.8E$ (dense per-step decay); event-driven forward cost is $3\,p_x E + 2\,p_{\mathrm{act}} E \approx 0.6E$; dense GPU
-BILP backward evaluates soft-bounded \texttt{exp} and PI bias updates across all edges.}\label{tab:compute_cost}
-\footnotesize
-\setlength{\tabcolsep}{3.5pt}
-\begin{tabular}{@{}p{0.23\textwidth}ccccp{0.27\textwidth}@{}}
-  \toprule
-  Method & Fwd & Bwd & Total & Edge State & Hardware / Sparsity Fit \\
-  \midrule
-  Backprop (frozen) & $2E$ & $0$ & $2E$ & $1E$ ($w$) & Dense GEMM; inference only \\
-  Backprop + SGD & $2E$ & $5E$ & $7E$ & $1E$ ($w$) & Dense GEMM; global backward \\
-  Backprop + Adam & $2E$ & $15\text{--}17E$ & $17\text{--}19E$ & $3E$ ($w,m,v$) & Dense GEMM; \texttt{sqrt} + chain \\
-  BILP (dense GPU) & $\approx 5E$ & $28\text{--}35E$ & $33\text{--}40E$ & $3E + O(N)$ & Uniform $[N_{\mathrm{target}}, K]$; no skip \\
-  BILP (active-set CPU/IPU) & $\approx 5E$ & $1.8\text{--}4.8E$ & $6.8\text{--}9.8E$ & $3E + O(N)$ & $7\%$ elig.; lazy vs.\ dense decay \\
-  BILP (neuromorphic) & $\approx 0.6E$ & $\approx 1.8E$ & $\approx 2.4E$ & $3E + O(N)$ & Event-driven ($p_x, p_{\mathrm{act}}$ skip) \\
-  \botrule
-\end{tabular}
+  \caption{Per-step computational cost and state memory for an unshared layer with $E$ synapses and $N \ll E$ neurons (batch
+    size~$1$). Empirical BILP sparsity uses $p_x \approx 15\%$ active sources and $p_{\mathrm{act}} \approx 7\%$ eligible edges
+    ($g_{ij} > 0$, range $5\%\text{--}10\%$). BILP per-edge state stores $(w_{ij}, b_{ij}, I_{ij})$ plus $O(N)$ neuron-level scalars
+    with no multi-step BPTT tape. Active-set CPU backward ranges from $\approx 1.8E$ (lazy passive decay on next activation) to
+    $\approx 4.8E$ (dense per-step decay); event-driven forward cost is $3\,p_x E + 2\,p_{\mathrm{act}} E \approx 0.6E$; dense GPU
+  BILP backward evaluates soft-bounded \texttt{exp} and PI bias updates across all edges.}\label{tab:compute_cost}
+  \footnotesize
+  \setlength{\tabcolsep}{3.5pt}
+  \begin{tabular}{@{}p{0.23\textwidth}ccccp{0.27\textwidth}@{}}
+    \toprule
+    Method & Fwd & Bwd & Total & Edge State & Hardware / Sparsity Fit \\
+    \midrule
+    Backprop (frozen) & $2E$ & $0$ & $2E$ & $1E$ ($w$) & Dense GEMM; inference only \\
+    Backprop + SGD & $2E$ & $5E$ & $7E$ & $1E$ ($w$) & Dense GEMM; global backward \\
+    Backprop + Adam & $2E$ & $15\text{--}17E$ & $17\text{--}19E$ & $3E$ ($w,m,v$) & Dense GEMM; \texttt{sqrt} + chain \\
+    BILP (dense GPU) & $\approx 5E$ & $28\text{--}35E$ & $33\text{--}40E$ & $3E + O(N)$ & Uniform $[N_{\mathrm{target}}, K]$; no skip \\
+    BILP (active-set CPU/IPU) & $\approx 5E$ & $1.8\text{--}4.8E$ & $6.8\text{--}9.8E$ & $3E + O(N)$ & $7\%$ elig.; lazy vs.\ dense decay \\
+    BILP (neuromorphic) & $\approx 0.6E$ & $\approx 1.8E$ & $\approx 2.4E$ & $3E + O(N)$ & Event-driven ($p_x, p_{\mathrm{act}}$ skip) \\
+    \botrule
+  \end{tabular}
 \end{table}
 
 \paragraph{Hardware mapping: GPUs, Graphcore IPUs, and Intel Loihi.}
-Realizing this sparsity advantage depends strongly on hardware architecture. On conventional SIMT GPUs, enforcing uniform
-fan-in per target neuron (pre-sorting edges into zero-copy $[N_{\mathrm{target}}, K]$ views) avoids atomic-contention
-\texttt{scatter\_add} bottlenecks and dynamic host--device synchronizations. Nevertheless, branchless GPU execution still
-evaluates all $E$ edges densely on every step---forfeiting the $90\%\text{--}95\%$ eligibility sparsity speedup---and remains
-off-chip memory-bandwidth bound on unshared gather operations compared to dense tensor-core matrix multiplications. MIMD
-in-processor-SRAM accelerators such as the Graphcore Intelligence Processing Unit (IPU)~\citep{jia2019ipu,knowles2021ipu}
-bridge this gap: because independent tiles execute MIMD control flow over large distributed on-chip SRAM rather than lockstep
-warps over off-chip HBM, an IPU-style architecture naturally accommodates unshared local connectivity, non-uniform fan-in, and
-fine-grained active-edge branching ($g_{ij} > 0$) without HBM gather stalls or warp divergence, while retaining native
-floating-point support for our continuous rate-coded activations. Event-driven neuromorphic processors such as Intel Loihi and
-Loihi~2~\citep{davies2018loihi,orchard2021loihi2} map most directly onto our sparse, neuron-local update rules: silent
-presynaptic units transmit no events, ineligible synapses locally skip forward integration and programmable on-chip plasticity
-with lazy state decay, and Loihi~2's graded (multi-bit) event payloads align naturally with our non-negative rate-coded
-outputs $y_j[t] \ge 0$ without requiring binary spike encoding.
+Turning this $90\%\text{--}95\%$ synapse sparsity into real wall-clock speedup depends heavily on the hardware. Standard GPUs are
+built for dense matrix math and shared weights (like sliding one convolutional filter across an entire image): threads run in
+lockstep groups of $32$ that must execute the same instruction together, while weights stream in from off-chip memory. Pre-sorting
+our synapses into uniform fan-in tables ($[N_{\mathrm{target}}, K]$) avoids expensive memory-write collisions
+(\texttt{scatter\_add}), which makes GPUs workable for our experiments, but a GPU still evaluates every synapse on every step.
+If even a few synapses in a thread group are open ($g_{ij} > 0$), the rest of the group cannot skip ahead, and fetching unshared
+per-synapse weights from off-chip memory leaves the chip waiting on memory bandwidth.
+
+Graph-oriented processors like the Graphcore Intelligence Processing Unit (IPU)~\citep{jia2019ipu,knowles2021ipu} sit cleanly
+between GPUs and neuromorphic chips. Rather than being asynchronous or event-driven, an IPU runs in synchronized global steps
+(bulk synchronous parallel), but splits the chip into over a thousand independent processor cores (``tiles''), each holding its
+own weights locally in fast on-chip SRAM and running its own independent program branches. Because tiles do not march in
+lockstep and do not fetch weights from off-chip memory, each tile can handle irregular local wiring, skip closed synapses
+($g_{ij} = 0$) with normal \texttt{if/else} branching, and still run standard floating-point math for our continuous neuron
+outputs.
+
+Truly event-driven neuromorphic chips such as Intel Loihi and Loihi~2~\citep{davies2018loihi,orchard2021loihi2} go one step
+further and match our local update rules most directly: silent neurons send no messages at all, closed synapses do zero forward
+or backward work (decaying lazily the next time they wake up), and Loihi~2's multi-bit (``graded'') event messages carry
+continuous non-negative values $y_j[t] \ge 0$ directly without needing binary spike trains.
 
 \paragraph{Why edge counts and neuron counts are flawed proxies.}
 Finally, comparing architectures purely by edge count $E$ or neuron count $N$ is inherently uneven across paradigms. Traditional
@@ -1323,6 +1370,8 @@ commands via climbing-fiber task, survival, and energy errors.
 
 Future models based on this architecture are a subject of ongoing research by the author.
 
+Acceleration of sparse networks like these on specialized hardware is also an avenue the author has not explored.
+
 \section{Conclusion}\label{sec:conclusion}
 % Summary of findings and significance.
 
@@ -1338,17 +1387,17 @@ experimental design, and final verification are solely those of the author.
 \section*{Declarations}
 
 \begin{itemize}
-\item \textbf{Funding:} Not applicable.
-\item \textbf{Conflict of interest/Competing interests:} The author decalres no competing interests. This was done as
-  independent research.
-\item \textbf{Ethics approval and consent to participate:} Not applicable.
-\item \textbf{Consent for publication:} Not applicable.
-\item \textbf{Data availability:} Not applicable.
-\item \textbf{Materials availability:} Not applicable.
-\item \textbf{Code availability:} Source code, ablation harnesses, and figure-generation scripts are publicly available at
-  \url{https://github.com/sgmenon/BILP}.
-\item \textbf{Author contribution:} The author conceived the architecture, designed and verified all experiments, analyzed the
-  results, and wrote the manuscript.
+  \item \textbf{Funding:} Not applicable.
+  \item \textbf{Conflict of interest/Competing interests:} The author declares no competing interests. This was done as
+    independent research.
+  \item \textbf{Ethics approval and consent to participate:} Not applicable.
+  \item \textbf{Consent for publication:} Not applicable.
+  \item \textbf{Data availability:} Not applicable.
+  \item \textbf{Materials availability:} Not applicable.
+  \item \textbf{Code availability:} Source code, ablation harnesses, and figure-generation scripts are publicly available at
+    \url{https://github.com/sgmenon/BILP}.
+  \item \textbf{Author contribution:} The author conceived the architecture, designed and verified all experiments, analyzed the
+    results, and wrote the manuscript.
 \end{itemize}
 
 \bibliography{sn-bibliography}% common bib file

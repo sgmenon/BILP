@@ -800,86 +800,6 @@ def patch_inactive_edge_updates(model: DeepMovingDotPredictor) -> Iterator[None]
 
 
 @contextlib.contextmanager
-def patch_naive_inverse_replay(model: DeepMovingDotPredictor) -> Iterator[None]:
-    """Replace plasticity-replay credit assignment with naive 1/w unweighted inversion."""
-    orig_correct = model.correct
-
-    def naive_correct(record: Any, target_delta: Tensor) -> Tensor:
-        model._ensure_integrals_advanced()
-        model._update_bcm_activity(record)
-        flat_target = target_delta.flatten()
-        error = flat_target - record.predicted_delta.flatten()
-        pred_pairs = record.output.view(-1, 2)
-        output_correction = torch.stack(
-            [
-                torch.relu(flat_target) - pred_pairs[:, 0],
-                torch.relu(-flat_target) - pred_pairs[:, 1],
-            ],
-            dim=1,
-        ).flatten()
-        output_index = model.output_layer_index
-        last_source = record.layer_source[output_index]
-        model._update_layer(
-            output_index,
-            last_source,
-            output_correction,
-            record.edge_active[output_index],
-        )
-
-        # Propagate naive target_correction * w / (w + eps) across all edges (ignoring q_{ij} > 0 and Δw)
-        out_layer = model.layers[output_index]
-        out_edge_corr = output_correction[
-            out_layer.target_index
-        ] * model._effective_edge_sign(output_index, last_source)
-        hid_sum = last_source.new_zeros(out_layer.source_count)
-        hid_sum.scatter_add_(
-            0, out_layer.source_index, out_edge_corr / out_layer.weight.clamp_min(1e-2)
-        )
-        hid_cnt = last_source.new_zeros(out_layer.source_count)
-        hid_cnt.scatter_add_(0, out_layer.source_index, torch.ones_like(out_edge_corr))
-        hidden_correction = hid_sum / hid_cnt.clamp_min(1.0)
-
-        propagated_corr: Tensor | None = hidden_correction
-        for stage in reversed(range(model.hidden_layer_count)):
-            layer_index = model.hidden_layer_indices[stage]
-            recorded_hidden = record.hidden[stage]
-            recorded_target = model._recorded_target(record, layer_index)
-            target_corr = (
-                propagated_corr
-                if propagated_corr is not None
-                else torch.zeros_like(recorded_hidden)
-            )
-            desired_hidden = recorded_hidden + target_corr
-            model._update_layer(
-                layer_index,
-                model._recorded_source(record, layer_index),
-                desired_hidden - recorded_target,
-                record.edge_active[layer_index],
-            )
-            if stage > 0:
-                layer = model.layers[layer_index]
-                src = model._recorded_source(record, layer_index)
-                e_corr = target_corr[layer.target_index] * model._effective_edge_sign(
-                    layer_index, src
-                )
-                s_sum = src.new_zeros(layer.source_count)
-                s_cnt = src.new_zeros(layer.source_count)
-                # Naive 1/w inversion across ALL edges without eligibility or plasticity proxy
-                s_sum.scatter_add_(
-                    0, layer.source_index, e_corr / layer.weight.clamp_min(1e-2)
-                )
-                s_cnt.scatter_add_(0, layer.source_index, torch.ones_like(e_corr))
-                propagated_corr = s_sum / s_cnt.clamp_min(1.0)
-        return error.square().mean()
-
-    model.correct = naive_correct  # type: ignore[assignment]
-    try:
-        yield
-    finally:
-        model.correct = orig_correct  # type: ignore[assignment]
-
-
-@contextlib.contextmanager
 def patch_net_diff_on_off(model: Any) -> Iterator[None]:
     """Replace rectified per-channel ON/OFF targets with legacy net-difference [e, -e]."""
     if isinstance(model, DeepMovingDotPredictor):
@@ -1306,7 +1226,6 @@ def _train_moving_dot_variant(
     unlocked_gaba: bool = False,
     no_synaptic_bias: bool = False,
     inactive_edges: bool = False,
-    inverse_replay: bool = False,
     net_diff_on_off: bool = False,
     noise_std: float = 0.0,
     noise_bias_offset: float = 0.0,
@@ -1357,8 +1276,6 @@ def _train_moving_dot_variant(
             stack.enter_context(patch_additive_integration(model))
         if inactive_edges:
             stack.enter_context(patch_inactive_edge_updates(model))
-        if inverse_replay:
-            stack.enter_context(patch_naive_inverse_replay(model))
         if net_diff_on_off:
             stack.enter_context(patch_net_diff_on_off(model))
         if dopamine_kp:
@@ -1466,14 +1383,9 @@ def run_section_moving_dot(out_dir: Path, *, seeds: int, observations: int) -> N
             {"dopamine_kp": False, "correction_gain_adaptation_rate": 0.05},
         ),
         (
-            "A4a_noisy_with_ki",
-            "Noisy/offset dot (sigma=0.08, +0.05), Ki>0",
+            "A4_noisy",
+            "Noisy/offset dot (sigma=0.08, +0.05)",
             {"noise_std": 0.08, "noise_bias_offset": 0.05},
-        ),
-        (
-            "A4b_noisy_no_ki",
-            "Noisy/offset dot (sigma=0.08, +0.05), Ki=0",
-            {"noise_std": 0.08, "noise_bias_offset": 0.05, "bias_integral_gain": 0.0},
         ),
         (
             "A5a_synaptic_only",
@@ -1551,18 +1463,13 @@ def run_section_deep(out_dir: Path, *, seeds: int, observations: int) -> None:
             {"hidden_layer_count": 3, "additive": True},
         ),
         (
-            "B2c_3L_inverse_replay",
-            "3L Naive 1/w inverse replay (no Δw proxy)",
-            {"hidden_layer_count": 3, "inverse_replay": True},
-        ),
-        (
             "B2d_3L_frozen_hidden",
             "3L Frozen hidden layers",
             {"hidden_layer_count": 3, "update_hidden": False},
         ),
         (
             "B3_3L_net_diff_on_off",
-            "3L Legacy net-diff [e, -e] ON/OFF",
+            "3L Net-diff [e, -e] ON/OFF",
             {"hidden_layer_count": 3, "net_diff_on_off": True},
         ),
     ]
@@ -1725,31 +1632,24 @@ def _apply_pong_sensor_noise(
     frame: Tensor,
     noise_gen: torch.Generator,
     *,
-    bg_tone: float,
     noise_std: float,
-    noise_clip: float,
     noise_prob: float = 1.0,
 ) -> Tensor:
-    """Place frame on optional background tone and add (optionally sparse) clipped Gaussian noise."""
-    toned = bg_tone + (1.0 - bg_tone) * frame if bg_tone > 0.0 else frame
-    noise = (torch.randn(frame.shape, generator=noise_gen) * noise_std).clamp(
-        -noise_clip, noise_clip
-    )
+    """Add (optionally sparse) Gaussian pixel noise to a Pong frame."""
+    noise = torch.randn(frame.shape, generator=noise_gen) * noise_std
     if noise_prob < 1.0:
         mask = (torch.rand(frame.shape, generator=noise_gen) < noise_prob).to(
             frame.dtype
         )
         noise = noise * mask
-    return (toned + noise).clamp(0.0, 1.0)
+    return (frame + noise).clamp(0.0, 1.0)
 
 
 @contextlib.contextmanager
 def patch_noisy_pong_input(
     model: DirectFeedbackV1CerebellarPong,
     *,
-    bg_tone: float = 0.0,
     noise_std: float = 0.08,
-    noise_clip: float = 1.0,
     noise_prob: float = 0.06,
     seed: int,
 ) -> Iterator[None]:
@@ -1761,9 +1661,7 @@ def patch_noisy_pong_input(
         noisy = _apply_pong_sensor_noise(
             frame,
             noise_gen,
-            bg_tone=bg_tone,
             noise_std=noise_std,
-            noise_clip=noise_clip,
             noise_prob=noise_prob,
         )
         return orig_forward(noisy, *args, **kwargs)
@@ -1795,9 +1693,7 @@ def _train_pong_variant(
     non_tonic_lmotor: bool = False,
     kp_mode: str = "dopamine",
     bias_integral_gain: float = 1.5e-4,
-    frame_bg_tone: float = 0.0,
     frame_noise_std: float = 0.0,
-    frame_noise_clip: float = 1.0,
     frame_noise_prob: float = 1.0,
     save_weights_path: Path | None = None,
     save_gif_path: Path | None = None,
@@ -1840,15 +1736,13 @@ def _train_pong_variant(
         )
         calib_frames.append(calib_env.step(step_act).frame)
 
-    if frame_noise_std > 0.0 or frame_bg_tone > 0.0:
+    if frame_noise_std > 0.0:
         calib_noise_gen = torch.Generator().manual_seed(seed + 4999)
         calib_frames = [
             _apply_pong_sensor_noise(
                 f,
                 calib_noise_gen,
-                bg_tone=frame_bg_tone,
                 noise_std=frame_noise_std,
-                noise_clip=frame_noise_clip,
                 noise_prob=frame_noise_prob,
             )
             for f in calib_frames
@@ -1884,13 +1778,11 @@ def _train_pong_variant(
             stack.enter_context(patch_net_diff_on_off(model))
         if kp_mode != "dopamine":
             stack.enter_context(patch_pong_kp_mode(model, kp_mode))
-        if frame_noise_std > 0.0 or frame_bg_tone > 0.0:
+        if frame_noise_std > 0.0:
             stack.enter_context(
                 patch_noisy_pong_input(
                     model,
-                    bg_tone=frame_bg_tone,
                     noise_std=frame_noise_std,
-                    noise_clip=frame_noise_clip,
                     noise_prob=frame_noise_prob,
                     seed=seed + 5000,
                 )
@@ -2138,20 +2030,11 @@ def run_section_pong(
             {"bias_integral_gain": 0.0},
         ),
         (
-            "C11a_noisy_with_ki",
-            "Noisy Pong (sparse p=0.06, sigma=0.08), K_I>0",
+            "C12_noisy",
+            "Noisy Pong (sparse p=0.06, sigma=0.08)",
             {
                 "frame_noise_std": 0.08,
                 "frame_noise_prob": 0.06,
-            },
-        ),
-        (
-            "C11b_noisy_no_ki",
-            "Noisy Pong (sparse p=0.06, sigma=0.08), K_I=0",
-            {
-                "frame_noise_std": 0.08,
-                "frame_noise_prob": 0.06,
-                "bias_integral_gain": 0.0,
             },
         ),
     ]
@@ -2278,8 +2161,7 @@ def compile_markdown(
         "C10a_cosine_kp",
         "C10b_fixed_kp",
         "C11_no_ki",
-        "C11a_noisy_with_ki",
-        "C11b_noisy_no_ki",
+        "C12_noisy",
     ]
     ordered_pong = {k: pong_data[k] for k in c_order if k in pong_data}
     for k, v in pong_data.items():
@@ -2518,7 +2400,7 @@ def compile_markdown(
             "## Key Paper 1 Takeaways",
             "",
             "1. **Sparse, Wide & Eligible Beats Dense & Unfiltered (`A2`, `A6`, `A7`):** Freezing hidden layers cuts Moving Dot `Pos Acc` by **-64.6 pts** (`91.7% -> 27.1%`). Matching total synapses in a dense narrow layer (`64 @ 100%` vs `256 @ 25%`) drops **-34.1 pts** (`57.6%`), and updating inactive edges without `q_ij > 0` gating drops **-15.1 pts** (`76.6%`) while halving active-edge sparsity (`7.4% -> 3.7%`).",
-            "2. **Plasticity-Replay Unlocks Multi-Layer Credit Assignment (`B2a` vs `B2c`, `B2d`):** In 3-layer Moving Dot, using local synaptic plasticity requests (`Δw` proxy) maintains `53.1%` hidden activity and `+35.3%` MSE improvement, whereas naive `1/w` inverse replay kills **100.0%** of hidden neurons (`+0.0%` MSE) and frozen hidden layers stall at `+0.5%`.",
+            "2. **Plasticity-Replay Unlocks Multi-Layer Credit Assignment (`B2a` vs `B2d`, `B3`):** In 3-layer Moving Dot, propagating local synaptic plasticity requests (`Δw` proxy) reaches `+74.8%` MSE improvement and `84.2%` Pos Acc, whereas freezing the hidden layers (`B2d`) stalls at `+0.5%` MSE (`0.0%` Pos Acc), and replacing per-channel rectified ON/OFF targets with a shared net-difference error `[e, -e]` (`B3`) drops MSE by `-27.3 pts` (`+47.5%`) and Pos Acc to `28.3%`.",
             "3. **Excitatory Synaptic Bias Is Essential Under Closed-Loop Pong (`A5b` vs `C5`):** On simple `6×6` Moving Dot, removing `b_ij` increases active edges and helps (`+9.1 pts`); on `16×16` Pong (`V59`), removing `b_ij` collapses Eval Hit Rate by **-43.9 pts** (`72.0% -> 28.0%`), cuts `IntMSE` by **-22.5 pts** (`+68.1% -> +45.6%`), nearly doubles motor co-saturation (`2.9% -> 5.7%`), and slows compute **1.26×** (`171.6s -> 215.5s`).",
             "4. **Conductance Integration, Locked `GABA_A`, & Tonic `L_motor` Protect Deep Stacks and Disinhibitory Control (`B1`, `B2`, `C3`, `C4`, `C8`):** Additive integration collapses 2L/3L Moving Dot (`-52.2 pts` / `-35.3 pts`) and degrades Pong Eval Hit by **-8.1 pts** (`72.0% -> 63.9%`, spiking `both>0.95` **3.7×** to `10.6%`; **-15.9 pts** to `56.1%` even with softmax on `L_motor` in `C3b`). Unlocking `GABA_A` biases (`C4`) drops Eval Hit **-7.8 pts** (`64.1% ± 7.8%`), and removing tonic pacemaker rest (`C8`) collapses Pong to random (**-47.7 pts**, `24.2%`).",
             "5. **Pure Eq. 3.1 Lateral `GABA_A` Conductance Beats Masked-Softmax, Hard `argmax`, and Weak `γ=0.5` WTA (`C7a–d`):** Removing lateral inhibition (`C7c`) drops `-41.3 pts` `IntMSE` / `-37.3 pts` Hit (`34.7%`), halving `γ=0.5` (`C7d`) drops `-23.2 pts` `IntMSE` / `-24.5 pts` Hit (`47.5%`), hard `argmax` (`C7b`) drops `-17.3 pts` `IntMSE` / `-10.6 pts` Hit (`61.4%`), and legacy masked-softmax (`C7a`) drops `-6.8 pts` `IntMSE` (`+61.3%`) / `-0.4 pts` Hit (`71.6%`, `189.2s`), whereas unified Eq. 3.1 `V59` (`C1`, `γ=1.0`, zero `softmax`) achieves **`+68.1% ± 1.9%`** `IntMSE` and **`72.0% ± 6.4%`** Eval Hit (`171.6 ± 8.7s`).",

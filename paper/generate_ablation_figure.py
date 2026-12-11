@@ -93,10 +93,10 @@ def main() -> None:
         (dp["B2a_3L_plasticity_replay"]["runs"], "3L Conductance + dw (B2a)", True, ""),
         (dp["B2b_3L_additive"]["runs"], "3L Additive (B2b)", False, " (collapse)"),
         (
-            dp["B2c_3L_inverse_replay"]["runs"],
-            "3L 1/w Inverse (B2c)",
+            dp["B2d_3L_frozen_hidden"]["runs"],
+            "3L Frozen Hidden (B2d)",
             False,
-            " (100% dead)",
+            "",
         ),
         (dp["B3_3L_net_diff_on_off"]["runs"], "3L Net-Diff [e,-e] (B3)", False, ""),
     ]

@@ -352,7 +352,7 @@ Experiments in this repository compose networks from four reusable structural mo
 - **Weight $w\_{ij}$ ↔ AMPA / $\mathrm{GABA}\_A$ ligand-gated synaptic conductance** [[15](#references), [21](#references)].
 - **Dendritic bias $b\_{ij}$ ↔ local dendritic excitability threshold (excitatory only)** [[22](#references), [23](#references), [24](#references)]: models the effective AMPA drive required to overcome local dendritic leak and A-type $\mathrm{K}^+$ ($I_A$ / Kv4.2) shunting so local branch voltage crosses both the forward dendritic-spike threshold and the NMDA $\mathrm{Mg}^{2+}$-unblock threshold for plasticity eligibility. $\mathrm{GABA}_A$ inhibitory synapses lock $b_{ij} \equiv 0$.
 - **Fast proportional correction ($K_P$) ↔ short-term glutamatergic teaching activation**, distinct from slower neuromodulatory consolidation (e.g., outcome-driven phasic dopamine anchoring motor weights [[4](#references), [5](#references), [6](#references)]).
-- **Leaky integral trace $I\_{ij}$ ↔ slow H2S / protein-persulfidation maintenance** [[7](#references), [8](#references), [14](#references)].
+- **Leaky integral trace $I\_{ij}$:** A control-theoretic steady-state error integrator for rejecting persistent opposing forces; no molecular equivalence is claimed.
 - **Neuron-owned $(F_j, S_j)$ ↔ BCM-like metaplasticity & AIS homeostatic plasticity** [[13](#references), [16](#references), [17](#references)].
 - **Correction-persistence $p_j[t]$:** An engineering control hypothesis for separating steady drift from oscillation; no molecular equivalence is claimed.
 - **Filtered derivative damping ($K_D$):** A **theorized control mechanism**—no direct molecular plasticity equivalence is claimed. While neocortical pyramidal neurons exhibit fractional temporal differentiation (phase-lead adaptation) in their firing dynamics [[25](#references)], applying $d_j[t] + K_D(d_j[t] - \bar{d}_j[t-1])$ directly to synaptic error signals is an architectural hypothesis introduced to brake overshoot while preserving transient error impulses.
@@ -361,7 +361,7 @@ Experiments in this repository compose networks from four reusable structural mo
 
 - The model does not claim that cortex or cerebellum executes these tensor operations or literal signed integrals.
 - Fixed Dale's-law signs and synchronous discrete-time delayed feedback on $L_0$ are modeling abstractions, not biophysical membrane models.
-- **Single per-edge $b\_{ij}$ as an intentional architectural simplification:** Biologically, A-type $\mathrm{K}^+$ (Kv4.2) forward thresholding and NMDA $\mathrm{Mg}^{2+}$-unblock plasticity gating are distinct channels that are **monotonically co-regulated** (not strictly proportional) and operate at the level of a **dendritic branch / subunit** rather than per individual synapse [[22](#references), [23](#references)]. Because BILP is an autoregressive neural network architecture rather than true biophysical membrane simulator, collapsing both gates into one per-edge scalar $b_{ij}$ is a deliberate simplicity trade-off.
+- **Single per-edge $b\_{ij}$ as an intentional architectural simplification:** Biologically, A-type $\mathrm{K}^+$ (Kv4.2) forward thresholding and NMDA $\mathrm{Mg}^{2+}$-unblock plasticity gating are distinct channels that are **monotonically co-regulated** (not strictly proportional) and operate at the level of a **dendritic branch / subunit** rather than per individual synapse [[22](#references), [23](#references)]. Because BILP is an autoregressive neural network architecture rather than true biophysical membrane simulator, collapsing both gates into one per-edge scalar $b_{ij}$ is a deliberate simplicity trade-off. Whether slow $\mathrm{H}_2\mathrm{S}$-mediated sulfhydration [[7](#references), [14](#references)] helps keep AMPA forward transmission and NMDA plasticity gating aligned in real synapses is an open biological question not tested here. We are assuming it is the case.
 - Next-frame pixel prediction is a controlled dense teaching signal for studying local credit assignment [[1](#references), [2](#references), [11](#references)], not a claim about the biological objective of the cerebellum.
 
 ---
@@ -393,7 +393,7 @@ Experiments in this repository compose networks from four reusable structural mo
 5. Gerstner, W. et al. (2018). [Eligibility Traces and Plasticity on Behavioral Time Scales](https://doi.org/10.3389/fncir.2018.00053).
 6. Pignatelli, M. & Bonci, A. (2015). [Role of Dopamine Neurons in Reward and Aversion](https://doi.org/10.1016/j.neuron.2015.04.015).
 7. Li, S. et al. (2017). [Activity-Dependent Sulfhydration Signal Controls NMDA-Receptor-Dependent Synaptic Plasticity](https://doi.org/10.1089/ars.2016.6936).
-8. Giovinazzo, D. et al. (2021). [Hydrogen Sulfide Is Neuroprotective in Alzheimer's Disease](https://doi.org/10.1073/pnas.2017225118).
+8. _(Removed — Alzheimer's / neuroprotection conjecture deferred.)_
 9. Schmidt, H. (2012). [Three Functional Facets of Calbindin D-28k](https://pmc.ncbi.nlm.nih.gov/articles/PMC3304297/).
 10. Bear, D. M. et al. (2021). [Physion: Evaluating Physical Prediction from Vision in Humans and Machines](https://datasets-benchmarks-proceedings.neurips.cc/paper/2021/hash/d09bf41544a3365a46c9077ebb5e35c3-Abstract-round1.html).
 11. Bardes, A. et al. (2024). [V-JEPA: Latent Video Prediction](https://openreview.net/forum?id=WFYbBOEOtv).

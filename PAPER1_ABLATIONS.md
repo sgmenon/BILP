@@ -47,27 +47,25 @@ python -m experiments.paper1_ablations --section compile
 | `A3a_no_kp_b`       | No bias plasticity (Kp_b=0, Ki=0)                 | 0.01135 ± 0.00168 | +79.6% ± 3.0% | 88.7% ± 3.6%  |   +2.1 pts / +1.8 pts   |  4.1% ± 0.0%  | 25.7 ± 0.5 |
 | `A3b_fixed_kp`      | Fixed Kp (no gain adaptation)                     | 0.01172 ± 0.00132 | +78.9% ± 2.4% | 87.9% ± 3.5%  |   +1.4 pts / +1.0 pts   |  3.9% ± 0.0%  | 27.2 ± 0.6 |
 | `A3d_cosine_kp`     | Cosine persistence Kp                             | 0.01095 ± 0.00117 | +80.3% ± 2.1% | 87.1% ± 3.1%  |   +2.8 pts / +0.3 pts   |  3.3% ± 0.1%  | 42.0 ± 7.9 |
-| `A4a_noisy_with_ki` | Noisy/offset dot (sigma=0.08, +0.05), Ki>0        | 0.01591 ± 0.00181 | +71.4% ± 3.3% | 75.7% ± 2.9%  |   Noisy Base (Ki ON)    | 19.1% ± 1.2%  | 42.9 ± 2.4 |
-| `A4b_noisy_no_ki`   | Noisy/offset dot (sigma=0.08, +0.05), Ki=0        | 0.01622 ± 0.00285 | +70.8% ± 5.1% | 77.9% ± 7.2%  |   -0.6 pts / +2.2 pts   | 20.7% ± 1.1%  | 39.2 ± 4.0 |
 | `A5a_synaptic_only` | No somatic AIS (theta_j=0)                        | 0.01248 ± 0.00221 | +77.5% ± 4.0% | 86.6% ± 4.6%  |   +0.1 pts / -0.3 pts   |  3.9% ± 0.1%  | 29.6 ± 0.1 |
 | `A5b_somatic_only`  | No dendritic bias (b_ij=0)                        | 0.01162 ± 0.00050 | +79.1% ± 0.9% | 89.7% ± 2.7%  |   +1.6 pts / +2.9 pts   |  7.8% ± 0.5%  | 34.9 ± 0.4 |
 | `A6_dense_narrow`   | Dense narrower (64 units, 100% conn)              | 0.02332 ± 0.00164 | +58.0% ± 3.0% | 43.2% ± 4.2%  |  -19.5 pts / -43.6 pts  |  6.5% ± 0.5%  | 14.1 ± 1.9 |
 | `A7_inactive_edges` | No eligibility gating (update all edges)          | 0.01406 ± 0.00261 | +74.7% ± 4.7% | 78.0% ± 10.6% |   -2.8 pts / -8.9 pts   |  2.7% ± 0.4%  | 25.0 ± 0.2 |
 | `A8_unlocked_gaba`  | GABA_A inhibitory bias unlocked                   | 0.01302 ± 0.00223 | +76.6% ± 4.0% | 84.9% ± 2.8%  |   -0.9 pts / -2.0 pts   |  3.2% ± 0.0%  | 25.0 ± 0.5 |
+| `A4_noisy`          | Noisy/offset dot (sigma=0.08, +0.05), Ki>0        | 0.01591 ± 0.00181 | +71.4% ± 3.3% | 75.7% ± 2.9%  |  -6.1 pts / -11.2 pts   | 19.1% ± 1.2%  | 42.9 ± 2.4 |
 
 ---
 
 ## Section B — Deep Moving Dot (2L & 3L): Conductance, Credit Assignment & ON/OFF (`10k` steps, 3 seeds `42..44`)
 
-| ID                         | Variant                                   |     Eval MSE      |  MSE Impr %   | `Δ MSE vs Base`  |   Pos Acc %   | Dead Hidden % |   Time (s)   |
-| :------------------------- | :---------------------------------------- | :---------------: | :-----------: | :--------------: | :-----------: | :-----------: | :----------: |
-| `B1a_2L_conductance`       | 2L Full BILP (Eq. 3.1 conductance)        | 0.00943 ± 0.00448 | +83.0% ± 8.1% | 2L Baseline (ON) | 95.3% ± 7.5%  | 71.3% ± 1.7%  |  62.2 ± 0.9  |
-| `B1b_2L_additive`          | 2L Additive (current-based)               | 0.05556 ± 0.00000 | +0.0% ± 0.0%  |    -83.0 pts     |  0.0% ± 0.0%  | 87.0% ± 0.6%  |  44.0 ± 3.1  |
-| `B2a_3L_plasticity_replay` | 3L Full BILP (conductance + Δw credit)    | 0.01401 ± 0.00518 | +74.8% ± 9.3% | 3L Baseline (ON) | 84.2% ± 20.5% | 56.5% ± 2.3%  | 133.2 ± 16.1 |
-| `B2b_3L_additive`          | 3L Additive (current-based)               | 0.05556 ± 0.00000 | +0.0% ± 0.0%  |    -74.8 pts     |  0.0% ± 0.0%  | 91.3% ± 0.4%  | 68.0 ± 11.5  |
-| `B2c_3L_inverse_replay`    | 3L Naive 1/w inverse replay (no Δw proxy) | 0.05556 ± 0.00000 | +0.0% ± 0.0%  |    -74.8 pts     |  0.0% ± 0.0%  | 100.0% ± 0.0% |  69.0 ± 2.7  |
-| `B2d_3L_frozen_hidden`     | 3L Frozen hidden layers                   | 0.05525 ± 0.00013 | +0.5% ± 0.2%  |    -74.2 pts     |  0.0% ± 0.0%  | 62.7% ± 0.2%  |  25.3 ± 0.4  |
-| `B3_3L_net_diff_on_off`    | 3L Legacy net-diff [e, -e] ON/OFF         | 0.02917 ± 0.00099 | +47.5% ± 1.8% |    -27.3 pts     | 28.3% ± 5.9%  | 51.1% ± 2.1%  |  71.7 ± 1.1  |
+| ID                         | Variant                                |     Eval MSE      |  MSE Impr %   | `Δ MSE vs Base`  |   Pos Acc %   | Dead Hidden % |   Time (s)   |
+| :------------------------- | :------------------------------------- | :---------------: | :-----------: | :--------------: | :-----------: | :-----------: | :----------: |
+| `B1a_2L_conductance`       | 2L Full BILP (Eq. 3.1 conductance)     | 0.00943 ± 0.00448 | +83.0% ± 8.1% | 2L Baseline (ON) | 95.3% ± 7.5%  | 71.3% ± 1.7%  |  62.2 ± 0.9  |
+| `B1b_2L_additive`          | 2L Additive (current-based)            | 0.05556 ± 0.00000 | +0.0% ± 0.0%  |    -83.0 pts     |  0.0% ± 0.0%  | 87.0% ± 0.6%  |  44.0 ± 3.1  |
+| `B2a_3L_plasticity_replay` | 3L Full BILP (conductance + Δw credit) | 0.01401 ± 0.00518 | +74.8% ± 9.3% | 3L Baseline (ON) | 84.2% ± 20.5% | 56.5% ± 2.3%  | 133.2 ± 16.1 |
+| `B2b_3L_additive`          | 3L Additive (current-based)            | 0.05556 ± 0.00000 | +0.0% ± 0.0%  |    -74.8 pts     |  0.0% ± 0.0%  | 91.3% ± 0.4%  | 68.0 ± 11.5  |
+| `B2d_3L_frozen_hidden`     | 3L Frozen hidden layers                | 0.05525 ± 0.00013 | +0.5% ± 0.2%  |    -74.2 pts     |  0.0% ± 0.0%  | 62.7% ± 0.2%  |  25.3 ± 0.4  |
+| `B3_3L_net_diff_on_off`    | 3L Legacy net-diff [e, -e] ON/OFF      | 0.02917 ± 0.00099 | +47.5% ± 1.8% |    -27.3 pts     | 28.3% ± 5.9%  | 51.1% ± 2.1%  |  71.7 ± 1.1  |
 
 ---
 
@@ -92,8 +90,7 @@ python -m experiments.paper1_ablations --section compile
 | `C10a_cosine_kp`              | Cosine persistence Kp (no dopamine)                                                                                  |    +66.0% ± 0.7%     |    +41.7% ± 0.6%     | 57.9% ± 2.4%  |   71.7% ± 6.8%   |      -2.2 pts / -0.3 pts       | 3.0% ± 0.3%  | 159.4 ± 17.7 |
 | `C10b_fixed_kp`               | Fixed Kp (no dopamine, no cosine)                                                                                    |    +68.0% ± 2.9%     |    +43.5% ± 2.5%     | 58.2% ± 2.0%  |   72.4% ± 3.3%   |      -0.1 pts / +0.4 pts       | 3.3% ± 0.3%  | 141.1 ± 12.4 |
 | `C11_no_ki`                   | No integral bias term (K_I=0)                                                                                        |    +66.8% ± 3.3%     |    +42.5% ± 2.9%     | 56.5% ± 1.4%  |   75.2% ± 3.5%   |      -1.3 pts / +3.2 pts       | 2.9% ± 0.3%  | 141.8 ± 11.0 |
-| `C11a_noisy_with_ki`          | Noisy Pong (sparse p=0.06, sigma=0.08), K_I>0                                                                        |    +63.6% ± 3.0%     |    +39.7% ± 2.5%     | 59.0% ± 1.4%  |   58.0% ± 5.3%   |      -4.6 pts / -14.0 pts      | 4.4% ± 1.2%  | 123.8 ± 5.3  |
-| `C11b_noisy_no_ki`            | Noisy Pong (sparse p=0.06, sigma=0.08), K_I=0                                                                        |    +60.6% ± 3.4%     |    +37.3% ± 2.7%     | 58.7% ± 3.8%  |   72.7% ± 6.4%   |      -7.5 pts / +0.7 pts       | 3.3% ± 0.4%  | 121.1 ± 2.6  |
+| `C12_noisy`                   | Noisy Pong (sparse p=0.06, sigma=0.08), K_I>0                                                                        |    +63.6% ± 3.0%     |    +39.7% ± 2.5%     | 59.0% ± 1.4%  |   58.0% ± 5.3%   |      -4.6 pts / -14.0 pts      | 4.4% ± 1.2%  | 123.8 ± 5.3  |
 
 > [!NOTE]
 > **Interpreting positive `IntMSE` deltas in motor-impaired/undamped cells (`C3`, `C3b`, `C4`, `C8`, `C9`) against the `C1_full_3fp` baseline (`+68.1% IntMSE` / `72.0% Eval Hit`):**
@@ -130,7 +127,7 @@ python -m experiments.pong.train_pong \
 ## Key Paper 1 Takeaways
 
 1. **Sparse, Wide & Eligible Beats Dense & Unfiltered (`A2`, `A6`, `A7`):** Freezing hidden layers cuts Moving Dot `Pos Acc` by **-64.6 pts** (`91.7% -> 27.1%`). Matching total synapses in a dense narrow layer (`64 @ 100%` vs `256 @ 25%`) drops **-34.1 pts** (`57.6%`), and updating inactive edges without `q_ij > 0` gating drops **-15.1 pts** (`76.6%`) while halving active-edge sparsity (`7.4% -> 3.7%`).
-2. **Plasticity-Replay Unlocks Multi-Layer Credit Assignment (`B2a` vs `B2c`, `B2d`):** In 3-layer Moving Dot, using local synaptic plasticity requests (`Δw` proxy) maintains `53.1%` hidden activity and `+35.3%` MSE improvement, whereas naive `1/w` inverse replay kills **100.0%** of hidden neurons (`+0.0%` MSE) and frozen hidden layers stall at `+0.5%`.
+2. **Plasticity-Replay Unlocks Multi-Layer Credit Assignment (`B2a` vs `B2d`, `B3`):** In 3-layer Moving Dot, propagating local synaptic plasticity requests (`Δw` proxy) reaches `+74.8%` MSE improvement and `84.2%` Pos Acc, whereas freezing the hidden layers (`B2d`) stalls at `+0.5%` MSE (`0.0%` Pos Acc), and replacing per-channel rectified ON/OFF targets with a shared net-difference error `[e, -e]` (`B3`) drops MSE by `-27.3 pts` (`+47.5%`) and Pos Acc to `28.3%`.
 3. **Excitatory Synaptic Bias Is Essential Under Closed-Loop Pong (`A5b` vs `C5`):** On simple `6×6` Moving Dot, removing `b_ij` increases active edges and helps (`+9.1 pts`); on `16×16` Pong (`V59`), removing `b_ij` collapses Eval Hit Rate by **-43.9 pts** (`72.0% -> 28.0%`), cuts `IntMSE` by **-22.5 pts** (`+68.1% -> +45.6%`), nearly doubles motor co-saturation (`2.9% -> 5.7%`), and slows compute **1.26×** (`171.6s -> 215.5s`).
 4. **Conductance Integration, Locked `GABA_A`, & Tonic `L_motor` Protect Deep Stacks and Disinhibitory Control (`B1`, `B2`, `C3`, `C4`, `C8`):** Additive integration collapses 2L/3L Moving Dot (`-52.2 pts` / `-35.3 pts`) and degrades Pong Eval Hit by **-8.1 pts** (`72.0% -> 63.9%`, spiking `both>0.95` **3.7×** to `10.6%`; **-15.9 pts** to `56.1%` even with softmax on `L_motor` in `C3b`). Unlocking `GABA_A` biases (`C4`) drops Eval Hit **-7.8 pts** (`64.1% ± 7.8%`), and removing tonic pacemaker rest (`C8`) collapses Pong to random (**-47.7 pts**, `24.2%`).
 5. **Pure Eq. 3.1 Lateral `GABA_A` Conductance Beats Masked-Softmax, Hard `argmax`, and Weak `γ=0.5` WTA (`C7a–d`):** Removing lateral inhibition (`C7c`) drops `-41.3 pts` `IntMSE` / `-37.3 pts` Hit (`34.7%`), halving `γ=0.5` (`C7d`) drops `-23.2 pts` `IntMSE` / `-24.5 pts` Hit (`47.5%`), hard `argmax` (`C7b`) drops `-17.3 pts` `IntMSE` / `-10.6 pts` Hit (`61.4%`), and legacy masked-softmax (`C7a`) drops `-6.8 pts` `IntMSE` (`+61.3%`) / `-0.4 pts` Hit (`71.6%`, `189.2s`), whereas unified Eq. 3.1 `V59` (`C1`, `γ=1.0`, zero `softmax`) achieves **`+68.1% ± 1.9%`** `IntMSE` and **`72.0% ± 6.4%`** Eval Hit (`171.6 ± 8.7s`).
