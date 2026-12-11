@@ -1,3 +1,4 @@
+\pdfoutput=1
 %Version 3.1 December 2024
 % See section 11 of the User Manual for version history
 %
@@ -621,7 +622,7 @@ Finally, setting both excitatory and inhibitory reversal potentials strictly wid
 $E_E = +2.0$, $E_I = -2.0$ for unit-scale targets) prevents $u_j[t]$ from saturating against its bounds and collapsing the
 driving-force sensitivity $\sigma_{ij}[t]$.
 
-\subsection{Hyperpolarizing Lateral \texorpdfstring{$\mathrm{GABA}_A$}{GABA\_A} Competition}\label{subsec:gaba}
+\subsection{Hyperpolarizing Lateral \texorpdfstring{$\mathrm{GABA}_A$}{GABA\_A} Competition}\label{subsec:lateral_inhibition}
 
 In this section we describe an architectural construct we demonstrate in our experimental models. While each neuron does an excellent job in
 normalization of its own inputs, we do not get hyperpolarization without following a particular connectivity pattern. One way to think about
@@ -629,9 +630,8 @@ hyperpolarization is achieving the equivalent of \texttt{argmax} or \texttt{soft
 
 Rather than explicitly applying an external \texttt{argmax} or exponential \texttt{softmax} normalization, which do not play well with the
 normalization that is already inherent via the conductance equations (Eq.~\eqref{eq:soma_conductance}), we take inspiration from
-the wiring of
-basket cells in the brain. Essentially, in layers where this kind of hyperpolarization is necessary, we have neurons in the same layer
-each provide an inhibitory ($\mathrm{GABA}_A$) connection to their local neighbors (Fig.~\ref{fig:topographic-2d}).
+the wiring of basket cells in the brain. Essentially, in layers where this kind of hyperpolarization is necessary, we have neurons in the
+same layer each provide an inhibitory ($\mathrm{GABA}_A$) connection to their local neighbors (Fig.~\ref{fig:topographic-2d}).
 
 What this results in is a local competition mechanism that unifies directly with the Eq.~\eqref{eq:soma_conductance}
 conductance equation as a fixed hyperpolarizing $\mathrm{GABA}_A$ shunting
@@ -987,8 +987,8 @@ saturation low ($\texttt{both}>0.95$: $2.9\%$). Every core architectural compone
     $-23.2\;\mathrm{pts}$ IntMSE and $-24.5\;\mathrm{pts}$ Hit ($47.5\%$). Replacing conductance shunting with hard
     argmax (\texttt{C7b}) loses $-17.3\;\mathrm{pts}$ IntMSE and $-10.6\;\mathrm{pts}$ Hit ($61.4\%$), while non-local masked
     softmax (\texttt{C7a}) loses $-6.8\;\mathrm{pts}$ IntMSE ($+61.3\%$) and runs slower ($189.2\;\mathrm{s}$ vs.\
-    $171.6\;\mathrm{s}$). The intuition for this mechanism is clear, if the predicted ball position is probabilistically distributed around
-    a region, the pixel with the highest probability needs to be hyperpolarized. This subsequently helps give motor modules a crisp input.
+    $171.6\;\mathrm{s}$). The intuition for this mechanism is clear: when predicted motion is spread across a region, weaker
+    surrounding neighbors are hyperpolarized below threshold while the strongest peak stays active, giving the motor modules a crisp input.
   \item \textbf{Conductance shunting, locked $\mathrm{GABA}_A$ bias, and tonic motor rest (\texttt{C3}, \texttt{C3b},
     \texttt{C4}, \texttt{C8}):}
     Removing conductance integration (\texttt{C3}) degrades Eval Hit by $-8.1\;\mathrm{pts}$ ($63.9\%$) and spikes motor
@@ -1000,21 +1000,21 @@ saturation low ($\texttt{both}>0.95$: $2.9\%$). Every core architectural compone
     control misses the ball and eliminates unpredictable paddle-induced bounces, leaving V1 predicting simpler near-linear
     trajectories---explaining their slight apparent $+1.8$ to $+5.0\;\mathrm{pts}$ uptick in shallow $15\mathrm{k}$ IntMSE
     despite broken task control.
-  \item \textbf{Per-channel ON/OFF(\texttt{C6}):} Collapsing ON/OFF targets to net differences
+  \item \textbf{Per-channel ON/OFF (\texttt{C6}):} Collapsing ON/OFF targets to net differences
     $[e, -e]$ (\texttt{C6}) drops $-13.6\;\mathrm{pts}$ IntMSE ($+54.6\%$) and $-6.5\;\mathrm{pts}$ Hit ($65.4\%$).
   \item \textbf{The importance of the derivative control in synaptic plasticity (\texttt{C9}):}
-    While just the ablation number doens't capture this nuance adequately (\texttt{C9} doesn't appear too different from the baseline),
+    While just the ablation number doesn't capture this nuance adequately (\texttt{C9} doesn't appear too different from the baseline),
     zeroing derivative damping (\texttt{C9}, $K_D=0$) exposes its transient-acceleration role (Fig.~\ref{fig:kd_convergence}). Without
     $K_D$, held-out motor accuracy lags behind during learning ($49.8\%$ vs.\ $70.9\%$ at $10\mathrm{k}$ steps,
     $-21.1\;\mathrm{pts}$) before catching up to the same ceiling by $15\mathrm{k}$ ($72.2\%$ vs.\ $72.0\%$ in
     Table~\ref{tab:res_pong15k}), leaving cumulative online Train Hit $-6.7\;\mathrm{pts}$ lower ($51.4\%$ vs.\ $58.1\%$) while
     V1 IntMSE edges $+2.6\;\mathrm{pts}$ higher.
-  \item \textbf{$K_P$ regulation using dopamine style rewards (\texttt{C10}):}
+  \item \textbf{$K_P$ regulation using dopamine-style rewards (\texttt{C10}):}
     Switching dopamine-style rewards from regulating $K_P$ to an alternate mechanism based on cosine similarity (\texttt{C10a}) drops
-    $-2.2\;\mathrm{pts}$ IntMSE and $-0.3\;\mathrm{pts}$ Hit. In this alternate version $K_{P,j}$ can instead be adapted from the cosine
+    $-2.2\;\mathrm{pts}$ IntMSE and $-0.3\;\mathrm{pts}$ Hit. In this alternate version, $K_{P,j}$ is instead adapted from the cosine
     similarity $p_j[t] \in [-1, +1]$ between incoming corrections $c_{ij}[t]$ and their integral histories $I_{ij}[t-1]$. While it did
     reasonably well, it was computationally far more complex and still not as good as the simple reward mechanism we described
-    earlier\ref{subsec:dopamine}
+    earlier (Section~\ref{subsec:dopamine}).
   \item \textbf{Did $K_I$ help? (\texttt{C11}):}
     Zeroing $K_I$ (\texttt{C11}) is nearly neutral ($-1.3\;\mathrm{pts}$ IntMSE, $-1.6\;\mathrm{pts}$ Train Hit, $+3.2\;\mathrm{pts}$ Eval
     Hit), and fixed $K_P$ (\texttt{C10b}) remains within $0.1\;\mathrm{pts}$ IntMSE at $15\mathrm{k}$ prior to non-stationary shifts
@@ -1254,9 +1254,18 @@ rather than outperforming an unshifted $65\mathrm{k}$ run.
 
 \section{Discussion}\label{sec:discussion}
 
-\subsection{Synergy Between Dendritic Selectivity, Shunting Conductance, and Lateral
+\subsection{Synergy Between Shunting Conductance and Lateral
 \texorpdfstring{$\mathrm{GABA}_A$}{GABA\_A}}\label{subsec:disc_synergy}
-% Contrast 1L dot A5b vs. closed-loop Pong C5, and additive prediction vs. control failure C3/b.
+
+As discussed earlier (Section~\ref{subsec:lateral_inhibition}), same-layer lateral $\mathrm{GABA}_A$ shunting unifies directly with
+somatic conductance to deliver contrast sharpening and hyperpolarization with low mathematical complexity, and our Pong ablations
+demonstrate that it outperforms hard \texttt{argmax} and masked \texttt{softmax} (\texttt{C7a}--\texttt{C7b}).
+
+In standard networks, \texttt{sigmoid} simply squashes a single neuron without normalizing across competitors, while
+\texttt{softmax} performs exponential normalization across a group. In our architecture, each neuron already normalizes its incoming
+signals divisively via conductance (Eq.~\eqref{eq:soma_conductance}), and lateral $\mathrm{GABA}_A$ shunting extends that same
+membrane equation across neighbors. There is no clear biological equivalent to exponential normalization of an input signal, and
+artificially adding a \texttt{softmax} layer in our models did not perform as well as lateral shunting.
 
 \subsection{Biological Correspondence and Explicit Non-Equivalences}\label{subsec:disc_bio}
 
@@ -1275,23 +1284,47 @@ well-known biological patterns that might otherwise look like evolutionary quirk
 \end{itemize}
 
 \paragraph{Explicit non-equivalences.}
-At the same time, this is an engineering and control-theoretic model, not a biophysical membrane simulator. We use continuous
-non-negative rate-coded outputs rather than discrete action potentials, synchronous discrete time steps, and fixed Dale's-law
-signs. Collapsing A-type $\mathrm{K}^+$ forward dendritic thresholding and NMDA $\mathrm{Mg}^{2+}$-unblock plasticity gating
-into a single per-edge scalar $b_{ij}$ is a deliberate simplification (in real neurons these are distinct, co-regulated channels
-acting at the dendritic-branch level). Biologically, if AMPA receptors pass drive when NMDA receptors fail to open, a synapse's
-plasticity ledger drifts out of sync with its forward gate; whether slow $\mathrm{H}_2\mathrm{S}$-mediated
-sulfhydration~\citep{li2017sulfhydration,munteanu2025h2s} helps keep those two gates aligned so the effective bias reflects
-reality---rather than acting as a literal integral controller---is an open biological question not tested here.
 
-Likewise, our leaky integral term ($K_I$), filtered derivative damping ($K_D$), and cosine-persistence gain adaptation
-(\texttt{A3d}, \texttt{C10a}) are
-introduced strictly as control-theoretic mechanisms, with no claimed one-to-one molecular equivalent. In control terms, $K_I$ is
-designed to clear steady-state error against a persistent opposing force (such as gravity or friction on a continuous
-joystick-style paddle), which explains why zeroing $K_I$ is neutral on Moving Dot and clean Pong (\texttt{C11}) where no such
-physical drag exists. The original motivation for its addition was not to counteract steady-state error from an opposing plant-model
-element, but from the opposing pull of homeostasis itself. However, ablations show that, at least in our experimental setup, it is
-unnecessary.
+It should be reiterated that this is an engineering and control-theoretic model, not a biophysical membrane simulator, so there are a few
+areas where explcit deviations from of biological systems should be called out.
+
+\begin{itemize}
+  \item \textbf{Biases in excitatory synapses}: We use continuous non-negative rate-coded outputs rather than discrete action
+    potentials, synchronous discrete time steps, and fixed Dale's-law signs. Collapsing A-type $\mathrm{K}^+$ forward dendritic
+    thresholding and NMDA $\mathrm{Mg}^{2+}$-unblock plasticity gating into a single per-edge scalar $b_{ij}$ is a deliberate
+    simplification (in real neurons these are distinct, co-regulated channels acting at the dendritic-branch level).
+    Biologically, if AMPA receptors pass drive when NMDA receptors fail to open, a synapse's plasticity ledger drifts out of sync
+    with its forward gate; whether slow $\mathrm{H}_2\mathrm{S}$-mediated
+    sulfhydration~\citep{li2017sulfhydration,munteanu2025h2s} helps keep those two gates aligned so the effective bias reflects
+    reality---rather than acting as a literal integral controller---is an open biological question not tested here.
+
+  \item \textbf{Integral term ($K_I$):} Our leaky integral term ($K_I$) is introduced strictly as a control-theoretic mechanism
+    with no claimed one-to-one molecular equivalent. In control terms, $K_I$ is designed to clear steady-state error against a
+    persistent opposing force (such as gravity or friction on a continuous joystick-style paddle), which explains why zeroing
+    $K_I$ is neutral on Moving Dot and clean Pong (\texttt{C11}) where no such physical drag exists. The original motivation for
+    its addition was not to counteract steady-state error from an opposing plant-model element, but from the opposing pull of
+    homeostasis itself. However, ablations show that, at least in our experimental setup, it is unnecessary.
+
+  \item \textbf{Derivative damping ($K_D$):} While there is evidence that neocortical pyramidal neurons exhibit fractional temporal
+    differentiation (phase-lead adaptation) in their firing dynamics~\citep{lundstrom2008fractional}, and the transfer function does match a
+    derivative controler, it was demonstrated to apply to firing-rate adaptation (forward pass) and not to plasticity. Applying $K_D$
+    derivative controller, it was demonstrated in firing-rate adaptation (forward pass) rather than plasticity. Applying $K_D$
+    directly to synaptic error signals (Eq.~\eqref{eq:drive_damping}) is an architectural control simplification rather than a claimed
+    molecular pathway.
+
+  \item \textbf{No dendritic homeostasis or cable-distance attenuation}: Finally, we did not model homeostatic modulation of
+  \item \textbf{No synaptic-weight homeostasis or cable-distance attenuation:} Finally, we did not model homeostatic modulation of
+    synaptic weights ($w_{ij}$) or cable-distance attenuation along a dendritic tree. In real neurons, passive voltage decays exponentially
+    with a synapse's distance from the soma, so our simplification is that all dendrites are equally close to the soma.  Also we did not
+    model multiplicative homeostatic synaptic scaling and distance-dependent AMPA scaling, which adjust synaptic weights over slower
+    with a synapse's distance from the soma, so our simplification treats all synapses as equally close to the soma. We also did not
+    model multiplicative homeostatic synaptic scaling or distance-dependent AMPA scaling, which adjust synaptic weights over slower
+    timescales to counterbalance both activity drift and dendritic attenuation~\citep{turrigiano2008scaling,magee2000somatic}. For our
+    models, adding this added computational cost that was not justified by performance gains. Future models that require this
+    additional dimension of plasticity can incorporate it.
+    models, including these mechanisms would add computational cost without a clear need on our benchmarks. Future models that require this
+    additional dimension of plasticity can incorporate them.
+\end{itemize}
 
 \subsection{Computational Cost and Hardware Implications}\label{subsec:disc_compute}
 
@@ -1353,7 +1386,7 @@ signed weights, allowing them to solve a fixed task with far fewer distinct para
 circuit. Conversely, our architecture trades higher physical edge counts for single-step, continual online adaptability without
 offline retraining datasets or global gradient propagation.
 
-\subsection{Limitations and Future Work}\label{subsec:disc_limits}
+\subsection{Future Work}\label{subsec:future_work}
 % Remaining MSE gap vs. Adam CNN, persistence dominance, multi-step cerebellar horizons.
 
 While the direct sensorimotor pathway ($L_{\mathrm{sm}} \to L_{\mathrm{motor}}$, Fig.~\ref{fig:arch-system}) suffices for
@@ -1373,7 +1406,28 @@ Future models based on this architecture are a subject of ongoing research by th
 Acceleration of sparse networks like these on specialized hardware is also an avenue the author has not explored.
 
 \section{Conclusion}\label{sec:conclusion}
-% Summary of findings and significance.
+
+Continuous learning is an important milestone for artificial neural networks, and biology offers us some excellent clues on
+how nature solved the same problem---remaining plastic while still maintaining stability. This paper proposes a new neural network
+architecture that uses mathematical equations grounded in biological observations to build such an online, continually
+learning model. We have seen that the proposed architecture stays continually plastic and adapts rapidly across non-stationary shifts
+without losing malleability. While our experiments showed that models rapidly re-adapted when a previously seen regime returned,
+long-horizon catastrophic forgetting across disjoint tasks remains future work.
+
+While making a plastic model was one of the goals of this paper, another was to build models that mirror neurobiological patterns,
+such as systems that learn by predicting their next input~\citep{rao1997dynamic}. We demonstrated that simply by predicting the
+next frame of Pong, we could feed a motor system---whose efference copy in turn helped predict future paddle motion in the visual
+input---and, combined with a reward signal that encouraged intercepting the ball, produce a model that played the game well. The
+model naturally became sparse, so in architectures like this, raw parameter count is not an adequate proxy for model complexity.
+This sparsity makes the model run efficiently, since connections and neurons that do not contribute to inference do not participate
+in most of the computations. That efficiency can be improved further when these models are paired with hardware designed to exploit
+sparsity, though this has not yet been practically demonstrated.
+
+What is nice about this architecture is that it isn't strictly limited to visual inputs or motor tasks---like the brain itself,
+it can be adapted to other domains. However, just as with traditional neural networks, the task and architectural choices (including
+how neurons are wired together) play an important part in the model's performance. We expect that further experimentation with this
+kind of architecture will clarify how it can be extended to tasks like language processing and higher cortical functions, while
+simultaneously helping us better understand how our own brains work.
 
 \backmatter
 

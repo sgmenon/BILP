@@ -21,6 +21,7 @@
 *.synctex.gz
 *.toc
 *.xdv
+*.zip
 
 # Generated PDF (main.tex + sn-bibliography.bib + sn-jnl.cls are tracked)
 main.pdf
