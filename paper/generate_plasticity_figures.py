@@ -319,10 +319,10 @@ def plot_forward_transfer(
         ("P4", 0, "P4: Scratch (2x, 30% slip)", PALETTE["P4"], "--", 2.0),
     ]
 
-    fig, axes = plt.subplots(2, 2, figsize=(10.5, 7.2), sharex=True)
+    fig, axes = plt.subplots(1, 3, figsize=(12.2, 4.1), sharex=True)
     specs = [
         (
-            axes[0, 0],
+            axes[0],
             "int_mse_pct",
             "(a) Interior Visual Prediction (IntMSE %)",
             "IntMSE Gain (%)",
@@ -330,7 +330,7 @@ def plot_forward_transfer(
             (0, 92),
         ),
         (
-            axes[0, 1],
+            axes[1],
             "eval_hit_pct",
             "(b) Held-Out Evaluation Hit Rate (40 ep)",
             "Eval Hit (%)",
@@ -338,20 +338,12 @@ def plot_forward_transfer(
             (10, max(78.0, base_hit + 10.0)),
         ),
         (
-            axes[1, 0],
+            axes[2],
             "cum_train_hit_pct",
             "(c) Cumulative Online Train Hit Rate",
             "Cum Train Hit (%)",
             None,
             (10, 74),
-        ),
-        (
-            axes[1, 1],
-            "action_match_pct",
-            "(d) Motor Action Match Rate",
-            "Action Match (%)",
-            None,
-            (5, 58),
         ),
     ]
 
@@ -417,17 +409,16 @@ def plot_forward_transfer(
             ax.set_ylim(ylim[0], y_hi)
         else:
             ax.set_ylim(*ylim)
-        if idx >= 2:
-            ax.set_xlabel("Phase Step (k)")
+        ax.set_xlabel("Phase Step (k)")
 
-    # Concise forward-transfer callout in Panel (d)
-    _, p3_am, _ = phase_series(data["P3"], 0, "action_match_pct")
-    _, p4_am, _ = phase_series(data["P4"], 0, "action_match_pct")
-    gap_am = float(p3_am[-1] - p4_am[-1])
-    axes[1, 1].annotate(
-        f"+{gap_am:.1f} pt final\nforward transfer",
-        xy=(15.0, float(p3_am[-1])),
-        xytext=(11.6, 54.0),
+    # Concise forward-transfer callout in Panel (a)
+    _, p3_mse, _ = phase_series(data["P3"], 0, "int_mse_pct")
+    _, p4_mse, _ = phase_series(data["P4"], 0, "int_mse_pct")
+    gap_mse = float(p3_mse[-1] - p4_mse[-1])
+    axes[0].annotate(
+        f"+{gap_mse:.1f} pt final\nforward transfer",
+        xy=(15.0, float(p3_mse[-1])),
+        xytext=(10.2, 28.0),
         ha="center",
         va="center",
         fontsize=8.0,
@@ -444,7 +435,7 @@ def plot_forward_transfer(
         legend_handles,
         legend_labels,
         loc="upper center",
-        bbox_to_anchor=(0.5, 0.955),
+        bbox_to_anchor=(0.5, 0.92),
         ncol=4,
         frameon=False,
     )
@@ -452,9 +443,9 @@ def plot_forward_transfer(
         f"Forward Transfer Under Non-Stationary Shifts (16x16 Pong, PadW={paddle_width}, n = 3, Mean +/- 1 Std)",
         fontsize=11.5,
         fontweight="bold",
-        y=0.995,
+        y=0.99,
     )
-    fig.tight_layout(rect=[0, 0, 1, 0.91])
+    fig.tight_layout(rect=[0, 0, 1, 0.85])
     save_both(fig, out_dir, "plasticity_forward_transfer")
 
 

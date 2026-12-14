@@ -340,14 +340,10 @@ def patch_additive_integration(model: Any | None = None) -> Iterator[None]:
 
         w_updated_m = layer.weight[active_idx]
         source_correction_sum = torch.zeros_like(source)
-        active_error_weight_sum = torch.zeros_like(source)
-        has_error_m = (drive_m.abs() > 1e-6).to(source.dtype)
+        active_weight_sum = torch.zeros_like(source)
         source_correction_sum.index_add_(0, src_idx_m, assigned_m * w_updated_m)
-        active_error_weight_sum.index_add_(0, src_idx_m, w_updated_m * has_error_m)
-        mean_weight = layer.weight.mean().clamp_min(1e-4)
-        source_correction = source_correction_sum / (
-            active_error_weight_sum + mean_weight
-        )
+        active_weight_sum.index_add_(0, src_idx_m, w_updated_m)
+        source_correction = source_correction_sum / active_weight_sum.clamp_min(1e-12)
         return source_correction * (source > 0).to(source.dtype)
 
     sc_mod.integrate_sparse_layer = additive_integrate
@@ -656,14 +652,10 @@ def patch_unlocked_gaba_pong(model: DirectFeedbackV1CerebellarPong) -> Iterator[
 
         w_updated_m = layer.weight[active_idx]
         source_correction_sum = torch.zeros_like(source)
-        active_error_weight_sum = torch.zeros_like(source)
-        has_error_m = (drive_m.abs() > 1e-6).to(source.dtype)
+        active_weight_sum = torch.zeros_like(source)
         source_correction_sum.index_add_(0, src_idx_m, assigned_m * w_updated_m)
-        active_error_weight_sum.index_add_(0, src_idx_m, w_updated_m * has_error_m)
-        mean_weight = layer.weight.mean().clamp_min(1e-4)
-        source_correction = source_correction_sum / (
-            active_error_weight_sum + mean_weight
-        )
+        active_weight_sum.index_add_(0, src_idx_m, w_updated_m)
+        source_correction = source_correction_sum / active_weight_sum.clamp_min(1e-12)
         return source_correction * (source > 0).to(source.dtype)
 
     pong_net_mod.backout_sparse_layer = unlocked_backout_sparse_layer
@@ -2335,9 +2327,9 @@ def compile_markdown(
         [
             "",
             "> [!NOTE]",
-            "> **Interpreting positive `IntMSE` deltas in motor-impaired/undamped cells (`C3`, `C3b`, `C4`, `C8`, `C9`) against the `C1_full_3fp` baseline (`+68.1% IntMSE` / `72.0% Eval Hit`):**",
-            "> - **`C3_additive` (`+1.8 pts IntMSE`, `-8.1 pts Hit`), `C3b_additive_lmotor_softmax` (`+2.0 pts IntMSE`, `-15.9 pts Hit`), `C4_unlocked_gaba` (`+2.9 pts IntMSE`, `-7.8 pts Hit`), & `C8_non_tonic_lmotor` (`+5.0 pts IntMSE`, `-47.7 pts Hit`):** Removing conductance shunting (`C3`/`C3b`), unlocking `GABA_A` biases (`C4`), or removing tonic `L_motor` baseline (`C8`) degrades or crashes closed-loop motor control (`63.9%` / `56.1%` / `64.1%` / `24.2%` vs `72.0%`, with `C3` co-saturating both motor outputs `10.6%` of steps), which eliminates paddle-induced ball bounces and leaves `V1` predicting simpler near-linear trajectories at `15k`. As Section B shows (`B1`, `B2`), conductance shunting is also mandatory for deep multi-layer credit assignment (`-52.2 pts` / `-35.3 pts`).",
-            "> - **`C9_no_kd` (`+2.6 pts IntMSE`, `-6.7 pts Train Hit`, `+0.2 pts Eval Hit`):** At the short `15k` horizon, disabling derivative damping (`K_D=0`) lowers online training hit rate (`51.4% ± 1.8%` vs `58.1% ± 3.2%`) while matching held-out Eval Hit (`72.2%` vs `72.0%`) and nudging `IntMSE` `+2.6 pts` (`+70.8%` vs `+68.1%`); long-horizon `40k` `K_D` comparisons are logged in [`EXPERIMENT_PONG_V1_CEREBELLAR.md`](EXPERIMENT_PONG_V1_CEREBELLAR.md).",
+            "> **Interpreting positive `IntMSE` deltas in motor-impaired cells (`C3`, `C4`, `C8`) against the `C1_full_3fp` baseline (`+66.9% IntMSE` / `76.3% Eval Hit`):**",
+            "> - **`C3_additive` (`+2.8 pts IntMSE`, `-16.3 pts Hit`), `C4_unlocked_gaba` (`+3.2 pts IntMSE`, `-2.0 pts Hit`), & `C8_non_tonic_lmotor` (`+4.5 pts IntMSE`, `-52.1 pts Hit`):** Removing conductance shunting (`C3`), unlocking `GABA_A` biases (`C4`), or removing tonic `L_motor` baseline (`C8`) degrades or crashes closed-loop motor control (`60.0%` / `74.3%` / `24.2%` vs `76.3%`, with `C3` co-saturating both motor outputs `5.8%` of steps), which eliminates paddle-induced ball bounces and leaves `V1` predicting simpler near-linear trajectories at `15k`. As Section B shows (`B1`, `B2`), conductance shunting is also mandatory for deep multi-layer credit assignment (`-52.2 pts` / `-35.3 pts`).",
+            "> - **`C9_no_kd` (`-8.3 pts IntMSE`, `-5.0 pts Eval Hit`):** Disabling derivative damping (`K_D=0`) degrades both visual prediction (`+58.6%` vs `+66.9%` IntMSE) and held-out Eval Hit (`71.3%` vs `76.3%`); long-horizon `40k` `K_D` comparisons are logged in [`EXPERIMENT_PONG_V1_CEREBELLAR.md`](EXPERIMENT_PONG_V1_CEREBELLAR.md).",
             "",
         ]
     )
@@ -2401,10 +2393,10 @@ def compile_markdown(
             "",
             "1. **Sparse, Wide & Eligible Beats Dense & Unfiltered (`A2`, `A6`, `A7`):** Freezing hidden layers cuts Moving Dot `Pos Acc` by **-64.6 pts** (`91.7% -> 27.1%`). Matching total synapses in a dense narrow layer (`64 @ 100%` vs `256 @ 25%`) drops **-34.1 pts** (`57.6%`), and updating inactive edges without `q_ij > 0` gating drops **-15.1 pts** (`76.6%`) while halving active-edge sparsity (`7.4% -> 3.7%`).",
             "2. **Plasticity-Replay Unlocks Multi-Layer Credit Assignment (`B2a` vs `B2d`, `B3`):** In 3-layer Moving Dot, propagating local synaptic plasticity requests (`Δw` proxy) reaches `+74.8%` MSE improvement and `84.2%` Pos Acc, whereas freezing the hidden layers (`B2d`) stalls at `+0.5%` MSE (`0.0%` Pos Acc), and replacing per-channel rectified ON/OFF targets with a shared net-difference error `[e, -e]` (`B3`) drops MSE by `-27.3 pts` (`+47.5%`) and Pos Acc to `28.3%`.",
-            "3. **Excitatory Synaptic Bias Is Essential Under Closed-Loop Pong (`A5b` vs `C5`):** On simple `6×6` Moving Dot, removing `b_ij` increases active edges and helps (`+9.1 pts`); on `16×16` Pong (`V59`), removing `b_ij` collapses Eval Hit Rate by **-43.9 pts** (`72.0% -> 28.0%`), cuts `IntMSE` by **-22.5 pts** (`+68.1% -> +45.6%`), nearly doubles motor co-saturation (`2.9% -> 5.7%`), and slows compute **1.26×** (`171.6s -> 215.5s`).",
-            "4. **Conductance Integration, Locked `GABA_A`, & Tonic `L_motor` Protect Deep Stacks and Disinhibitory Control (`B1`, `B2`, `C3`, `C4`, `C8`):** Additive integration collapses 2L/3L Moving Dot (`-52.2 pts` / `-35.3 pts`) and degrades Pong Eval Hit by **-8.1 pts** (`72.0% -> 63.9%`, spiking `both>0.95` **3.7×** to `10.6%`; **-15.9 pts** to `56.1%` even with softmax on `L_motor` in `C3b`). Unlocking `GABA_A` biases (`C4`) drops Eval Hit **-7.8 pts** (`64.1% ± 7.8%`), and removing tonic pacemaker rest (`C8`) collapses Pong to random (**-47.7 pts**, `24.2%`).",
-            "5. **Pure Eq. 3.1 Lateral `GABA_A` Conductance Beats Masked-Softmax, Hard `argmax`, and Weak `γ=0.5` WTA (`C7a–d`):** Removing lateral inhibition (`C7c`) drops `-41.3 pts` `IntMSE` / `-37.3 pts` Hit (`34.7%`), halving `γ=0.5` (`C7d`) drops `-23.2 pts` `IntMSE` / `-24.5 pts` Hit (`47.5%`), hard `argmax` (`C7b`) drops `-17.3 pts` `IntMSE` / `-10.6 pts` Hit (`61.4%`), and legacy masked-softmax (`C7a`) drops `-6.8 pts` `IntMSE` (`+61.3%`) / `-0.4 pts` Hit (`71.6%`, `189.2s`), whereas unified Eq. 3.1 `V59` (`C1`, `γ=1.0`, zero `softmax`) achieves **`+68.1% ± 1.9%`** `IntMSE` and **`72.0% ± 6.4%`** Eval Hit (`171.6 ± 8.7s`).",
-            "6. **Rectified ON/OFF, Adaptive `K_P`, & Integral `K_I` Contributions (`B3`, `C6`, `C10`, `C11`):** Replacing per-channel rectified ON/OFF targets with net difference `[e, -e]` drops `-7.3 pts` MSE on 3L Moving Dot (`B3`) and **`-13.6 pts` `IntMSE` / `-6.5 pts` Hit** on Pong (`C6`: `+54.6% / 65.4%`). Switching to cosine `K_P` (`C10a`: `-2.2 pts` `IntMSE` / `-0.3 pts` Hit) or zeroing `K_I` (`C11`: `-1.3 pts` `IntMSE` / `-1.6 pts` Train Hit, `+3.2 pts` Eval Hit) trims `15k` visual prediction accuracy while `C10b_fixed_kp` remains within `-0.1 pts` `IntMSE` / `+0.4 pts` Hit at `15k`.",
+            "3. **Excitatory Synaptic Bias Is Essential Under Closed-Loop Pong (`A5b` vs `C5`):** On simple `6×6` Moving Dot, removing `b_ij` increases active edges and helps (`+9.1 pts`); on `16×16` Pong (`V59`), removing `b_ij` collapses Eval Hit Rate by **-46.7 pts** (`76.3% -> 29.6%`), cuts `IntMSE` by **-19.6 pts** (`+66.9% -> +47.2%`), nearly doubles motor co-saturation (`2.8% -> 5.4%`), and slows compute **1.28×** (`190.1s -> 243.1s`).",
+            "4. **Conductance Integration, Locked `GABA_A`, & Tonic `L_motor` Protect Deep Stacks and Disinhibitory Control (`B1`, `B2`, `C3`, `C4`, `C8`):** Additive integration collapses 2L/3L Moving Dot (`-52.2 pts` / `-35.3 pts`) and degrades Pong Eval Hit by **-16.3 pts** (`76.3% -> 60.0%`, spiking `both>0.95` **2.1×** to `5.8%`; **-17.3 pts** to `59.0%` with softmax on `L_motor` in `C3b`). Unlocking `GABA_A` biases (`C4`) drops Eval Hit **-2.0 pts** (`74.3% ± 2.6%`), and removing tonic pacemaker rest (`C8`) collapses Pong to random (**-52.1 pts**, `24.2%`).",
+            "5. **Pure Eq. 3.1 Lateral `GABA_A` Conductance Beats Masked-Softmax, Hard `argmax`, and Weak `γ=0.5` WTA (`C7a–d`):** Removing lateral inhibition (`C7c`) drops `-32.3 pts` `IntMSE` / `-29.6 pts` Hit (`46.6%`), halving `γ=0.5` (`C7d`) drops `-20.1 pts` `IntMSE` / `-25.5 pts` Hit (`50.8%`), hard `argmax` (`C7b`) drops `-18.4 pts` `IntMSE` / `-14.0 pts` Hit (`62.3%`), and legacy masked-softmax (`C7a`) drops `-6.7 pts` `IntMSE` (`+60.2%`) / `-4.2 pts` Hit (`72.1%`, `219.0s`), whereas unified Eq. 3.1 `V59` (`C1`, `γ=1.0`, zero `softmax`) achieves **`+66.9% ± 3.2%`** `IntMSE` and **`76.3% ± 2.2%`** Eval Hit (`190.1 ± 3.2s`).",
+            "6. **Rectified ON/OFF, Adaptive `K_P`, & Integral `K_I` Contributions (`B3`, `C6`, `C10`, `C11`):** Replacing per-channel rectified ON/OFF targets with net difference `[e, -e]` drops `-7.3 pts` MSE on 3L Moving Dot (`B3`) and **`-13.3 pts` `IntMSE`** (`+53.6%`) on Pong (`C6`). Switching to cosine `K_P` (`C10a`: `-5.7 pts` `IntMSE` / `-11.1 pts` Hit), fixing `K_P` (`C10b`: `-0.6 pts` `IntMSE` / `-11.6 pts` Hit), or zeroing `K_I` (`C11`: `-4.0 pts` `IntMSE` / `-8.6 pts` Hit) all substantially degrade `15k` visual prediction or motor accuracy.",
             "7. **Unshared BILP `V59` vs. Weight-Shared Backprop CNN (`C2` & Section D):** Weight-shared online CNNs (`~196×` spatial reuse) reach `+89.5%` (SGD) / `+94.2%` (Adam) `IntMSE`; our unshared, sign-constrained, backprop-free `V59` (`PadW=3`, pure 2-channel `L_0` `[ON, OFF]`) reaches **`+79.3% ± 0.6%`** `IntMSE` (**`+54.5% ± 0.7%`** `IntRMS`) over `40k` steps while solving the closed-loop task at **`70.7% ± 0.8%`** Train Hit Rate and **`70.9% ± 7.6%`** 100-episode held-out Eval Hit Rate (**`83.2% ± 7.3%`** peak mean, up to **`94.6%`**).",
             "",
         ]

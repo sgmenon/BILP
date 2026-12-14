@@ -17,10 +17,10 @@ A BILP network is a directed sparse graph of neurons:
 - **Non-negative signals & paired opponent channels:** Every neuron output is non-negative ($y_j \ge 0$), and every gated edge activation is non-negative ($g_{ij} \ge 0$). Any signed physical quantity—such as a frame prediction residual $\widehat{\Delta x} = \widehat{\Delta x}^+ - \widehat{\Delta x}^-$ or an opponent motor command—is represented by paired positive (`+ve`) and negative (`-ve`) channels rather than by negative neuron outputs.
 - **Local state separation:**
 
-| Owner                              | State Variables                                                                                                                                                                                            | Role                                                                                                                   |
-| :--------------------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :--------------------------------------------------------------------------------------------------------------------- |
-| **Per edge / synapse $(i \to j)$** | Weight $w_{ij} \in [w_{\min}, w_{\max}]$, edge bias $b_{ij} \ge 0$ ($b_{ij} \equiv 0$ if $s_i \le 0$), leaky integral $I_{ij} \in [-I_{\max}, I_{\max}]$                                                   | Forward weight, excitatory gating bias (locked to $0$ on inhibitory edges), slow bias-memory trace                     |
-| **Per neuron $j$**                 | Output gain $a_j > 0$, baseline pre-activation $u_{\mathrm{rest},j}$, neuron bias/threshold $\theta_j$, fast/slow squared-activity EMAs $(F_j, S_j)$, adaptive proportional gains $(K_{P,w,j}, K_{P,b,j})$ | Output scaling, default resting output, neuron threshold, homeostatic activity target, shared learning-rate adaptation |
+| Owner                              | State Variables                                                                                                                                                                                                                              | Role                                                                                                                                       |
+| :--------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------- |
+| **Per edge / synapse $(i \to j)$** | Weight $w_{ij} \in [w_{\min}, w_{\max}]$, edge bias $b_{ij} \ge 0$ ($b_{ij} \equiv 0$ if $s_i \le 0$), leaky integral $I_{ij} \in [-I_{\max}, I_{\max}]$                                                                                     | Forward weight, excitatory gating bias (locked to $0$ on inhibitory edges), slow bias-memory trace                                         |
+| **Per neuron $j$**                 | Output gain $a_j > 0$, baseline pre-activation $u_{\mathrm{rest},j}$, neuron bias/threshold $\theta_j$, fast/slow squared-activity EMAs $(F_j, S_j)$, filtered drive trace $\bar{d}_j$, adaptive proportional gains $(K_{P,w,j}, K_{P,b,j})$ | Output scaling, default resting output, neuron threshold, homeostatic activity target, derivative damping, shared learning-rate adaptation |
 
 All shared primitives implementing these equations live in [`experiments/common/sparse_connections.py`](experiments/common/sparse_connections.py) and [`experiments/common/adaptive_correction.py`](experiments/common/adaptive_correction.py).
 
@@ -123,7 +123,7 @@ Once postsynaptic neuron $j$ (terminal or hidden) has its signed error signal $e
 $$
 d_j^{\mathrm{raw}}[t] = \frac{e_j[t]}{a_j},
 \qquad
-d_j[t] = d_j^{\mathrm{raw}}[t] + K_D\bigl(d_j^{\mathrm{raw}}[t] - \bar{d}_j[t-1]\bigr),
+d_j[t] = d_j^{\mathrm{raw}}[t] + K_D\bigl(d_j^{\mathrm{raw}}[t] - \bar{d}_j[t-1]\bigr) \quad (K_D = 0.25),
 \qquad
 \bar{d}_j[t] = 0.5\, \bar{d}_j[t-1] + 0.5\, d_j^{\mathrm{raw}}[t].
 $$
@@ -154,9 +154,9 @@ $$
 
 Note that $c_{ij}[t]$ is **discontinuous** across the dendritic threshold $w_{ij} x_i[t] = b_{ij}$: an inactive synapse ($g_{ij}[t] = 0$) receives $c_{ij}[t] = 0$ and zero update.
 
-### PI dendritic bias controller (excitatory NMDA gates only)
+### PID dendritic bias controller (excitatory NMDA gates only)
 
-Each excitatory synapse ($s_i > 0$) owns a bounded leaky integral trace $I_{ij}[t]$ that accumulates persistent directional corrections and decays passively during inactivity, while inhibitory synapses ($s_i \le 0$) mask $c_{ij}[t]$ to zero and hold $b_{ij} \equiv 0$:
+Each excitatory synapse ($s_i > 0$) owns a bounded leaky integral trace $I_{ij}[t]$ that accumulates persistent directional corrections and decays passively at rate $\lambda \in (0, 1)$, while inhibitory synapses ($s_i \le 0$) mask $c_{ij}[t]$ to zero and hold $b_{ij} \equiv 0$:
 
 $$
 I_{ij}[t] =
@@ -166,13 +166,15 @@ I_{ij}[t] =
 \end{cases}
 $$
 
-The dendritic bias updates via a proportional–integral (PI) rule combining the neuron's fast proportional gain ($K_{P,b,j}[t]$) with a fixed integral gain ($K_{I,b}$):
+Excitatory dendritic biases update via a series (interacting) proportional–integral–derivative (PID) rule combining the neuron's adaptive proportional gain ($K_{P,b,j}[t]$) and fixed integral gain ($K_{I,b}$) at the synapse with the filtered derivative damping $K_D$ already embedded in $d_j[t]$:
 
 $$
 \Delta b_{ij}[t] = \left(K_{P,b,j}[t]\, c_{ij}[t] + K_{I,b}\, I_{ij}[t]\right)\mathbb{1}[s_i > 0],
 \qquad
 b_{ij} \leftarrow \max\left(0,\; b_{ij} - \Delta b_{ij}[t]\right).
 $$
+
+Inhibitory edges have $K_{I,b} = 0$ and $b_{ij} \equiv 0$, so their weight plasticity is effectively a PD controller.
 
 ### Soft-bounded dendritic weight update
 
@@ -187,12 +189,12 @@ Outward requests at the upper ceiling ($w_{ij} \ge w_{\max}$ with $\mu_{ij}[t] >
 $$
 w_{ij} \leftarrow
 \begin{cases}
-w_{\max} - (w_{\max} - w_{ij})\exp\left(-\dfrac{\mu_{ij}[t]}{w_{\max} - w_{ij}}\right), & \mu_{ij}[t] > 0, \\
-w_{ij}\exp\left(\dfrac{\mu_{ij}[t]}{w_{ij}}\right), & \mu_{ij}[t] < 0,
+w_{\max} - (w_{\max} - w_{ij})\exp\left(-\dfrac{\mu_{ij}[t]}{w_{\max} - w_{ij}}\right), & \mu_{ij}[t] > 0, \\[8pt]
+\max\!\left(w_{\min},\; w_{ij}\exp\left(\dfrac{\mu_{ij}[t]}{w_{ij}}\right)\right), & \mu_{ij}[t] \le 0.
 \end{cases}
 $$
 
-clamped to $[w_{\min}, w_{\max}]$. Crucially, while $w_{ij}$, $b_{ij}$, and $I_{ij}$ belong to individual synapses, the homeostatic threshold drift and the adaptive proportional gains $(K_{P,b,j}[t], K_{P,w,j}[t])$ entering these equations are owned and regulated by the postsynaptic neuron $j$ (Sections 4–5).
+Crucially, while $w_{ij}$, $b_{ij}$, and $I_{ij}$ belong to individual synapses, the homeostatic threshold drift and the adaptive proportional gains $(K_{P,b,j}[t], K_{P,w,j}[t])$ entering these equations are owned and regulated by the postsynaptic neuron $j$ (Sections 4–5).
 
 ---
 
@@ -250,19 +252,28 @@ While BCM homeostasis keeps each neuron's firing rate within its operating windo
 
 ### Outcome-driven dopamine & persistence gain adaptation
 
-Rather than storing duplicate rollback anchor weights per synapse, per-neuron proportional plasticity gains $(K_{P,b,j}, K_{P,w,j})$ are modulated directly by outcome surprise $\delta_{\mathrm{DA}}$ (gated by each neuron's normalized activity / eligibility $g_j \in [0, 1]$):
+Rather than storing duplicate rollback anchor weights per synapse, per-neuron proportional plasticity gains $(K_{P,b,j}, K_{P,w,j})$ are modulated directly by outcome surprise $\delta_{\mathrm{DA}}$ gated by each neuron's normalized activity eligibility $\rho_j \in [0, 1]$:
 
 $$
-K_{P,b,j}[t] = \mathrm{clip}\left(K_{P,b,j}[t-1] - \eta_{\mathrm{DA}}\, K_{P,b,0}\, \delta_{\mathrm{DA}}\, g_j,\; \nu_{\min} K_{P,b,0},\; \nu_{\max} K_{P,b,0}\right),
+K_{P,b,j}[t] = \mathrm{clip}\left(K_{P,b,j}[t-1] - \eta_{\mathrm{DA}}\, K_{P,b,0}\, \delta_{\mathrm{DA}}\, \rho_j,\; \nu_{\min} K_{P,b,0},\; \nu_{\max} K_{P,b,0}\right),
 $$
 
 $$
-K_{P,w,j}[t] = \mathrm{clip}\left(K_{P,w,j}[t-1] - \eta_{\mathrm{DA}}\, K_{P,w,0}\, \delta_{\mathrm{DA}}\, g_j,\; \nu_{\min} K_{P,w,0},\; \nu_{\max} K_{P,w,0}\right).
+K_{P,w,j}[t] = \mathrm{clip}\left(K_{P,w,j}[t-1] - \eta_{\mathrm{DA}}\, K_{P,w,0}\, \delta_{\mathrm{DA}}\, \rho_j,\; \nu_{\min} K_{P,w,0},\; \nu_{\max} K_{P,w,0}\right),
 $$
 
-- **Positive surprise / success ($\delta\_{\mathrm{DA}} > 0$):** shrinks $K_{P,j}$ to **crystallize** well-performing neurons (a sudden drop in moving-pixel prediction error for `V1`, or a paddle hit for `L_sm` / `L_p` / `L_motor`).
-- **Negative surprise / error ($\delta\_{\mathrm{DA}} < 0$):** grows $K_{P,j}$ to **unfreeze** plasticity (a sudden spike in moving-pixel error for `V1`, or a small-to-severe miss on motor layers).
-- **Alternative (correction-persistence $p_j[t]$):** In standalone moving-dot benchmarks without an outcome validator, $K_{P,j}$ can instead be adapted from the cosine similarity $p_j[t] \in [-1, +1]$ between incoming corrections $c_{ij}[t]$ and their integral histories $I_{ij}[t-1]$ (see [JOURNAL.md](JOURNAL.md)). $K_{I,b}$ remains fixed.
+where the per-neuron normalized eligibility is
+
+$$
+\rho_j = \frac{a_j^{\mathrm{act}}}{\max\!\bigl(\max_k a_k^{\mathrm{act}},\; 10^{-8}\bigr)} \in [0, 1],
+$$
+
+with $a_j^{\mathrm{act}} = y_j[t-1]$ on visual layers and $a_j^{\mathrm{act}} = z_j$ (the replacing eligibility trace, Section 7) on motor layers:
+
+- **Visual surprise ($\eta\_{\mathrm{DA}} = 0.02$):** On each step containing moving pixels ($|\Delta x_p| > 0.1$), let $E_{\mathrm{vis}}[t]$ be the mean squared prediction error over moving pixels and $\bar{E}_{\mathrm{vis}} \leftarrow 0.98\,\bar{E}_{\mathrm{vis}} + 0.02\,E_{\mathrm{vis}}[t]$ its EMA; then $\delta_{\mathrm{DA}}^{\mathrm{vis}} = \mathrm{clip}\bigl((\bar{E}_{\mathrm{vis}} - E_{\mathrm{vis}}[t]) / (\bar{E}_{\mathrm{vis}} + 10^{-4}),\; -1,\; 1\bigr)$.
+- **Motor surprise ($\eta\_{\mathrm{DA}} = 0.05$):** On impact events, $\delta_{\mathrm{DA}}^{\mathrm{mot}} = +0.6$ on a hit, and $\delta_{\mathrm{DA}}^{\mathrm{mot}} = -\bigl(0.15 + 0.45\,\min(1, |e_{\mathrm{imp}}| / 5.0)\bigr)$ on a miss.
+- **Consolidation vs.\ unfreezing:** Positive surprise ($\delta_{\mathrm{DA}} > 0$) shrinks $K_{P,j}$ to **crystallize** well-performing neurons; negative surprise ($\delta_{\mathrm{DA}} < 0$) raises $K_{P,j}$ to **unfreeze** rapid plasticity. $K_{I,b}$ and $K_D$ remain fixed.
+- **Alternative (correction-persistence $p_j[t]$):** In ablations without an outcome validator, $K_{P,j}$ can instead be adapted from the cosine similarity $p_j[t] \in [-1, +1]$ between incoming corrections $c_{ij}[t]$ and their integral histories $I_{ij}[t-1]$ (see [JOURNAL.md](JOURNAL.md)).
 
 ### Somatic gain & calibrated AIS threshold
 
@@ -277,24 +288,25 @@ Section 3 started from a terminal neuron whose signed error $e_j[t]$ is observed
 
 ### Hidden-layer backward credit propagation (deriving $e_i^{\mathrm{prev}}[t]$)
 
-At any postsynaptic layer, each incoming synapse $(i \to j)$ has already formed its unnormalized, eligibility-gated signed drive request $\tilde{c}_{ij}[t] = \sigma_{ij}[t]\, d_j[t]\, m_{ij}[t]$ and updated its forward weight $w_{ij}$ (Section 3). To assign credit backward to presynaptic neuron $i$, each active outgoing synapse $(i \to j)$ weights $\tilde{c}_{ij}[t]$ by its \**updated forward weight $w_{ij}$** and averages across all active, error-carrying outgoing edges, damped by the layer's mean valid weight $\bar{w}$ and gated by presynaptic activity $\mathbb{1}[x_i[t] > 0]$:
+At any postsynaptic layer, each incoming synapse $(i \to j)$ has already formed its unnormalized, eligibility-gated signed drive request $\tilde{c}_{ij}[t] = \sigma_{ij}[t]\, d_j[t]\, m_{ij}[t]$ and updated its forward weight $w_{ij}$ (Section 3). To assign credit backward to presynaptic neuron $i$, each active outgoing synapse $(i \to j)$ weights $\tilde{c}_{ij}[t]$ by its \**updated forward weight $w_{ij}$** and takes a strictly neuron-local weighted average across all active outgoing edges ($m_{ij}[t] = 1$, including satisfied zero-error edges where $\tilde{c}_{ij}[t] = 0$), gated by presynaptic activity $\mathbb{1}[x_i[t] > 0]$:
 
 $$
 e_i^{\mathrm{prev}}[t] =
 \mathbb{1}\left[x_i[t] > 0\right] \cdot
 \frac{\sum_{j \in \mathcal{E}_{\mathrm{out}}(i)} w_{ij}\, \tilde{c}_{ij}[t]}
-{\bar{w} + \sum_{j \in \mathcal{E}_{\mathrm{out}}(i)} w_{ij}\, \mathbb{1}\left[|d_j[t]| > 10^{-6} \;\wedge\; m_{ij}[t] = 1\right]}.
+{\sum_{j \in \mathcal{E}_{\mathrm{out}}(i)} w_{ij}\, m_{ij}[t]}.
 $$
 
-This propagated scalar $e_i^{\mathrm{prev}}[t]$ becomes the correction signal $e_j[t]$ for the preceding layer.
+This propagated scalar $e_i^{\mathrm{prev}}[t]$ becomes the correction signal $e_j[t]$ for the preceding layer (and evaluates to $0$ when no outgoing edge is active).
 
 ### Properties & open limitations
 
 This is an explicit **local credit-assignment heuristic**, not backpropagation of exact gradients:
 
-- No derivative chain or separate transpose feedback network is used; compute is linear in the number of physically present edges.
-- Conflicting requests from multiple downstream targets are weight-averaged rather than summed unboundedly (the $\bar{w}$ denominator prevents single-edge blow-up).
+- No automatic differentiation chain, BPTT tape, or separate transpose feedback network is required; compute is linear in the number of physically present edges $O(|\mathcal{E}|)$.
+- Conflicting requests from multiple downstream targets are strictly neuron-locally weight-averaged rather than summed unboundedly—any active downstream target whose error is zero ($\tilde{c}_{ij}[t] = 0$) still contributes $w_{ij}$ to the denominator, preventing blow-up across layers without requiring a layer-global mean weight $\bar{w}$.
 - Any inactive edge ($g_{ij} = 0$) or silent presynaptic neuron ($x_i = 0$) receives zero credit.
+- **Weight-symmetry caveat:** While this rule removes all layer-global scalars ($\bar{w}$), it still reuses the symmetric forward weights $w_{ij}$ to weight backward credit (it does not eliminate weight transport [[3](#references)]). Replacing $w_{ij}$ with asymmetric feedback weights is left to future work.
 - **No inhibitory silencing ratchet:** Because inhibitory ($\mathrm{GABA}_A$) synapses lock $b_{ij} \equiv 0$, any active presynaptic inhibitory input ($x_i > 0, w_{ij} \ge w_{\min} > 0$) keeps $m_{ij} = 1$ and remains free to potentiate or depress symmetrically without shutting off permanently.
 - **Asymptotic reversal ceiling:** Because equilibrium potential $u_j$ is strictly bounded within $[E_I, E_E]$, reversal potentials must exceed maximum target output magnitude (e.g., $E_E = +2.0, E_I = -2.0$ for targets in $[-1, +1]$) so outputs do not saturate early.
 
@@ -309,9 +321,9 @@ Experiments in this repository compose networks from four reusable structural mo
 - **2D Cartesian locality without weight sharing:** Each spatial patch hosts a bank of unshared oriented-line microcolumns (inspired by Hubel & Wiesel simple cells and local convolutional receptive fields [[18](#references)], generalized without sliding weight sharing). Multi-channel spatial inputs are **pixel-interleaved** (`[L0_on, L0_off]` per pixel) rather than block-concatenated so every local microcolumn samples both ON and OFF polarities at each pixel.
 - **Discrete-time opponent temporal-difference feedback ($L_0$):** Paired `ON`/`OFF` column neurons combine current sensory input $x[t]$ with a one-step delayed column feedback state $f[t-1]$ of opposite sign, producing motion onset (`Δx⁺`) and offset (`Δx⁻`) transients without hardcoded frame subtraction and suppressing static walls cleanly before entering `V1_1`:
   $$
-  u_{2k}[t] = \sum_{i \in \mathcal{E}_{\mathrm{sens}}} q_{i,2k}[t] - q_{\mathrm{fb},2k}[t],
+  u_{2k}[t] = \sum_{i \in \mathcal{E}_{\mathrm{sens}}} g_{i,2k}[t] - g_{\mathrm{fb},2k}[t],
   \qquad
-  u_{2k+1}[t] = q_{\mathrm{fb},2k+1}[t] - \sum_{i \in \mathcal{E}_{\mathrm{sens}}} q_{i,2k+1}[t],
+  u_{2k+1}[t] = g_{\mathrm{fb},2k+1}[t] - \sum_{i \in \mathcal{E}_{\mathrm{sens}}} g_{i,2k+1}[t],
   $$
   with $f_k[t]$ driven by uninhibited sensory activation normalized by calibrated feedback weight to prevent period-2 oscillation. (For standalone differential hierarchies such as predictive moving-dot experiments, [`experiments/common/`](experiments/common/) also provides a pairwise `TwoInputComparatorLayer`.)
 
@@ -338,10 +350,24 @@ Experiments in this repository compose networks from four reusable structural mo
   y_j[t] = a_j \mathrm{ReLU}(u_j[t]).
   $$
 - **Antagonist motor control:** Paired tonic nuclei (e.g., `[Left, Right]`) rest symmetrically at `[1, 1]` (`Stay`) when uninhibited and move toward a direction when purely inhibitory Purkinje or $L_{\mathrm{sm}}$ afferents suppress the opposing channel—bounding motor outputs cleanly in $[0, 1]$ without negative runaway or dead-synapse ratcheting.
+- **Sparse impact motor error & replacing eligibility traces (closed-loop Pong):** Without per-step action labels, the motor pathway updates replacing eligibility traces on every forward step ($\gamma_{\mathrm{elig}} = 0.92$):
+  $$
+  z_{\ell}[t] = \max\bigl(\gamma_{\mathrm{elig}}\, z_{\ell}[t-1],\; y_{\ell}[t]\bigr),
+  \qquad \ell \in \{\mathrm{V1}_3, L_{\mathrm{sm}}, L_{\mathrm{motor}}\}.
+  $$
+  When the ball reaches the paddle row, with signed lateral offset $e_{\mathrm{imp}} = x_{\mathrm{ball}} - x_{\mathrm{paddle}}$, $\hat{e} = \mathrm{clip}(e_{\mathrm{imp}} / 2.5,\; -1,\; 1)$, and $s_{\mathrm{step}} = \min\bigl(4.0,\; \sqrt{\max(1, \Delta t_{\mathrm{imp}})}\bigr)$, the terminal motor error delivered to $L_{\mathrm{motor}} = [\texttt{Left}, \texttt{Right}]$ is
+  $$
+  e_{\mathrm{motor}} =
+  \begin{cases}
+  [-\hat{e},\; +\hat{e}] \cdot s_{\mathrm{step}}, & \text{on miss}, \\
+  [-\hat{e},\; +\hat{e}] \cdot 0.25\,s_{\mathrm{step}}, & \text{on hit},
+  \end{cases}
+  $$
+  propagated backward through $L_{\mathrm{motor}} \to L_{\mathrm{sm}}$ using the accumulated replacing traces $z_\ell$ (softly halved on hits, reset on misses).
 
 ### Conceptual system flow
 
-![conceptual flow](paper/figures/architecture_cerebellar.drawio.svg)
+![conceptual flow](paper/figures/architecture_cerebellar.png)
 
 ---
 

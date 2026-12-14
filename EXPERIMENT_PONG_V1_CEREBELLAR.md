@@ -196,3 +196,38 @@ pytest tests/test_pong_cerebellar.py -v
 |       `4.0`        |   `1.00`   |   `34.1 ± 3.0%`   |   `38.3 ± 8.8%`   |   `38.3 ± 8.8%`   |    `+59.0 ± 0.8%`    |    `+36.0 ± 0.6%`    |   `2.81 ± 0.29`   |   `5.1 ± 0.5%`   | `131.6 ± 1.2` |
 
 - **Interpretation & Decision:** **Diagnostic sweep logged; canonical defaults ($G\_{\mathrm{mot}} = 1.0, K_D = 0.25$) retained.** Rather than shifting optimal $K_D$ upward under larger motor feedback, $K_D = 0.25$ achieves the highest `Train Hit %`, highest `Eval Hit %`, and lowest motor co-saturation (`both>0.95`) at every feedback scale ($1\times, 2\times, 4\times$). Because Eq. 7 uses a phase-lead derivative $d_j = d_j^{\mathrm{raw}} + K_D(d_j^{\mathrm{raw}} - \bar{d}_j)$, larger $K_D \ge 0.5$ amplifies sudden onset error steps (and degrades V1 `IntMSE` when shared globally), whereas moderate $K_D = 0.25$ speeds early `10k` motor convergence (`70.9%` vs. `49.8%` Eval Hit at $K_D = 0$).
+
+### V61: 15k Strictly Neuron-Local Backout Damping Floor ($\bar{w}$) A/B
+
+- **Baseline & Variation ID:** `V61-local-wbar-damping-floor-15k`, forked in-memory from canonical `V59` (`8ch V1_2 / 2ch L_sm`, `PadW=3`, `WallDamp=1`, `15,000` observations, seeds `42..44`, 50-episode frozen eval).
+- **Hypothesis & Controlled Change:** Replace the layer-global mean weight $\bar{w} = \text{mean}(w)$ in `backout_sparse_layer` (Eq. 21 damping floor $\max(\sum_j e_{ij} w_{ij},\; \bar{w})$) with strictly neuron-local alternatives: (1) `local_out_mean` — each presynaptic neuron $i$'s own outgoing mean weight $\bar{w}_i$, and (2) `const_0.1` — a fixed local constant $0.1$, requiring zero cross-neuron statistics. _(Note: `experiments/moving_dot/deep.py` already uses active outgoing edge contributions without a layer-global mean.)_
+- **Command / Configuration:**
+  `python /Users/LZ3286/.gemini/antigravity/brain/16236a2a-dd6a-465a-8709-3fd61464394c/scratch/ab_local_wbar.py` (`9` runs across 9 workers; `264.1s` wall time).
+- **Observed Metrics (Mean ± Std, `ddof=0`, 3 seeds `42..44`):**
+
+| Mode                                             | Playfield `IntMSE %` | Online `Train Hit %` | 50-Ep `Eval Hit %` | Per-Seed `IntMSE` / `Eval Hit` (42, 43, 44) |
+| :----------------------------------------------- | :------------------: | :------------------: | :----------------: | :------------------------------------------ |
+| `global_mean` (baseline $\bar{w}$)               |    `+66.5 ± 1.4%`    |    `59.5 ± 1.7%`     |   `72.4 ± 7.7%`    | `(+65.0/62.0), (+68.4/80.6), (+66.0/74.5)`  |
+| **`local_out_mean` (neuron-local $\bar{w}\_i$)** |  **`+68.2 ± 0.5%`**  |    `59.1 ± 1.1%`     |   `65.5 ± 9.7%`    | `(+68.7/76.7), (+67.5/53.1), (+68.4/66.7)`  |
+| `const_0.1` (fixed local $0.1$)                  |    `+64.0 ± 2.8%`    |    `57.9 ± 3.1%`     |   `71.5 ± 2.8%`    | `(+64.4/70.4), (+67.3/68.8), (+60.4/75.3)`  |
+
+- **Interpretation & Decision:** **Diagnostic A/B logged; canonical default retained pending user approval.** The layer-global mean weight $\bar{w}$ is not required for stability or performance: strictly neuron-local outgoing mean $\bar{w}_i$ improves visual prediction (`+68.2 ± 0.5%` vs. `+66.5 ± 1.4%` IntMSE, beating `global_mean` on every seed) and matches online hit rate (`59.1%` vs. `59.5%`), while even a fixed local constant `0.1` matches Eval Hit (`71.5 ± 2.8%` vs. `72.4 ± 7.7%`) with lower cross-seed variance.
+
+### V62: 15k Option 1 Active Weighted Average & Fixed Local Leak Anchor ($w_L$) Sweep
+
+- **Baseline & Variation ID:** `V62-option1-active-wavg-wl-sweep-15k`, forked in-memory from canonical `V59` (`8ch V1_2 / 2ch L_sm`, `PadW=3`, `WallDamp=1`, `15,000` observations, seeds `42..44`, 50-episode frozen eval).
+- **Hypothesis & Controlled Change:** Replace Eq. 21 (`|d_j| > 10^{-6}` error filter + layer-global $\bar{w}$ floor) with Option 1 — a strictly neuron-local true weighted average over all active outgoing synapses ($m_{ij} = 1$, including zero-error ones) with fixed local leak anchor $w_L \in \{0.00, 0.05, 0.10, 0.25\}$:
+  $$e_i^{\mathrm{prev}} = \mathbf{1}[x_i > 0] \cdot \frac{\sum_{j \in \mathcal{E}_{\mathrm{out}}(i)} w_{ij}\,\tilde{c}_{ij}}{w_L + \sum_{j \in \mathcal{E}_{\mathrm{out}}(i)} w_{ij}\,m_{ij}}.$$
+- **Command / Configuration:**
+  `python /Users/LZ3286/.gemini/antigravity/brain/16236a2a-dd6a-465a-8709-3fd61464394c/scratch/ab_option1_backout.py` (`w_L = 0.00` & `current_wbar` baseline) and `python /Users/LZ3286/.gemini/antigravity/brain/16236a2a-dd6a-465a-8709-3fd61464394c/scratch/ab_option1_wl_pong.py` (`w_L \in \{0.05, 0.10, 0.25\}`, `9` runs across 9 workers; `227.1s` wall time).
+- **Observed Metrics (Mean ± Std, `ddof=0`, 3 seeds `42..44`):**
+
+| Mode / $w_L$                                          | Playfield `IntMSE %` | Online `Train Hit %` | 50-Ep `Eval Hit %` | Per-Seed `Eval Hit %` (`42, 43, 44`) |
+| :---------------------------------------------------- | :------------------: | :------------------: | :----------------: | :----------------------------------- |
+| `current_wbar` (canonical $\bar{w}$ + `\|d_j\|>1e-6`) |    `+66.5 ± 1.4%`    |    `59.5 ± 1.7%`     |   `72.4 ± 7.7%`    | `62.0, 80.6, 74.5`                   |
+| **`option1_active_wavg` ($w_L = 0.00$)**              |  **`+66.9 ± 2.6%`**  |    `59.3 ± 3.1%`     | **`76.3 ± 1.8%`**  | `73.8, 77.8, 77.3`                   |
+| `option1_active_wavg` ($w_L = 0.05$)                  |    `+65.4 ± 0.9%`    |    `58.9 ± 2.3%`     |   `68.2 ± 2.1%`    | `71.2, 67.4, 66.1`                   |
+| `option1_active_wavg` ($w_L = 0.10$)                  |    `+65.8 ± 0.7%`    |    `59.3 ± 1.2%`     |   `68.6 ± 6.7%`    | `77.1, 60.9, 67.8`                   |
+| `option1_active_wavg` ($w_L = 0.25$)                  |    `+63.2 ± 4.9%`    |    `54.0 ± 3.0%`     |   `64.6 ± 9.6%`    | `59.8, 78.0, 56.0`                   |
+
+- **Interpretation & Decision:** **Diagnostic sweep logged; canonical defaults retained pending v2 unification.** Adding any nonzero $w_L \ge 0.05$ to Option 1 degrades Pong `Eval Hit %` monotonically (`76.3% -> 68.2% -> 68.6% -> 64.6%`) and drops `IntMSE %` at $w_L = 0.25$ (`+63.2%`), because each active neuron often has small total outgoing weight sum $\sum w_{ij} m_{ij}$ so even $w_L = 0.05\text{--}0.25$ over-damps backward credit propagation across layers. Pure Option 1 ($w_L = 0.00$, true active weighted average without $\bar{w}$ or the $|d_j| > 10^{-6}$ gate) performs best (`76.3 ± 1.8%` Eval Hit, `+66.9%` IntMSE).

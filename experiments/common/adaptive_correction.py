@@ -485,14 +485,13 @@ def backout_sparse_layer(
         return torch.zeros_like(source)
 
     # Compact source-credit scatter over ONLY the M active edges (using updated weights)
+    # Option 1: strictly neuron-local true weighted average over all active outgoing edges (m_ij = 1).
     w_updated_m = layer.weight[active_idx]
     source_correction_sum = torch.zeros_like(source)
-    active_error_weight_sum = torch.zeros_like(source)
-    has_error_m = (drive_m.abs() > 1e-6).to(source.dtype)
+    active_weight_sum = torch.zeros_like(source)
     source_correction_sum.index_add_(0, src_idx_m, assigned_m * w_updated_m)
-    active_error_weight_sum.index_add_(0, src_idx_m, w_updated_m * has_error_m)
-    mean_weight = layer.weight.mean().clamp_min(1e-4)
-    source_correction = source_correction_sum / (active_error_weight_sum + mean_weight)
+    active_weight_sum.index_add_(0, src_idx_m, w_updated_m)
+    source_correction = source_correction_sum / active_weight_sum.clamp_min(1e-12)
     return source_correction * (source > 0).to(source.dtype)
 
 
@@ -639,19 +638,13 @@ def _scatter_source_credit(
 ) -> Tensor:
     """Propagate weighted target requests back to active source neurons without mutating weights."""
     source_correction_sum = torch.zeros_like(source)
-    active_error_weight_sum = torch.zeros_like(source)
-    has_error = ((drive_g.abs() > 1e-6) & act_g).view(-1).to(source.dtype)
+    active_weight_sum = torch.zeros_like(source)
+    active_f = act_g.view(-1).to(source.dtype)
     source_correction_sum.scatter_add_(
         0, layer.source_index, assigned_g.view(-1) * layer.weight
     )
-    active_error_weight_sum.scatter_add_(
-        0, layer.source_index, layer.weight * has_error
-    )
-    valid_w = (
-        layer.weight[layer.valid_mask] if layer.valid_mask is not None else layer.weight
-    )
-    mean_w = max(float(valid_w.mean().item()), 1e-6)
-    return (source_correction_sum / (active_error_weight_sum + mean_w)) * (source > 0)
+    active_weight_sum.scatter_add_(0, layer.source_index, layer.weight * active_f)
+    return (source_correction_sum / active_weight_sum.clamp_min(1e-12)) * (source > 0)
 
 
 def backout_source_credit(
