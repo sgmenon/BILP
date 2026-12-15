@@ -1389,7 +1389,7 @@ def run_section_moving_dot(out_dir: Path, *, seeds: int, observations: int) -> N
     json_path = out_dir / "moving_dot.json"
     data = {"variants": {}}
     specs: list[tuple[str, str, dict[str, Any]]] = [
-        ("A1_full_3fp", "Full BILP (2D 16x16, dopamine Kp, Ki>0, b_ij+AIS)", {}),
+        ("A1_full_bilp", "Full BILP (2D 16x16, dopamine Kp, Ki>0, b_ij+AIS)", {}),
         (
             "A2_frozen_hidden",
             "Frozen hidden layers (output-only)",
@@ -1995,7 +1995,7 @@ def run_section_pong(
     # 2. Final V59 Full BILP + all controlled Pong ablations (8ch V1_2 / 2ch L_sm, 15k)
     specs: list[tuple[str, str, dict[str, Any]]] = [
         (
-            "C1_full_3fp",
+            "C1_full_bilp",
             "Full BILP V59 (2ch L0 [ON, OFF], Eq. 3.1 conductance + lateral GABA_A gamma=1.0, GABA locked, ON/OFF, tonic, +Kd, fixed Kp + elastic Ki DA)",
             {"wta_mode": "lateral_gaba"},
         ),
@@ -2186,7 +2186,7 @@ def compile_markdown(
     c_order = [
         "C2a_online_cnn_sgd",
         "C2b_online_cnn_adam",
-        "C1_full_3fp",
+        "C1_full_bilp",
         "C3_additive",
         "C3b_additive_lmotor_softmax",
         "C4_unlocked_gaba",
@@ -2252,7 +2252,7 @@ def compile_markdown(
     ]
 
     # Section A
-    a_base = md_data.get("A1_full_3fp", {}).get("runs")
+    a_base = md_data.get("A1_full_bilp", {}).get("runs")
     a_noisy_base = md_data.get("A4a_noisy_with_ki", {}).get("runs")
     lines.extend(
         [
@@ -2266,7 +2266,7 @@ def compile_markdown(
     )
     for vid, entry in md_data.items():
         runs = entry["runs"]
-        if vid == "A1_full_3fp":
+        if vid == "A1_full_bilp":
             delta_str = "Baseline (ON)"
         elif vid == "A4a_noisy_with_ki":
             delta_str = "Noisy Base (Ki ON)"
@@ -2328,7 +2328,7 @@ def compile_markdown(
     lines.append("")
 
     # Section C
-    c_base = pong_data.get("C1_full_3fp", {}).get("runs")
+    c_base = pong_data.get("C1_full_bilp", {}).get("runs")
     lines.extend(
         [
             "---",
@@ -2353,7 +2353,7 @@ def compile_markdown(
         bo = (
             fmt_ms([r["both_one_pct"] for r in runs], ".1f", "%") if has_motor else "--"
         )
-        if vid == "C1_full_3fp":
+        if vid == "C1_full_bilp":
             delta_str = "Baseline (ON)"
         elif has_motor:
             delta_str = _fmt_delta_pair(
@@ -2375,7 +2375,7 @@ def compile_markdown(
         [
             "",
             "> [!NOTE]",
-            "> **Interpreting positive `IntMSE` deltas in motor-impaired cells (`C3`, `C4`, `C8`) against the `C1_full_3fp` baseline (`+65.0% IntMSE` / `75.4% Eval Hit`):**",
+            "> **Interpreting positive `IntMSE` deltas in motor-impaired cells (`C3`, `C4`, `C8`) against the `C1_full_bilp` baseline (`+65.0% IntMSE` / `75.4% Eval Hit`):**",
             "> - **`C3_additive` (`+2.5 pts IntMSE`, `-19.7 pts Hit`), `C4_unlocked_gaba` (`+3.0 pts IntMSE`, `-6.5 pts Hit`), & `C8_non_tonic_lmotor` (`+7.5 pts IntMSE`, `-51.2 pts Hit`):** Removing conductance shunting (`C3`), unlocking `GABA_A` biases (`C4`), or removing tonic `L_motor` baseline (`C8`) degrades or crashes closed-loop motor control (`55.7%` / `69.0%` / `24.2%` vs `75.4%`, with `C3` co-saturating both motor outputs `8.7%` of steps), which eliminates paddle-induced ball bounces and leaves `V1` predicting simpler near-linear trajectories at `15k`. As Section B shows (`B1`, `B2`), conductance shunting is also mandatory for deep multi-layer credit assignment (`-52.2 pts` / `-35.3 pts`).",
             "> - **`C9_no_kd` (`-4.7 pts IntMSE`, `-13.8 pts Eval Hit`):** Disabling derivative damping (`K_D=0`) degrades both visual prediction (`+60.3%` vs `+65.0%` IntMSE) and held-out Eval Hit (`61.6%` vs `75.4%`); long-horizon `40k` `K_D` comparisons are logged in [`EXPERIMENT_PONG_V1_CEREBELLAR.md`](EXPERIMENT_PONG_V1_CEREBELLAR.md).",
             "",

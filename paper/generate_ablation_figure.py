@@ -77,14 +77,14 @@ def main() -> None:
     ]
 
     fig, (ax_a, ax_b) = plt.subplots(
-        1, 2, figsize=(12.2, 5.5), gridspec_kw={"width_ratios": [1.0, 1.18]}
+        1, 2, figsize=(12.2, 6.6), gridspec_kw={"width_ratios": [1.0, 1.18]}
     )
 
     # ------------------------------------------------------------------
     # Panel (a): Moving Dot 1L / 2L / 3L MSE Impr %
     # ------------------------------------------------------------------
     a_items = [
-        (md["A1_full_3fp"]["runs"], "1L Full BILP (A1)", True, ""),
+        (md["A1_full_bilp"]["runs"], "1L Full BILP (A1)", True, ""),
         (md["A2_frozen_hidden"]["runs"], "1L Frozen Hidden (A2)", False, ""),
         (md["A6_dense_narrow"]["runs"], "1L Dense Narrow (A6)", False, ""),
         (md["A7_inactive_edges"]["runs"], "1L No Elig. Gate (A7)", False, ""),
@@ -152,7 +152,7 @@ def main() -> None:
     # Panel (b): 16x16 Pong Mechanistic Ablations (IntMSE % vs Eval Hit %)
     # ------------------------------------------------------------------
     b_items = [
-        ("C1_full_3fp", "Full BILP (C1, Base)"),
+        ("C1_full_bilp", "Full BILP (C1, Base)"),
         ("C7a_stellate_softmax", "Masked Softmax WTA (C7a)"),
         ("C7b_hard_argmax_wta", "Hard Argmax WTA (C7b)"),
         ("C7d_lateral_gaba_05", "Weak GABA_A g=0.5 (C7d)"),
@@ -163,6 +163,10 @@ def main() -> None:
         ("C3b_additive_lmotor_softmax", "Add. + Softmax Mot. (C3b)"),
         ("C4_unlocked_gaba", "Unlocked GABA Bias (C4)"),
         ("C8_non_tonic_lmotor", "Non-Tonic Motor (C8)"),
+        ("C9_no_kd", "No Deriv. K_D=0 (C9)"),
+        ("C10a_cosine_kp", "Cosine K_P (C10a)"),
+        ("C10b_fixed_kp", "No DA Capture (C10b)"),
+        ("C11_no_ki", "No Elastic K_I (C11)"),
     ]
     n_b = len(b_items)
     y_b = np.arange(n_b - 1, -1, -1, dtype=np.float64) * 1.15
