@@ -231,3 +231,68 @@ pytest tests/test_pong_cerebellar.py -v
 | `option1_active_wavg` ($w_L = 0.25$)                  |    `+63.2 ± 4.9%`    |    `54.0 ± 3.0%`     |   `64.6 ± 9.6%`    | `59.8, 78.0, 56.0`                   |
 
 - **Interpretation & Decision:** **Diagnostic sweep logged; canonical defaults retained pending v2 unification.** Adding any nonzero $w_L \ge 0.05$ to Option 1 degrades Pong `Eval Hit %` monotonically (`76.3% -> 68.2% -> 68.6% -> 64.6%`) and drops `IntMSE %` at $w_L = 0.25$ (`+63.2%`), because each active neuron often has small total outgoing weight sum $\sum w_{ij} m_{ij}$ so even $w_L = 0.05\text{--}0.25$ over-damps backward credit propagation across layers. Pure Option 1 ($w_L = 0.00$, true active weighted average without $\bar{w}$ or the $|d_j| > 10^{-6}$ gate) performs best (`76.3 ± 1.8%` Eval Hit, `+66.9%` IntMSE).
+
+### V63: `P3` (`A -> B -> A` Sawtooth) Adaptive Dopamine $K_P$ vs. Fixed $K_P$ Ablation (`Option 1`)
+
+- **Baseline & Variation ID:** `V63-p3-fixed-kp-ablation`, comparing Adaptive Dopamine $K_P$ (`fixed_kp=False`) vs. Fixed nominal $K_P$ (`fixed_kp=True`, resetting `neuron_kp_w/b` from consolidated checkpoint values to nominal $(K_{P,w,0}, K_{P,b,0}) = (0.05, 1.5\times 10^{-3})$ and disabling DA/cosine updates) on `P3` (`joint:15000:2:0.30,return:10000:1:0.00`, `PadW=3`, 40-episode eval, seeds `42..44`, loaded from `v59_40k_seed{42,43,44}.pt` under Option 1 Eq. 21).
+- **Hypothesis & Controlled Change:** Test `review.md` critique #4 — whether outcome-driven adaptive $K_P$ improves adaptation speed, stability, or peak return over a fixed nominal $K_P$ across an abrupt non-stationary `A -> B -> A` sawtooth shift.
+- **Command / Configuration:**
+  `python /Users/LZ3286/.gemini/antigravity/brain/16236a2a-dd6a-465a-8709-3fd61464394c/scratch/run_p3_fixed_kp_ablation.py` (uses `experiments/pong/continual_plasticity.py --fixed-kp`, 6 runs across 6 workers).
+- **Observed Metrics (Mean ± Std, `ddof=0`, seeds `42..44`):**
+
+| Mode & Phase                                      |   Cum Train (%)   |     Zero-Shot Hit (MSE)      |   Peak Hit (%)    |   Final Hit (%)   |    End MSE (%)     |  80% Hit Steps  | $K_{P,w,\mathrm{mot}}$ (`Pk -> End`) |
+| :------------------------------------------------ | :---------------: | :--------------------------: | :---------------: | :---------------: | :----------------: | :-------------: | :----------------------------------: |
+| **Adaptive DA $K_P$ (`Ph1`, `2x+30%`, `15k`)**    |   `33.3 ± 1.8%`   |   `28.0 ± 4.5%` (`+47.3%`)   |   `42.3 ± 1.9%`   |   `26.6 ± 6.0%`   |   `+61.1 ± 0.5%`   |  `1333 ± 471`   |           `.1995 -> .1957`           |
+| **Fixed $K_P$ (`Ph1`, `2x+30%`, `15k`)**          | **`35.8 ± 2.3%`** |   `28.0 ± 4.5%` (`+47.3%`)   | **`42.8 ± 0.9%`** | **`36.8 ± 3.9%`** | **`+62.0 ± 0.8%`** | **`833 ± 236`** |           `.0500 -> .0500`           |
+| **Adaptive DA $K_P$ (`Ph2`, Return `1x`, `10k`)** | **`79.3 ± 3.3%`** |   `40.9 ± 6.8%` (`+66.0%`)   | **`85.8 ± 4.5%`** | **`75.8 ± 6.2%`** |   `+79.3 ± 0.2%`   |  `2333 ± 471`   |           `.1966 -> .0125`           |
+| **Fixed $K_P$ (`Ph2`, Return `1x`, `10k`)**       |   `77.8 ± 1.4%`   | **`62.9 ± 8.0%`** (`+66.1%`) |   `81.4 ± 3.3%`   |  `72.0 ± 11.4%`   | **`+81.4 ± 0.5%`** | **`667 ± 624`** |           `.0500 -> .0500`           |
+
+- **Interpretation & Decision:** **Diagnostic ablation logged; Table 7 unchanged pending user decision.** Reveals an illuminating control tradeoff:
+  1. In **Phase 1** (irreducible misses from impossible `2x` ball drops + `30%` paddle slip), negative dopamine surprise keeps $K_{P,w,\mathrm{mot}}$ pinned near the $4\times$ ceiling (`0.2000`), which over-drives late-phase updates (`Final Hit 26.6%` vs. `36.8%` for calm Fixed `0.0500`) and leaves `Ph2` Zero-Shot retention lower (`40.9%` vs. `62.9%`).
+  2. Upon returning to clean **Phase 2 (`1x`)**, Adaptive DA $K_P$ unfreezes quickly, surpasses Fixed $K_P$ in both `CumTrain` (`79.3%` vs. `77.8%`), `Peak Hit` (`85.8%` vs. `81.4%`), and `Final Hit` (`75.8 ± 6.2%` vs. `72.0 ± 11.4%`, half the cross-seed variance), and re-crystallizes $K_{P,w,\mathrm{mot}}$ down to `0.0125` — matching its `+11.6 pt` stationary scratch advantage in `C1` vs. `C10b` (`76.3%` vs. `64.7%`). Tightening $\nu_{\max}$ (e.g., from `4.0` to `2.0` so stochastic misses cannot saturate $K_P$ to unstable gain) is a clear candidate for v2.
+
+### V64: Asymmetric Visual Dopamine Clip (`vis_da_min = -10.0`) & Slow EMA (`vis_err_ema_decay = 0.002`) on `C1` 15k & `P3`
+
+- **Baseline & Variation ID:** `V64-asymmetric-vis-da-15k-and-p3`, forked from canonical Option 1 (`V59`, `8ch V1_2 / 2ch L_sm` for 15k `C1`, `v59_40k_seed{42,43,44}.pt` for `P3` sawtooth `joint:15000:2:0.30,return:10000:1:0.00`, `PadW=3`, seeds `42..44`).
+- **Hypothesis & Controlled Change:** Replace the symmetric visual dopamine bounds `[-1, +1]` and fast EMA decay (`0.02`) with tunable `vis_da_min = -10.0` (letting unexpected errors fire `10×` harder than expected matches) and `vis_err_ema_decay = 0.002` (~500-step horizon so abrupt regime shifts don't wash out of $\bar{E}_{\mathrm{vis}}$ in 50 steps).
+- **Command / Configuration:**
+  `python /Users/LZ3286/.gemini/antigravity/brain/16236a2a-dd6a-465a-8709-3fd61464394c/scratch/run_v64_asymmetric_vis_da.py` (`6` runs across 6 workers; `1213.1s` wall time).
+- **Observed Metrics (Mean ± Std, `ddof=0`, seeds `42..44`):**
+
+| Benchmark / Phase                 | Condition                    |  IntMSE / EndMSE   | Train / CumTrain Hit |  Eval / Peak Hit  |     Final Hit     | `80%` Hit Steps  | `both>0.95`  |
+| :-------------------------------- | :--------------------------- | :----------------: | :------------------: | :---------------: | :---------------: | :--------------: | :----------: |
+| **`C1` (`15k`)**                  | Baseline (`0.02`, `-1.0`)    | **`+66.9 ± 3.2%`** |    `59.3 ± 3.8%`     | **`76.3 ± 2.2%`** |         —         |        —         | `2.8 ± 0.0%` |
+| **`C1` (`15k`)**                  | **`V64` (`0.002`, `-10.0`)** |   `+61.5 ± 3.8%`   |  **`63.5 ± 3.2%`**   |   `74.9 ± 1.2%`   |         —         |        —         | `2.9 ± 0.1%` |
+| **`P3 Ph1` (`2x+30%`, `15k`)**    | Baseline (`0.02`, `-1.0`)    |   `+61.1 ± 0.5%`   |    `33.3 ± 1.8%`     | **`42.3 ± 1.9%`** |   `26.6 ± 6.0%`   |   `1333 ± 471`   |      —       |
+| **`P3 Ph1` (`2x+30%`, `15k`)**    | **`V64` (`0.002`, `-10.0`)** | **`+61.8 ± 0.3%`** |  **`35.0 ± 0.5%`**   |   `40.1 ± 2.7%`   | **`34.1 ± 3.5%`** | **`500 ± 408`**  |      —       |
+| **`P3 Ph2` (Return `1x`, `10k`)** | Baseline (`0.02`, `-1.0`)    |   `+79.3 ± 0.2%`   |    `79.3 ± 3.3%`     | **`85.8 ± 4.5%`** | **`75.8 ± 6.2%`** |   `2333 ± 471`   |      —       |
+| **`P3 Ph2` (Return `1x`, `10k`)** | **`V64` (`0.002`, `-10.0`)** | **`+79.7 ± 1.7%`** |  **`82.9 ± 2.3%`**   |   `84.2 ± 5.1%`   |   `75.2 ± 4.6%`   | **`1333 ± 471`** |      —       |
+
+_(Note: Seed-42 `P3` V1 gains: `kpw_v1_2` was `0.0187 -> 0.0142` in Ph1 and woke up to `0.0288` by end of Ph2; `Zero-Shot Hit` entering Ph2 jumped from `40.9%` to `51.8 ± 4.1%`.)_
+
+- **Interpretation & Decision:** **Adopted as new tunable default (`vis_err_ema_decay = 0.002`, `vis_da_min = -10.0`); full ablation re-run deferred.** In `P3` continual shifts, `(0.002, -10.0)` strongly improves Ph1 `Final Hit` (`+7.5 pts`), Ph1 `80%` recovery speed (`2.7×` faster), Ph2 zero-shot retention (`+10.9 pts`), and Ph2 `CumTrain Hit` (`+3.6 pts`). On stationary `15k` `C1`, letting rare bounce errors fire `-10.0` trades `-5.4 pts` `IntMSE` (`+61.5%` vs. `+66.9%`) for `+4.2 pts` `Train Hit`; finer tuning of `vis_da_min` and full ablation re-runs are deferred until concurrent RL-critic work resolves.
+
+### V65: Fixed $K_P$ + Active-Only Elastic $K_I$ Consolidation (Synaptic Tagging & Capture)
+
+- **Baseline & Variation ID:** `V65-fixed-kp-elastic-ki-da-15k`, replacing per-neuron dopamine modulation of $(K_{P,w,j}, K_{P,b,j})$ (`V59` / `V64` `C1`) with **fixed proportional gains** $(K_{P,w,0}, K_{P,b,0})$ plus an active-only **elastic integral pullback trace** $I_{ij}$ on the motor pathway (`L_sm`, `L_g`, `L_p`, `L_motor`), consolidated selectively on positive dopamine hits (`16×16` Pong, `8ch V1_2 / 2ch L_sm`, `15,000` obs, `PadW=3`, 50-ep eval, seeds `42..44`).
+- **Hypothesis & Controlled Change:** Eliminate meta-plastic $K_P$ runaway (`[0.25, 4.0]` gain bounds) and the per-step inactive-synapse `advance_cycle()` sweep (`0.99×` across all connections). On active eligible edges ($m_{ij} = 1$, $c_{ij} \ne 0$) in pathways with $k_{I,\mathrm{el}} > 0$:
+  $$\Delta_{ij}[t] = c_{ij}[t] + k_{I,\mathrm{el}}\, I_{ij}[t-1], \qquad I_{ij}[t] = \mathrm{clip}\bigl(I_{ij}[t-1] - \Delta_{ij}[t],\; -I_{\max},\; I_{\max}\bigr),$$
+  driving both excitatory bias updates ($\Delta b_{ij} = K_{P,b,0}\,\Delta_{ij}$) and soft-bounded weight steps ($\mu_{ij} = K_{P,w,0}\,\lambda_{\mathrm{lr}}\,\Delta_{ij}\,x_i$) from the shared elastic coordinate $\Delta_{ij}$. Without confirming dopamine, active updates gradually pull back toward their pre-burst anchor; on positive motor hits ($\delta_{\mathrm{DA}}^{\mathrm{mot}} = +0.6 > 0$), motor traces shrink toward $0$ ($I_{ij} \leftarrow (1 - \delta_{\mathrm{DA}})\,I_{ij}$, capturing uncommitted plasticity into long-term weights), whereas dense supervised visual layers keep $k_{I,\mathrm{el}} = 0$ and zero `advance_cycle()`.
+- **Command / Configuration:**
+  - Scratch comparison (`3` variants × `3` seeds): `python3 /Users/LZ3286/.gemini/antigravity/brain/ab3b07b6-2b8a-453a-9c19-9a839d36d4b7/scratch/ab_pong_elastic_ki.py`
+  - Canonical Section C Pong re-run (`16` BILP variants × `3` seeds `42..44` = `48` runs): `python3 -u /Users/LZ3286/.gemini/antigravity/brain/ab3b07b6-2b8a-453a-9c19-9a839d36d4b7/scratch/run_section_c_parallel.py` and `python3 -m experiments.paper1_ablations --section compile`.
+- **Observed Scratch Metrics (`15k` Pong, Mean ± Std, `ddof=0`, seeds `42..44`):**
+
+| Variant                          | Motor $k_{I,\mathrm{el}}$ | Vision $k_{I,\mathrm{el}}$ | Hit Capture Rule                   | Playfield `IntMSE %` | `Train Hit %` | `50-Ep Eval Hit %` (seeds `42, 43, 44`) |
+| :------------------------------- | :-----------------------: | :------------------------: | :--------------------------------- | :------------------: | :-----------: | :-------------------------------------- |
+| **`elastic_mot_only` (Adopted)** |          `0.15`           |           `0.00`           | `I <- (1 - delta_DA) * I` (`0.4x`) |  **`+65.0 ± 1.0%`**  | `59.5 ± 2.3%` | **`75.4 ± 8.3%`** (`63.7, 81.1, 81.5`)  |
+| `elastic_mot_slow_vis`           |          `0.15`           |           `0.02`           | `I <- (1 - delta_DA) * I`          |    `+64.1 ± 0.9%`    | `62.2 ± 5.7%` | `61.2 ± 5.5%` (`53.6, 66.5, 63.4`)      |
+| `elastic_mot_reset`              |          `0.25`           |           `0.00`           | Hard `I.zero_()` on hit            |    `+63.0 ± 2.7%`    | `64.2 ± 4.5%` | `59.8 ± 13.8%` (`69.4, 69.8, 40.4`)     |
+
+- **Adopted Section C Ablation Verification (`15k` Pong, Mean ± Std, `ddof=1` in [`PAPER1_ABLATIONS.md`](PAPER1_ABLATIONS.md#L78-L93)):**
+  - `C1_full_3fp` (Fixed $K_P$ + elastic $K_I = 0.15$ motor consolidation on $+\text{DA}$, $k_{I,\mathrm{vis}} = 0$): **`+65.0% ± 1.3%` `IntMSE`**, **`+40.9% ± 1.1%` `IntRMS`**, **`59.5% ± 2.9%` Train Hit**, **`75.4% ± 10.2%` Eval Hit**.
+  - `C10a_cosine_kp` (Cosine persistence $K_P$, no dopamine consolidation): `61.9% ± 10.4%` Eval Hit (`-13.6 pts` vs `C1`).
+  - `C10b_fixed_kp` (Elastic $K_I = 0.15$ without hit capture — no dopamine consolidation): **`59.8% ± 7.0%` Eval Hit (`-15.6 pts` vs `C1`)**.
+  - `C11_no_ki` (Pure fixed $K_P$, no elastic $K_I$ / no DA consolidation): **`61.4% ± 6.0%` Eval Hit (`-14.0 pts` vs `C1`)**.
+  - `C9_no_kd` ($K_D = 0$): `+60.3% ± 2.4%` `IntMSE` (`-4.7 pts`), `61.6% ± 12.1%` Eval Hit (`-13.8 pts` vs `C1`).
+- **Decision:** **Adopted into [`experiments/common/adaptive_correction.py`](experiments/common/adaptive_correction.py), [`experiments/pong/network.py`](experiments/pong/network.py), [`experiments/paper1_ablations.py`](experiments/paper1_ablations.py), [`README.md`](README.md), and [`paper/main.tex`](paper/main.tex).** Eliminates unstable $K_P$ gain shifts, removes the per-step full-synapse `advance_cycle()` pass, preserves dense supervised V1 learning cleanly ($k_{I,\mathrm{vis}} = 0$), and yields a `+14.0` to `+15.6 pt` closed-loop dopamine consolidation signal cleanly grounded in Synaptic Tagging & Capture.

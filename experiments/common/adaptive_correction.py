@@ -121,6 +121,10 @@ class PICorrection:
         if count:
             self.integral = torch.cat([self.integral, self.integral.new_zeros(count)])
 
+    def consolidate(self, scale: float) -> None:
+        """Shrink or reset uncommitted elastic correction traces after positive dopamine."""
+        self.integral.mul_(scale)
+
     def to(self, device: torch.device | str) -> PICorrection:
         self.integral = self.integral.to(device)
         return self
@@ -323,6 +327,7 @@ def backout_sparse_layer(
     resting_potential: float | Tensor = 0.0,
     excitatory_reversal: float = 2.0,
     inhibitory_reversal: float = -2.0,
+    elastic_pullback_gain: float = 0.0,
 ) -> Tensor:
     """Update sparse layer biases (excitatory NMDA only) and weights locally and propagate credit."""
     if source.device.type != "cpu":
@@ -351,6 +356,7 @@ def backout_sparse_layer(
             resting_potential=resting_potential,
             excitatory_reversal=excitatory_reversal,
             inhibitory_reversal=inhibitory_reversal,
+            elastic_pullback_gain=elastic_pullback_gain,
         )
     g_ij = layer.edge_contribution(source)
     if eligibility_mode == "source":
@@ -440,21 +446,44 @@ def backout_sparse_layer(
             active_mask=recorded_active,
         )
 
+    if elastic_pullback_gain > 0.0:
+        nonzero_m = norm_assigned_m != 0
+        integ_m = controller.integral[active_idx]
+        delta_m = torch.where(
+            nonzero_m,
+            norm_assigned_m + elastic_pullback_gain * integ_m,
+            torch.zeros_like(norm_assigned_m),
+        )
+        controller.integral[active_idx] = torch.where(
+            nonzero_m,
+            (integ_m - delta_m).clamp(
+                -controller.integral_limit, controller.integral_limit
+            ),
+            integ_m,
+        )
+    else:
+        delta_m = norm_assigned_m
+
     exc_m = sign_m > 0
     if torch.any(exc_m):
         exc_pos = torch.nonzero(exc_m, as_tuple=False).squeeze(-1)
         exc_idx = active_idx[exc_pos]
-        if bias_proportional_gain > 0:
-            prop_scale_exc: Tensor | float = neuron_dendritic_bias_gain[
-                tgt_idx_m[exc_pos]
-            ] / max(bias_proportional_gain, 1e-12)
+        if elastic_pullback_gain > 0.0 or controller.integral_gain == 0.0:
+            deltas_exc = (
+                neuron_dendritic_bias_gain[tgt_idx_m[exc_pos]] * delta_m[exc_pos]
+            )
         else:
-            prop_scale_exc = 1.0
-        deltas_exc = controller.update_indexed(
-            exc_idx,
-            norm_assigned_m[exc_pos],
-            proportional_scale=prop_scale_exc,
-        )
+            if bias_proportional_gain > 0:
+                prop_scale_exc: Tensor | float = neuron_dendritic_bias_gain[
+                    tgt_idx_m[exc_pos]
+                ] / max(bias_proportional_gain, 1e-12)
+            else:
+                prop_scale_exc = 1.0
+            deltas_exc = controller.update_indexed(
+                exc_idx,
+                norm_assigned_m[exc_pos],
+                proportional_scale=prop_scale_exc,
+            )
         layer.bias[exc_idx] = (layer.bias[exc_idx] - deltas_exc).clamp_min(0.0)
     if advance_cycle:
         controller.advance_cycle()
@@ -466,7 +495,7 @@ def backout_sparse_layer(
         )
     else:
         base_lr_m = weight_learning_rate * learning_rate_scale
-    req_upd = base_lr_m * norm_assigned_m * src_m
+    req_upd = base_lr_m * delta_m * src_m
     w_f = w_m.clone()
     bounded_upd = torch.where(
         (w_f >= maximum_weight) & (req_upd > 0),
@@ -521,6 +550,7 @@ def _backout_sparse_layer_static(
     resting_potential: float | Tensor = 0.0,
     excitatory_reversal: float = 2.0,
     inhibitory_reversal: float = -2.0,
+    elastic_pullback_gain: float = 0.0,
 ) -> Tensor:
     """Static-shape, branchless GPU/MPS path with zero host-device syncs."""
     src_at_edges = source[layer.source_index]
@@ -584,19 +614,44 @@ def _backout_sparse_layer_static(
             active_mask=recorded_active,
         )
 
-    prop_scale_g: Tensor | float = (
-        layer.broadcast_from_target(
-            neuron_dendritic_bias_gain / max(bias_proportional_gain, 1e-12)
+    if elastic_pullback_gain > 0.0:
+        integ_g = controller.integral.view_as(norm_assigned_g)
+        nonzero_g = norm_assigned_g != 0
+        delta_g = torch.where(
+            nonzero_g,
+            norm_assigned_g + elastic_pullback_gain * integ_g,
+            torch.zeros_like(norm_assigned_g),
         )
-        if bias_proportional_gain > 0
-        else 1.0
-    )
+        updated_integ_g = torch.where(
+            nonzero_g,
+            (integ_g - delta_g).clamp(
+                -controller.integral_limit, controller.integral_limit
+            ),
+            integ_g,
+        )
+        controller.integral = updated_integ_g.view(-1)
+    else:
+        delta_g = norm_assigned_g
+
     exc_mask = edge_sign > 0
     exc_mask_g = layer.as_target_grid(exc_mask)
-    deltas = (
-        controller.update(norm_assigned_g * exc_mask_g, proportional_scale=prop_scale_g)
-        * exc_mask
-    )
+    if elastic_pullback_gain > 0.0 or controller.integral_gain == 0.0:
+        bias_gain_g = layer.broadcast_from_target(neuron_dendritic_bias_gain)
+        deltas = (bias_gain_g * delta_g * exc_mask_g).view(-1)
+    else:
+        prop_scale_g: Tensor | float = (
+            layer.broadcast_from_target(
+                neuron_dendritic_bias_gain / max(bias_proportional_gain, 1e-12)
+            )
+            if bias_proportional_gain > 0
+            else 1.0
+        )
+        deltas = (
+            controller.update(
+                norm_assigned_g * exc_mask_g, proportional_scale=prop_scale_g
+            )
+            * exc_mask
+        )
     if advance_cycle:
         controller.advance_cycle()
     layer.bias.sub_(deltas).clamp_min_(0.0)
@@ -607,10 +662,7 @@ def _backout_sparse_layer_static(
         if neuron_dendritic_weight_gain is not None
         else weight_learning_rate * learning_rate_scale
     )
-    effective_lr_g = base_lr_g / norm_g
-    requested_weight_update = (effective_lr_g * sign_g * drive_g * src_g * act_g).view(
-        -1
-    )
+    requested_weight_update = (base_lr_g * delta_g * src_g * act_g).view(-1)
     bounded_weight_update = torch.where(
         (layer.weight >= maximum_weight) & (requested_weight_update > 0),
         torch.zeros_like(requested_weight_update),

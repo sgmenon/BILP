@@ -176,6 +176,9 @@ def run_continual_plasticity(
     motor_noise: float = 0.015,
     calib_steps: int = 2000,
     calib_intmse_threshold: float = 15.0,
+    fixed_kp: bool = False,
+    vis_err_ema_decay: float | None = None,
+    vis_da_min: float | None = None,
     seed: int = 42,
     save_json: str | None = None,
 ) -> dict:
@@ -211,6 +214,18 @@ def run_continual_plasticity(
             )
             calib_frames.append(calib_env.step(act).frame)
         model.calibrate(calib_frames)
+
+    if vis_err_ema_decay is not None:
+        model.vis_err_ema_decay = float(vis_err_ema_decay)
+    if vis_da_min is not None:
+        model.vis_da_min = float(vis_da_min)
+    if fixed_kp:
+        for kp_w in model.neuron_kp_w:
+            kp_w.fill_(model.weight_learning_rate)
+        for kp_b in model.neuron_kp_b:
+            kp_b.fill_(model.bias_proportional_gain)
+        model._modulate_kp_from_dopamine = lambda *a, **kw: None  # type: ignore[method-assign]
+        model.correction_gain_adaptation_rate = 0.0
 
     baseline_step0 = _metrics_dict(
         evaluate_pong(
@@ -495,6 +510,9 @@ def run_continual_plasticity(
             "motor_noise": motor_noise,
             "calib_steps": calib_steps,
             "calib_intmse_threshold": calib_intmse_threshold,
+            "fixed_kp": fixed_kp,
+            "vis_err_ema_decay": float(model.vis_err_ema_decay),
+            "vis_da_min": float(model.vis_da_min),
             "seed": seed,
             "total_time_s": total_time,
         },
@@ -535,6 +553,23 @@ def main() -> None:
     parser.add_argument("--motor-noise", type=float, default=0.015)
     parser.add_argument("--calib-steps", type=int, default=2000)
     parser.add_argument("--calib-intmse-threshold", type=float, default=15.0)
+    parser.add_argument(
+        "--fixed-kp",
+        action="store_true",
+        help="Reset neuron_kp_w/b to nominal (K_P,w,0, K_P,b,0) and disable Kp adaptation.",
+    )
+    parser.add_argument(
+        "--vis-err-ema-decay",
+        type=float,
+        default=None,
+        help="Override model visual surprise EMA decay (default keeps model default).",
+    )
+    parser.add_argument(
+        "--vis-da-min",
+        type=float,
+        default=None,
+        help="Override model negative visual dopamine clamp (default keeps model default).",
+    )
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument(
         "--save-json",
@@ -552,6 +587,9 @@ def main() -> None:
         motor_noise=args.motor_noise,
         calib_steps=args.calib_steps,
         calib_intmse_threshold=args.calib_intmse_threshold,
+        fixed_kp=args.fixed_kp,
+        vis_err_ema_decay=args.vis_err_ema_decay,
+        vis_da_min=args.vis_da_min,
         seed=args.seed,
         save_json=args.save_json,
     )

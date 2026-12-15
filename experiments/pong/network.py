@@ -194,9 +194,11 @@ class DirectFeedbackV1CerebellarPong:
         inhibitory_fraction: float = 0.06,
         weight_learning_rate: float = 0.05,
         bias_proportional_gain: float = 1.5e-3,
-        bias_integral_gain: float = 1.5e-4,
+        bias_integral_gain: float = 0.0,
         bias_integral_decay: float = 0.99,
         bias_integral_limit: float = 20.0,
+        elastic_pullback_motor: float = 0.15,
+        elastic_pullback_vis: float = 0.0,
         minimum_weight: float = 1e-4,
         maximum_weight: float = 1.0,
         action_deadzone: float = 0.02,
@@ -207,6 +209,8 @@ class DirectFeedbackV1CerebellarPong:
         somatic_h_scale: float = 0.5,
         reversal_scale: float = 2.0,
         leak_conductance: float = 1.0,
+        vis_err_ema_decay: float = 0.002,
+        vis_da_min: float = -5.0,
         seed: int = 42,
     ) -> None:
         if reversal_scale <= 0.0:
@@ -215,8 +219,20 @@ class DirectFeedbackV1CerebellarPong:
             raise ValueError(
                 f"leak_conductance must be nonnegative: {leak_conductance}"
             )
+        if not (0.0 < vis_err_ema_decay <= 1.0):
+            raise ValueError(
+                f"vis_err_ema_decay must be in (0, 1]: {vis_err_ema_decay}"
+            )
+        if vis_da_min > 0.0:
+            raise ValueError(f"vis_da_min must be non-positive: {vis_da_min}")
+        if elastic_pullback_motor < 0.0 or elastic_pullback_vis < 0.0:
+            raise ValueError("elastic_pullback gains must be nonnegative")
         self.reversal_scale = float(reversal_scale)
         self.leak_conductance = float(leak_conductance)
+        self.vis_err_ema_decay = float(vis_err_ema_decay)
+        self.vis_da_min = float(vis_da_min)
+        self.elastic_pullback_motor = float(elastic_pullback_motor)
+        self.elastic_pullback_vis = float(elastic_pullback_vis)
         self.grid_size = grid_size
         self.pixel_count = grid_size * grid_size
         self.v1_orientations = v1_orientations
@@ -1261,10 +1277,18 @@ class DirectFeedbackV1CerebellarPong:
         )
         self._zero_inhibitory_biases(layer_index)
 
+    def _motor_layer_indices(self) -> set[int]:
+        """Return layer indices belonging to the motor / cerebellar control pathway."""
+        idxs = {self.sm_idx, self.motor_hidden_idx, self.motor_idx}
+        if self.use_cerebellum:
+            idxs.add(3)
+        return idxs
+
     def _ensure_integrals_advanced(self) -> None:
         if not self._integrals_advanced:
             for controller in self.bias_controllers:
-                controller.advance_cycle()
+                if controller.integral_gain > 0.0:
+                    controller.advance_cycle()
             self._integrals_advanced = True
 
     def _backout_layer(
@@ -1308,6 +1332,11 @@ class DirectFeedbackV1CerebellarPong:
             resting_potential=self._layer_resting_potential(layer_index),
             excitatory_reversal=self.reversal_scale,
             inhibitory_reversal=-self.reversal_scale,
+            elastic_pullback_gain=(
+                self.elastic_pullback_motor
+                if layer_index in self._motor_layer_indices()
+                else self.elastic_pullback_vis
+            ),
         )
 
     def _accumulate_motor_eligibility(self, record: PongForwardRecord) -> None:
@@ -1361,15 +1390,16 @@ class DirectFeedbackV1CerebellarPong:
                 record.signed_delta_error.square() * moving_f
             ).sum() / moving_count.clamp_min(1.0)
             ema_uninit = self._vis_err_ema < 0
+            decay = self.vis_err_ema_decay
             delta_vis = torch.where(
                 has_moving & (~ema_uninit),
                 ((self._vis_err_ema - cur_err) / (self._vis_err_ema + 1e-4)).clamp(
-                    -1.0, 1.0
+                    self.vis_da_min, 1.0
                 ),
                 torch.zeros_like(cur_err),
             )
             new_ema = torch.where(
-                ema_uninit, cur_err, 0.98 * self._vis_err_ema + 0.02 * cur_err
+                ema_uninit, cur_err, (1.0 - decay) * self._vis_err_ema + decay * cur_err
             )
             self._vis_err_ema = torch.where(has_moving, new_ema, self._vis_err_ema)
             for idx, act in (
@@ -1456,23 +1486,21 @@ class DirectFeedbackV1CerebellarPong:
         *,
         rate: float,
     ) -> None:
-        """Modulate per-neuron Kp from outcome surprise (branchless, zero host-device sync)."""
-        a_max = activity.max()
-        gate = torch.where(
-            a_max > 1e-8,
-            activity / a_max.clamp_min(1e-8),
-            torch.zeros_like(activity),
+        """Consolidate uncommitted elastic Ki traces on positive dopamine while keeping Kp fixed."""
+        del activity, rate
+        da_val = (
+            float(delta_da.item()) if torch.is_tensor(delta_da) else float(delta_da)
         )
-        kp_w0 = self.weight_learning_rate
-        kp_b0 = self.bias_proportional_gain
-        self.neuron_kp_w[layer_index].add_(-rate * kp_w0 * delta_da * gate).clamp_(
-            min=self.minimum_gain_ratio * kp_w0,
-            max=self.maximum_gain_ratio * kp_w0,
-        )
-        self.neuron_kp_b[layer_index].add_(-rate * kp_b0 * delta_da * gate).clamp_(
-            min=self.minimum_gain_ratio * kp_b0,
-            max=self.maximum_gain_ratio * kp_b0,
-        )
+        if da_val <= 0.0:
+            return
+        scale = max(0.0, 1.0 - da_val)
+        if layer_index in self._motor_layer_indices():
+            if self.elastic_pullback_motor > 0.0:
+                self.bias_controllers[layer_index].consolidate(scale)
+                if layer_index == self.motor_hidden_idx and self.use_cerebellum:
+                    self.bias_controllers[3].consolidate(scale)
+        elif self.elastic_pullback_vis > 0.0:
+            self.bias_controllers[layer_index].consolidate(scale)
 
     def correct_impact(
         self,
@@ -1923,6 +1951,8 @@ class DirectFeedbackV1CerebellarPong:
                 "bias_integral_gain": self.bias_controllers[0].integral_gain,
                 "bias_integral_decay": self.bias_controllers[0].integral_decay,
                 "bias_integral_limit": self.bias_controllers[0].integral_limit,
+                "elastic_pullback_motor": self.elastic_pullback_motor,
+                "elastic_pullback_vis": self.elastic_pullback_vis,
                 "minimum_weight": self.minimum_weight,
                 "maximum_weight": self.maximum_weight,
                 "action_deadzone": self.action_deadzone,
@@ -1933,6 +1963,8 @@ class DirectFeedbackV1CerebellarPong:
                 "somatic_h_scale": self.somatic_h_scale,
                 "reversal_scale": self.reversal_scale,
                 "leak_conductance": self.leak_conductance,
+                "vis_err_ema_decay": self.vis_err_ema_decay,
+                "vis_da_min": self.vis_da_min,
                 "seed": self.seed,
             },
             "layers": [

@@ -213,6 +213,7 @@ def patch_additive_integration(model: Any | None = None) -> Iterator[None]:
         resting_potential: float | Tensor = 0.0,
         excitatory_reversal: float = 2.0,
         inhibitory_reversal: float = -2.0,
+        elastic_pullback_gain: float = 0.0,
     ) -> Tensor:
         g_ij = layer.edge_contribution(source)
         if eligibility_mode == "source":
@@ -277,21 +278,44 @@ def patch_additive_integration(model: Any | None = None) -> Iterator[None]:
                 active_mask=recorded_active,
             )
 
+        if elastic_pullback_gain > 0.0:
+            nonzero_m = norm_assigned_m != 0
+            integ_m = controller.integral[active_idx]
+            delta_m = torch.where(
+                nonzero_m,
+                norm_assigned_m + elastic_pullback_gain * integ_m,
+                torch.zeros_like(norm_assigned_m),
+            )
+            controller.integral[active_idx] = torch.where(
+                nonzero_m,
+                (integ_m - delta_m).clamp(
+                    -controller.integral_limit, controller.integral_limit
+                ),
+                integ_m,
+            )
+        else:
+            delta_m = norm_assigned_m
+
         exc_m = sign_m > 0
         if torch.any(exc_m):
             exc_pos = torch.nonzero(exc_m, as_tuple=False).squeeze(-1)
             exc_idx = active_idx[exc_pos]
-            if bias_proportional_gain > 0:
-                prop_scale_exc: Tensor | float = neuron_dendritic_bias_gain[
-                    tgt_idx_m[exc_pos]
-                ] / max(bias_proportional_gain, 1e-12)
+            if elastic_pullback_gain > 0.0 or controller.integral_gain == 0.0:
+                deltas_exc = (
+                    neuron_dendritic_bias_gain[tgt_idx_m[exc_pos]] * delta_m[exc_pos]
+                )
             else:
-                prop_scale_exc = 1.0
-            deltas_exc = controller.update_indexed(
-                exc_idx,
-                norm_assigned_m[exc_pos],
-                proportional_scale=prop_scale_exc,
-            )
+                if bias_proportional_gain > 0:
+                    prop_scale_exc: Tensor | float = neuron_dendritic_bias_gain[
+                        tgt_idx_m[exc_pos]
+                    ] / max(bias_proportional_gain, 1e-12)
+                else:
+                    prop_scale_exc = 1.0
+                deltas_exc = controller.update_indexed(
+                    exc_idx,
+                    norm_assigned_m[exc_pos],
+                    proportional_scale=prop_scale_exc,
+                )
             layer.bias[exc_idx] = (layer.bias[exc_idx] - deltas_exc).clamp_min(0.0)
         if advance_cycle:
             controller.advance_cycle()
@@ -314,13 +338,7 @@ def patch_additive_integration(model: Any | None = None) -> Iterator[None]:
                 )
             else:
                 base_lr_f = weight_learning_rate * learning_rate_scale
-            norm_f = norm_m[final_pos] if isinstance(norm_m, Tensor) else norm_m
-            req_upd = (
-                (base_lr_f / norm_f)
-                * sig_m[final_pos]
-                * drive_m[final_pos]
-                * src_m[final_pos]
-            )
+            req_upd = base_lr_f * delta_m[final_pos] * src_m[final_pos]
             w_f = w_m[final_pos].clone()
             bounded_upd = torch.where(
                 (w_f >= maximum_weight) & (req_upd > 0),
@@ -504,6 +522,7 @@ def patch_unlocked_gaba_pong(model: DirectFeedbackV1CerebellarPong) -> Iterator[
         resting_potential: float | Tensor = 0.0,
         excitatory_reversal: float = 2.0,
         inhibitory_reversal: float = -2.0,
+        elastic_pullback_gain: float = 0.0,
     ) -> Tensor:
         g_ij = layer.edge_contribution(source)
         if eligibility_mode == "source":
@@ -592,18 +611,39 @@ def patch_unlocked_gaba_pong(model: DirectFeedbackV1CerebellarPong) -> Iterator[
                 active_mask=recorded_active,
             )
 
-        # ABLATION: unlock GABA_A bias updates by updating ALL active edges regardless of sign_m
-        if bias_proportional_gain > 0:
-            prop_scale_all: Tensor | float = neuron_dendritic_bias_gain[
-                tgt_idx_m
-            ] / max(bias_proportional_gain, 1e-12)
+        if elastic_pullback_gain > 0.0:
+            nonzero_m = norm_assigned_m != 0
+            integ_m = controller.integral[active_idx]
+            delta_m = torch.where(
+                nonzero_m,
+                norm_assigned_m + elastic_pullback_gain * integ_m,
+                torch.zeros_like(norm_assigned_m),
+            )
+            controller.integral[active_idx] = torch.where(
+                nonzero_m,
+                (integ_m - delta_m).clamp(
+                    -controller.integral_limit, controller.integral_limit
+                ),
+                integ_m,
+            )
         else:
-            prop_scale_all = 1.0
-        deltas_all = controller.update_indexed(
-            active_idx,
-            norm_assigned_m,
-            proportional_scale=prop_scale_all,
-        )
+            delta_m = norm_assigned_m
+
+        # ABLATION: unlock GABA_A bias updates by updating ALL active edges regardless of sign_m
+        if elastic_pullback_gain > 0.0 or controller.integral_gain == 0.0:
+            deltas_all = neuron_dendritic_bias_gain[tgt_idx_m] * delta_m
+        else:
+            if bias_proportional_gain > 0:
+                prop_scale_all: Tensor | float = neuron_dendritic_bias_gain[
+                    tgt_idx_m
+                ] / max(bias_proportional_gain, 1e-12)
+            else:
+                prop_scale_all = 1.0
+            deltas_all = controller.update_indexed(
+                active_idx,
+                norm_assigned_m,
+                proportional_scale=prop_scale_all,
+            )
         layer.bias[active_idx] = (layer.bias[active_idx] - deltas_all).clamp_min(0.0)
         if advance_cycle:
             controller.advance_cycle()
@@ -626,13 +666,7 @@ def patch_unlocked_gaba_pong(model: DirectFeedbackV1CerebellarPong) -> Iterator[
                 )
             else:
                 base_lr_f = weight_learning_rate * learning_rate_scale
-            norm_f = norm_m[final_pos] if isinstance(norm_m, Tensor) else norm_m
-            req_upd = (
-                (base_lr_f / norm_f)
-                * sig_m[final_pos]
-                * drive_m[final_pos]
-                * src_m[final_pos]
-            )
+            req_upd = base_lr_f * delta_m[final_pos] * src_m[final_pos]
             w_f = w_m[final_pos].clone()
             bounded_upd = torch.where(
                 (w_f >= maximum_weight) & (req_upd > 0),
@@ -1091,7 +1125,11 @@ def patch_lateral_gaba_wta(gamma: float) -> Iterator[None]:
 
 @contextlib.contextmanager
 def patch_md_dopamine_kp(
-    model: DeepMovingDotPredictor, *, rate: float = 0.02
+    model: DeepMovingDotPredictor,
+    *,
+    rate: float = 0.02,
+    ema_decay: float = 0.002,
+    da_min: float = -5.0,
 ) -> Iterator[None]:
     """Modulate per-neuron Kp in Moving Dot using scalar prediction surprise (dopamine)."""
     model.correction_gain_adaptation_rate = 0.0
@@ -1106,8 +1144,10 @@ def patch_md_dopamine_kp(
             vis_ema[0] = cur_err
             delta_da = 0.0
         else:
-            delta_da = max(-1.0, min(1.0, (vis_ema[0] - cur_err) / (vis_ema[0] + 1e-4)))
-            vis_ema[0] = 0.98 * vis_ema[0] + 0.02 * cur_err
+            delta_da = max(
+                da_min, min(1.0, (vis_ema[0] - cur_err) / (vis_ema[0] + 1e-4))
+            )
+            vis_ema[0] = (1.0 - ema_decay) * vis_ema[0] + ema_decay * cur_err
         for layer_idx, act in enumerate(record.layer_target):
             a_max = float(act.max().item())
             if a_max <= 1e-8:
@@ -1684,7 +1724,9 @@ def _train_pong_variant(
     lmotor_softmax: bool = False,
     non_tonic_lmotor: bool = False,
     kp_mode: str = "dopamine",
-    bias_integral_gain: float = 1.5e-4,
+    bias_integral_gain: float = 0.0,
+    elastic_pullback_motor: float = 0.15,
+    elastic_pullback_vis: float = 0.0,
     frame_noise_std: float = 0.0,
     frame_noise_prob: float = 1.0,
     save_weights_path: Path | None = None,
@@ -1706,6 +1748,8 @@ def _train_pong_variant(
         sm_layout="2d",
         use_cerebellum=False,
         bias_integral_gain=bias_integral_gain,
+        elastic_pullback_motor=elastic_pullback_motor,
+        elastic_pullback_vis=elastic_pullback_vis,
         seed=seed,
     )
     model.derivative_gain = derivative_gain
@@ -1952,7 +1996,7 @@ def run_section_pong(
     specs: list[tuple[str, str, dict[str, Any]]] = [
         (
             "C1_full_3fp",
-            "Full BILP V59 (2ch L0 [ON, OFF], Eq. 3.1 conductance + lateral GABA_A gamma=1.0, GABA locked, ON/OFF, tonic, +Kd, DA Kp)",
+            "Full BILP V59 (2ch L0 [ON, OFF], Eq. 3.1 conductance + lateral GABA_A gamma=1.0, GABA locked, ON/OFF, tonic, +Kd, fixed Kp + elastic Ki DA)",
             {"wta_mode": "lateral_gaba"},
         ),
         (
@@ -2008,18 +2052,22 @@ def run_section_pong(
         ),
         (
             "C10a_cosine_kp",
-            "Cosine persistence Kp (no dopamine)",
-            {"kp_mode": "cosine"},
+            "Cosine persistence Kp (no dopamine consolidation)",
+            {
+                "kp_mode": "cosine",
+                "elastic_pullback_motor": 0.0,
+                "bias_integral_gain": 1.5e-4,
+            },
         ),
         (
             "C10b_fixed_kp",
-            "Fixed Kp (no dopamine, no cosine)",
-            {"kp_mode": "fixed"},
+            "No dopamine consolidation (elastic Ki=0.15 without hit capture)",
+            {"kp_mode": "fixed", "elastic_pullback_motor": 0.15},
         ),
         (
             "C11_no_ki",
-            "No integral bias term (K_I=0)",
-            {"bias_integral_gain": 0.0},
+            "Pure fixed Kp (no elastic Ki pullback, no DA consolidation)",
+            {"elastic_pullback_motor": 0.0, "bias_integral_gain": 0.0},
         ),
         (
             "C12_noisy",
@@ -2327,9 +2375,9 @@ def compile_markdown(
         [
             "",
             "> [!NOTE]",
-            "> **Interpreting positive `IntMSE` deltas in motor-impaired cells (`C3`, `C4`, `C8`) against the `C1_full_3fp` baseline (`+66.9% IntMSE` / `76.3% Eval Hit`):**",
-            "> - **`C3_additive` (`+2.8 pts IntMSE`, `-16.3 pts Hit`), `C4_unlocked_gaba` (`+3.2 pts IntMSE`, `-2.0 pts Hit`), & `C8_non_tonic_lmotor` (`+4.5 pts IntMSE`, `-52.1 pts Hit`):** Removing conductance shunting (`C3`), unlocking `GABA_A` biases (`C4`), or removing tonic `L_motor` baseline (`C8`) degrades or crashes closed-loop motor control (`60.0%` / `74.3%` / `24.2%` vs `76.3%`, with `C3` co-saturating both motor outputs `5.8%` of steps), which eliminates paddle-induced ball bounces and leaves `V1` predicting simpler near-linear trajectories at `15k`. As Section B shows (`B1`, `B2`), conductance shunting is also mandatory for deep multi-layer credit assignment (`-52.2 pts` / `-35.3 pts`).",
-            "> - **`C9_no_kd` (`-8.3 pts IntMSE`, `-5.0 pts Eval Hit`):** Disabling derivative damping (`K_D=0`) degrades both visual prediction (`+58.6%` vs `+66.9%` IntMSE) and held-out Eval Hit (`71.3%` vs `76.3%`); long-horizon `40k` `K_D` comparisons are logged in [`EXPERIMENT_PONG_V1_CEREBELLAR.md`](EXPERIMENT_PONG_V1_CEREBELLAR.md).",
+            "> **Interpreting positive `IntMSE` deltas in motor-impaired cells (`C3`, `C4`, `C8`) against the `C1_full_3fp` baseline (`+65.0% IntMSE` / `75.4% Eval Hit`):**",
+            "> - **`C3_additive` (`+2.5 pts IntMSE`, `-19.7 pts Hit`), `C4_unlocked_gaba` (`+3.0 pts IntMSE`, `-6.5 pts Hit`), & `C8_non_tonic_lmotor` (`+7.5 pts IntMSE`, `-51.2 pts Hit`):** Removing conductance shunting (`C3`), unlocking `GABA_A` biases (`C4`), or removing tonic `L_motor` baseline (`C8`) degrades or crashes closed-loop motor control (`55.7%` / `69.0%` / `24.2%` vs `75.4%`, with `C3` co-saturating both motor outputs `8.7%` of steps), which eliminates paddle-induced ball bounces and leaves `V1` predicting simpler near-linear trajectories at `15k`. As Section B shows (`B1`, `B2`), conductance shunting is also mandatory for deep multi-layer credit assignment (`-52.2 pts` / `-35.3 pts`).",
+            "> - **`C9_no_kd` (`-4.7 pts IntMSE`, `-13.8 pts Eval Hit`):** Disabling derivative damping (`K_D=0`) degrades both visual prediction (`+60.3%` vs `+65.0%` IntMSE) and held-out Eval Hit (`61.6%` vs `75.4%`); long-horizon `40k` `K_D` comparisons are logged in [`EXPERIMENT_PONG_V1_CEREBELLAR.md`](EXPERIMENT_PONG_V1_CEREBELLAR.md).",
             "",
         ]
     )
@@ -2393,10 +2441,10 @@ def compile_markdown(
             "",
             "1. **Sparse, Wide & Eligible Beats Dense & Unfiltered (`A2`, `A6`, `A7`):** Freezing hidden layers cuts Moving Dot `Pos Acc` by **-64.6 pts** (`91.7% -> 27.1%`). Matching total synapses in a dense narrow layer (`64 @ 100%` vs `256 @ 25%`) drops **-34.1 pts** (`57.6%`), and updating inactive edges without `q_ij > 0` gating drops **-15.1 pts** (`76.6%`) while halving active-edge sparsity (`7.4% -> 3.7%`).",
             "2. **Plasticity-Replay Unlocks Multi-Layer Credit Assignment (`B2a` vs `B2d`, `B3`):** In 3-layer Moving Dot, propagating local synaptic plasticity requests (`Δw` proxy) reaches `+74.8%` MSE improvement and `84.2%` Pos Acc, whereas freezing the hidden layers (`B2d`) stalls at `+0.5%` MSE (`0.0%` Pos Acc), and replacing per-channel rectified ON/OFF targets with a shared net-difference error `[e, -e]` (`B3`) drops MSE by `-27.3 pts` (`+47.5%`) and Pos Acc to `28.3%`.",
-            "3. **Excitatory Synaptic Bias Is Essential Under Closed-Loop Pong (`A5b` vs `C5`):** On simple `6×6` Moving Dot, removing `b_ij` increases active edges and helps (`+9.1 pts`); on `16×16` Pong (`V59`), removing `b_ij` collapses Eval Hit Rate by **-46.7 pts** (`76.3% -> 29.6%`), cuts `IntMSE` by **-19.6 pts** (`+66.9% -> +47.2%`), nearly doubles motor co-saturation (`2.8% -> 5.4%`), and slows compute **1.28×** (`190.1s -> 243.1s`).",
-            "4. **Conductance Integration, Locked `GABA_A`, & Tonic `L_motor` Protect Deep Stacks and Disinhibitory Control (`B1`, `B2`, `C3`, `C4`, `C8`):** Additive integration collapses 2L/3L Moving Dot (`-52.2 pts` / `-35.3 pts`) and degrades Pong Eval Hit by **-16.3 pts** (`76.3% -> 60.0%`, spiking `both>0.95` **2.1×** to `5.8%`; **-17.3 pts** to `59.0%` with softmax on `L_motor` in `C3b`). Unlocking `GABA_A` biases (`C4`) drops Eval Hit **-2.0 pts** (`74.3% ± 2.6%`), and removing tonic pacemaker rest (`C8`) collapses Pong to random (**-52.1 pts**, `24.2%`).",
-            "5. **Pure Eq. 3.1 Lateral `GABA_A` Conductance Beats Masked-Softmax, Hard `argmax`, and Weak `γ=0.5` WTA (`C7a–d`):** Removing lateral inhibition (`C7c`) drops `-32.3 pts` `IntMSE` / `-29.6 pts` Hit (`46.6%`), halving `γ=0.5` (`C7d`) drops `-20.1 pts` `IntMSE` / `-25.5 pts` Hit (`50.8%`), hard `argmax` (`C7b`) drops `-18.4 pts` `IntMSE` / `-14.0 pts` Hit (`62.3%`), and legacy masked-softmax (`C7a`) drops `-6.7 pts` `IntMSE` (`+60.2%`) / `-4.2 pts` Hit (`72.1%`, `219.0s`), whereas unified Eq. 3.1 `V59` (`C1`, `γ=1.0`, zero `softmax`) achieves **`+66.9% ± 3.2%`** `IntMSE` and **`76.3% ± 2.2%`** Eval Hit (`190.1 ± 3.2s`).",
-            "6. **Rectified ON/OFF, Adaptive `K_P`, & Integral `K_I` Contributions (`B3`, `C6`, `C10`, `C11`):** Replacing per-channel rectified ON/OFF targets with net difference `[e, -e]` drops `-7.3 pts` MSE on 3L Moving Dot (`B3`) and **`-13.3 pts` `IntMSE`** (`+53.6%`) on Pong (`C6`). Switching to cosine `K_P` (`C10a`: `-5.7 pts` `IntMSE` / `-11.1 pts` Hit), fixing `K_P` (`C10b`: `-0.6 pts` `IntMSE` / `-11.6 pts` Hit), or zeroing `K_I` (`C11`: `-4.0 pts` `IntMSE` / `-8.6 pts` Hit) all substantially degrade `15k` visual prediction or motor accuracy.",
+            "3. **Excitatory Synaptic Bias Is Essential Under Closed-Loop Pong (`A5b` vs `C5`):** On simple `6×6` Moving Dot, removing `b_ij` increases active edges and helps (`+9.1 pts`); on `16×16` Pong (`V59`), removing `b_ij` collapses Eval Hit Rate by **-43.3 pts** (`75.4% -> 32.1%`), cuts `IntMSE` by **-15.3 pts** (`+65.0% -> +49.7%`), nearly doubles motor co-saturation (`3.1% -> 5.4%`), and slows compute **1.17×** (`219.4s -> 256.8s`).",
+            "4. **Conductance Integration, Locked `GABA_A`, & Tonic `L_motor` Protect Deep Stacks and Disinhibitory Control (`B1`, `B2`, `C3`, `C4`, `C8`):** Additive integration collapses 2L/3L Moving Dot (`-52.2 pts` / `-35.3 pts`) and degrades Pong Eval Hit by **-19.7 pts** (`75.4% -> 55.7%`, spiking `both>0.95` **2.8×** to `8.7%`; **-13.3 pts** to `62.1%` with softmax on `L_motor` in `C3b`). Unlocking `GABA_A` biases (`C4`) drops Eval Hit **-6.5 pts** (`69.0% ± 1.3%`), and removing tonic pacemaker rest (`C8`) collapses Pong to random (**-51.2 pts**, `24.2%`).",
+            "5. **Pure Eq. 3.1 Lateral `GABA_A` Conductance Beats Masked-Softmax, Hard `argmax`, and Weak `γ=0.5` WTA (`C7a–d`):** Removing lateral inhibition (`C7c`) drops `-30.5 pts` `IntMSE` / `-24.2 pts` Hit (`51.3%`), halving `γ=0.5` (`C7d`) drops `-15.0 pts` `IntMSE` / `-17.9 pts` Hit (`57.5%`), hard `argmax` (`C7b`) drops `-14.4 pts` `IntMSE` / `-12.1 pts` Hit (`63.4%`), and legacy masked-softmax (`C7a`) drops `-6.8 pts` `IntMSE` (`+58.2%`) / `-7.5 pts` Hit (`67.9%`, `229.1s`), whereas unified Eq. 3.1 `V59` (`C1`, `γ=1.0`, zero `softmax`) achieves **`+65.0% ± 1.3%`** `IntMSE` and **`75.4% ± 10.2%`** Eval Hit (`219.4 ± 1.6s`).",
+            "6. **Rectified ON/OFF & Elastic `K_I` Dopamine Consolidation (`B3`, `C6`, `C10`, `C11`):** Replacing per-channel rectified ON/OFF targets with net difference `[e, -e]` drops `-7.3 pts` MSE on 3L Moving Dot (`B3`) and **`-17.9 pts` `IntMSE`** (`+47.1%`) on Pong (`C6`). Replacing fixed `K_P` + active-only elastic `K_I=0.15` dopamine consolidation with cosine `K_P` (`C10a`: `-3.7 pts` `IntMSE` / `-13.6 pts` Hit, `61.9%`), removing dopamine consolidation while keeping elastic `K_I` pullback (`C10b`: `-15.6 pts` Hit, `59.8%`), or disabling elastic `K_I` altogether (`C11`: `-14.0 pts` Hit, `61.4%`) all substantially degrade closed-loop `15k` motor accuracy.",
             "7. **Unshared BILP `V59` vs. Weight-Shared Backprop CNN (`C2` & Section D):** Weight-shared online CNNs (`~196×` spatial reuse) reach `+89.5%` (SGD) / `+94.2%` (Adam) `IntMSE`; our unshared, sign-constrained, backprop-free `V59` (`PadW=3`, pure 2-channel `L_0` `[ON, OFF]`) reaches **`+79.3% ± 0.6%`** `IntMSE` (**`+54.5% ± 0.7%`** `IntRMS`) over `40k` steps while solving the closed-loop task at **`70.7% ± 0.8%`** Train Hit Rate and **`70.9% ± 7.6%`** 100-episode held-out Eval Hit Rate (**`83.2% ± 7.3%`** peak mean, up to **`94.6%`**).",
             "",
         ]
